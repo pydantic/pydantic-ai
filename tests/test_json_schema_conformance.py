@@ -57,6 +57,7 @@ _TRANSFORMER_MODULES = (
     'pydantic_ai.providers.groq',
     'pydantic_ai.providers.openrouter',
     'pydantic_ai.realtime.elevenlabs_agents',
+    'pydantic_ai.realtime.fishaudio_agents',
 )
 """The modules that define a `JsonSchemaTransformer` subclass, imported so `__subclasses__()` finds them.
 
@@ -193,7 +194,7 @@ def _corpus() -> Iterator[tuple[str, JsonSchema]]:
 
 CORPUS = {
     **dict(_corpus()),
-    # https://github.com/pydantic/pydantic-ai/pull/12924: a JSON pointer `$ref` at a boolean schema.
+    # https://github.com/pydantic/pydantic-ai/issues/12920: a JSON pointer `$ref` at a boolean schema.
     'pointer_ref-to-boolean': _root({'$ref': '#/properties/target/properties/flag'}, target_flag=True),
     # https://github.com/pydantic/pydantic-ai/pull/13009: a percent-encoded JSON pointer `$ref`.
     'pointer_ref-percent-encoded': _root({'$ref': '#/properties/target%20name'}, target_name=True),
@@ -219,7 +220,7 @@ _MISSING = object()
 def _pointer_target(schema: JsonSchema, ref: str) -> object:
     """What a local JSON pointer `$ref` (RFC 6901) points at, booleans included, or `_MISSING`.
 
-    The gate resolves pointers itself, so it doesn't depend on `resolve_json_pointer`, which two open PRs change.
+    The gate resolves pointers itself, so it doesn't depend on the `resolve_json_pointer` it checks.
     """
     node: JsonValue = schema
     for token in ref.removeprefix('#').split('/')[1:]:
@@ -285,9 +286,8 @@ _WALKS = [
 ]
 
 
-@pytest.mark.parametrize(('name', 'strict'), _WALKS)
 @pytest.mark.filterwarnings('ignore:`dict` fields are not supported by Anthropic in strict mode:UserWarning')
-def test_walk_resolves_every_ref(name: str, strict: bool | None):
+def test_walk_resolves_every_ref():
     """Every `$ref` a transformer leaves in its output points at something in that output, with `strict=True` too.
 
     The exceptions are the corpus cases in `known_dangling`, by transformer and `strict`.
@@ -312,9 +312,12 @@ def test_walk_resolves_every_ref(name: str, strict: bool | None):
             'definitions-false',
         },
     }
-    dangling = _dangling_refs(TRANSFORMERS[name], strict=strict)
-    expected = known_dangling.get((name, strict), set())
-    assert set(dangling) == expected, f'`{name}` with `strict={strict}` leaves `$ref`s pointing at nothing: {dangling}'
+    for name, strict in _WALKS:
+        dangling = _dangling_refs(TRANSFORMERS[name], strict=strict)
+        expected = known_dangling.get((name, strict), set())
+        assert set(dangling) == expected, (
+            f'`{name}` with `strict={strict}` leaves `$ref`s pointing at nothing: {dangling}'
+        )
 
 
 def test_gate_finds_dangling_refs():
@@ -327,22 +330,6 @@ def test_gate_finds_dangling_refs():
     assert _dangling_refs(DropsDefs)['properties-ref'] == ['#/$defs/Leaf']
     assert _pointer_target({'a': [True, {'b': 1}]}, '#/a/1/b') == 1
     assert _pointer_target({'a': [True]}, '#/a/1') is _MISSING
-
-
-_UNRESOLVED_POINTERS = {
-    'pointer_ref-to-boolean': 'https://github.com/pydantic/pydantic-ai/pull/12924',
-    'definitions-true': 'https://github.com/pydantic/pydantic-ai/pull/12924',
-    'definitions-false': 'https://github.com/pydantic/pydantic-ai/pull/12924',
-    'pointer_ref-percent-encoded': 'https://github.com/pydantic/pydantic-ai/pull/13009',
-}
-"""Corpus cases whose JSON pointer `$ref` inlining can't resolve yet, by the open PR that resolves it."""
-
-
-@pytest.mark.parametrize('case', sorted(_UNRESOLVED_POINTERS))
-def test_unresolved_pointers_raise(case: str):
-    """Each case is expected to raise until its PR lands, which then removes the entry."""
-    with pytest.raises(UserError, match='Could not find \\$ref definition'):
-        InlineDefsJsonSchemaTransformer(CORPUS[case]).walk()
 
 
 def _titled(schema: JsonSchema, origin: str) -> JsonSchema:
@@ -367,17 +354,17 @@ def _ref_targets(schema: JsonSchema) -> dict[str, object]:
     return targets
 
 
-@pytest.mark.parametrize('case', sorted(CORPUS))
-def test_merge_keeps_each_ref_target(case: str):
+def test_merge_keeps_each_ref_target():
     """After a merge renames colliding definitions, each `$ref` points at the definition it pointed at before."""
-    schema = _titled(CORPUS[case], 'schema')
-    other = _titled({'$defs': {name: {'type': 'boolean'} for name in schema['$defs']}}, 'other')
-    (_, rewritten), definitions = merge_json_schema_defs([other, schema])
-    merged: JsonSchema = {**rewritten, '$defs': definitions}
+    for case in sorted(CORPUS):
+        schema = _titled(CORPUS[case], 'schema')
+        other = _titled({'$defs': {name: {'type': 'boolean'} for name in schema['$defs']}}, 'other')
+        (_, rewritten), definitions = merge_json_schema_defs([other, schema])
+        merged: JsonSchema = {**rewritten, '$defs': definitions}
 
-    before = _ref_targets(schema)
-    after = {path: target for path, target in _ref_targets(merged).items() if path in before}
-    assert after == before
+        before = _ref_targets(schema)
+        after = {path: target for path, target in _ref_targets(merged).items() if path in before}
+        assert after == before, case
 
 
 def _target(schema: JsonSchema, ref: str) -> object:
@@ -481,24 +468,24 @@ _INSTANCES: list[JsonValue] = [
 whose `next` is a `Node`, and the map shape puts a filler under the name `name`."""
 
 
-@pytest.mark.parametrize('case', sorted(CORPUS.keys() - _UNRESOLVED_POINTERS.keys()))
-def test_inline_defs_keeps_corpus_verdicts(case: str):
+def test_inline_defs_keeps_corpus_verdicts():
     """`InlineDefsJsonSchemaTransformer`'s output accepts each `_INSTANCES` value of `field` its schema accepts.
 
     This holds the `$ref`s the walk inlines, the ones it writes out where it doesn't enter, and the recursive ones it
     keeps, to the definitions they point at.
     """
-    schema = CORPUS[case]
-    output = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
-    # Drafts before 2020-12 spell a tuple as an `items` list, which a 2020-12 validator can't evaluate.
-    draft = Draft201909Validator if case.endswith('-list') else Draft202012Validator
-    changed = [
-        value
-        for value in _INSTANCES
-        if _verdict(output, {'field': value, 'target': 1}, draft)
-        != _verdict(schema, {'field': value, 'target': 1}, draft)
-    ]
-    assert not changed
+    for case in sorted(CORPUS):
+        schema = CORPUS[case]
+        output = InlineDefsJsonSchemaTransformer(deepcopy(schema)).walk()
+        # Drafts before 2020-12 spell a tuple as an `items` list, which a 2020-12 validator can't evaluate.
+        draft = Draft201909Validator if case.endswith('-list') else Draft202012Validator
+        changed = [
+            value
+            for value in _INSTANCES
+            if _verdict(output, {'field': value, 'target': 1}, draft)
+            != _verdict(schema, {'field': value, 'target': 1}, draft)
+        ]
+        assert not changed, case
 
 
 @pytest.mark.parametrize('suite_file', sorted(path.stem for path in _SUITE.glob('*.json')))

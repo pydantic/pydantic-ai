@@ -88,7 +88,7 @@ class LogfireMCP(AbstractCapability[AgentDepsT]):
             raise UserError(
                 '`client` owns the connection, so it cannot be combined with `auth` or a `url` other than the default.'
             )
-        check_url(self.url, owner='LogfireMCP', secret='Logfire API key')
+        check_url(self.url, owner='LogfireMCP', secret='Logfire API key', allow_http=True)
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:

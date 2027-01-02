@@ -44,6 +44,8 @@ class Goal(AbstractCapability[AgentDepsT]):
     `Agent(retries={'output': ...})` to bound continuation; usage limits still apply.
     """
 
+    telemetry_namespace = 'goal'
+
     goal: str
     """The objective and any constraints the model should work toward."""
 
@@ -94,20 +96,13 @@ class Goal(AbstractCapability[AgentDepsT]):
         """Reject incomplete final answers using the runtime's retry machinery."""
         if self.verify is None or ctx.partial_output:
             return output
-        with ctx.tracer.start_as_current_span(
-            'goal.verify',
-            record_exception=ctx.trace_include_content,
-            set_status_on_exception=ctx.trace_include_content,
-        ) as span:
+        with ctx.instrumentation.open_span('goal.verify', content={'pydantic_ai.goal.description': self.goal}) as span:
             gap = await self._verify(ctx, output)
             if gap is not None and not gap.strip():
                 raise UserError('The `Goal` verifier must return `None` or a nonempty explanation.')
-            if span.is_recording():
-                span.set_attribute('goal.met', gap is None)
-                if ctx.trace_include_content:
-                    span.set_attribute('goal.description', self.goal)
-                    if gap is not None:
-                        span.set_attribute('goal.gap', gap)
+            span.set_attribute('pydantic_ai.goal.met', gap is None)
+            if gap is not None and ctx.trace_include_content:
+                span.set_attribute('pydantic_ai.goal.gap', gap)
         if gap is not None:
             unattended = 'Nobody is available to answer questions. ' if self.headless else ''
             raise ModelRetry(

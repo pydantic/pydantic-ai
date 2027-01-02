@@ -314,6 +314,9 @@ class DurableWorkspace(WrapperWorkspace):
     `ref` and `working_dir` report what `ensure` journaled.
     """
 
+    # A call from workflow code is traced where it runs, in the durable unit, so a replay exports nothing again.
+    _traces_own_calls = False
+
     def __init__(self, wrapped: Workspace, *, durability: BaseDurabilityCapability[Any], ctx: RunContext[Any]) -> None:
         super().__init__(wrapped)
         self._durability = durability
@@ -483,6 +486,8 @@ class WorkspaceEnsurer(AbstractCapability[AgentDepsT]):
     capability's `wrap_run` would run `ensure` itself through the lazy fallback.
     """
 
+    _telemetry_internal = True
+
     def get_ordering(self) -> CapabilityOrdering:
         return CapabilityOrdering(position='outermost')
 
@@ -499,6 +504,8 @@ class RejectWorkspaceInContainer(AbstractCapability[AgentDepsT]):
     Added to every run inside the container, it also gives the run its engine's spec, so the run refuses a
     capability that can't run durably as it does under the durability capability.
     """
+
+    _telemetry_internal = True
 
     def durable_traits(self) -> DurableTraits:
         return DurableTraits(safe_at_runtime=True)

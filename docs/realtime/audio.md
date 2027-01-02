@@ -175,8 +175,8 @@ OpenAI gpt-realtime, Azure OpenAI, and xAI use dedicated transcription models. O
 Eleven Realtime always transcribe and take no transcription model: `None` leaves transcription on, and
 a pinned model ID is ignored. Gemini uses native transcription,
 configured with `google_input_transcription`: a pinned model ID in the shared setting is ignored
-(native transcription stays on), and only `None` turns it off. ElevenLabs Agents transcribes with the ASR
-configured on the agent, which its pipeline needs to answer: the setting is ignored, and `None` leaves
+(native transcription stays on), and only `None` turns it off. ElevenLabs Agents and Fish Audio Agents transcribe with the ASR
+configured on the agent, which their pipelines need to answer: the setting is ignored, and `None` leaves
 transcription on. Provider-specific defaults and
 deployment constraints live on the provider pages.
 

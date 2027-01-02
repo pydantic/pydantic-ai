@@ -10,7 +10,7 @@ import warnings
 from collections import OrderedDict
 from collections.abc import AsyncIterable, Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Annotated, Any, Literal, NamedTuple, cast
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, cast
 
 import pytest
 from inline_snapshot import snapshot
@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
     GetCoreSchemaHandler,
     Json,
@@ -30,22 +31,25 @@ from pydantic import (
     SecretBytes,
     SecretStr,
     SerializerFunctionWrapHandler,
+    Tag,
     TypeAdapter,
     ValidationError,
     computed_field,
     field_serializer,
     model_serializer,
+    model_validator,
     with_config,
 )
-from pydantic_core import SchemaValidator, core_schema, to_json, to_jsonable_python
+from pydantic_core import PydanticCustomError, SchemaValidator, core_schema, to_json, to_jsonable_python
 from typing_extensions import TypeAliasType, TypedDict
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai._capability_state import CapabilityStateWrite
 from pydantic_ai._enqueue import recording_unit_side_effects
-from pydantic_ai._function_schema import _secret_bytes_mode  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai._function_schema import _secret_bytes_mode, function_schema  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai._instrumentation import record_denied_tool_call
 from pydantic_ai._run_context import permission_layers, set_permission_layers
-from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
+from pydantic_ai.capabilities import AbstractCapability, Capability, CapabilityState, ValidatedToolArgs
 from pydantic_ai.durable_exec import (
     JSON_CODEC,
     BaseDurabilityCapability,
@@ -62,15 +66,22 @@ from pydantic_ai.durable_exec import (
     durable_unit_scope,
     revalidate_function_call,
 )
-from pydantic_ai.durable_exec._engine_support import dump_json_function_args
+from pydantic_ai.durable_exec._engine_support import (
+    dump_json_function_args,
+    revalidate_function_args,
+    without_rejected_computed_fields,
+)
 from pydantic_ai.durable_exec._operation import EventStreamHandlerParams
+from pydantic_ai.durable_exec._toolset import guard_run_context
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, BinaryContent, CustomEvent, ImageUrl, UploadedFile
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.tools import GenerateToolJsonSchema, ToolDefinition
+from pydantic_ai.toolsets import FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai.usage import RunUsage
+
+from .revalidation_errors import assert_holds_no_input, text_without_url_version, upper_once
 
 
 @dataclass
@@ -108,6 +119,8 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert ctx.agent is agent
     assert ctx.root_capability is agent.root_capability
     assert ctx.tool_manager is None
+    # Set only on the context `on_deactivate` gets when the run ends, so a durable unit reads `None`, not a refusal.
+    assert ctx.run_error is None
 
     with pytest.raises(UserError, match="'messages' is not available on 'DurableRunContext' inside a durable unit"):
         ctx.messages
@@ -125,6 +138,113 @@ async def test_restore_rebuilds_carried_fields_and_guards_the_rest():
     assert [pending.enqueue_id for pending in effects.enqueued] == [enqueue_id]
     assert effects.emitted == [progress]
     assert progress.tool_name == 'capture'
+
+
+@dataclass
+class _Counted(AbstractCapability[None]):
+    @dataclass
+    class Counts:
+        calls: int = 0
+
+    counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts)
+    copy_counts: ClassVar[CapabilityState[Counts]] = CapabilityState(Counts, tool_access='copy')
+
+
+_STATE_REFUSAL = (
+    '`_Counted.counts` is not available inside a durable {unit}: capability state lives in the {container}, and a '
+    'change made here would be lost when the {unit} is replayed. Declare it with `CapabilityState(..., '
+    "tool_access='copy')` to give tools a copy whose changes are recorded with the {unit}, or read it in a "
+    'capability hook, which runs in {container}-level code, and pass what the operation needs as an argument.'
+)
+
+
+async def test_restore_refuses_capability_state():
+    """A unit outside the run's process can't reach the state the container holds, so reading it explains why.
+
+    A unit test: the restored context and its capability state never reach a provider, so no recorded exchange shows
+    them.
+    """
+    payloads: list[dict[str, Any]] = []
+    counted = _Counted()
+    agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))
+
+    @agent.tool
+    def capture(ctx: RunContext[None]) -> str:
+        counted.counts(ctx).calls += 1
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello')
+    ctx = DurableRunContext.restore(payloads[0], deps=None, agent=agent, engine_spec=SPEC)
+
+    with pytest.raises(UserError) as exc_info:
+        counted.counts(ctx)
+    assert str(exc_info.value) == _STATE_REFUSAL.format(unit='job', container='pipeline')
+    # A copy made inside the unit, such as a tool's `prepare` context, keeps the guard.
+    with pytest.raises(UserError, match='is not available inside a durable job'):
+        counted.counts(replace(ctx, retry=1))
+
+
+async def test_guarded_run_context_refuses_capability_state():
+    """The units of an in-process engine get the run's own context, guarded, so the state is refused there too.
+
+    A unit test: the guarded context and its capability state never reach a provider, so no recorded exchange shows
+    them.
+    """
+    guarded: list[RunContext[None]] = []
+    counted = _Counted()
+    agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))
+
+    @agent.tool
+    def capture(ctx: RunContext[None]) -> str:
+        counted.counts(ctx).calls += 1
+        guarded.append(guard_run_context(ctx, unit_noun='step', container_noun='workflow'))
+        return 'ok'
+
+    await agent.run('hello')
+
+    with pytest.raises(UserError) as exc_info:
+        counted.counts(guarded[0])
+    assert str(exc_info.value) == _STATE_REFUSAL.format(unit='step', container='workflow')
+
+
+async def test_restore_carries_copy_state_into_the_unit_and_records_its_change():
+    """A unit outside the run's process works on a copy of the `tool_access='copy'` state serialized at dispatch.
+
+    A unit test: the serialized context and the recorded state change never reach a provider, so no recorded exchange
+    shows them.
+    """
+    payloads: list[dict[str, Any]] = []
+    counted = _Counted()
+    agent = Agent(TestModel(), name='example', capabilities=[counted], deps_type=type(None))
+
+    @agent.tool
+    def capture(ctx: RunContext[None]) -> str:
+        counted.copy_counts(ctx).calls += 1
+        payloads.append(_round_trip(ctx))
+        return 'ok'
+
+    await agent.run('hello')
+    # The tool's own call scope holds its change, which the payload carries.
+    assert payloads[0]['_capability_state'] == {'_Counted.copy_counts': {'calls': 1}}
+
+    ctx = DurableRunContext.restore(payloads[0], deps=None, agent=agent, engine_spec=SPEC)
+    for _ in range(2):
+        # Each execution of the unit's body, such as a retry, starts from the dispatched value.
+        with recording_unit_side_effects() as effects:
+            counted.copy_counts(ctx).calls += 1
+            # A copy made inside the unit, such as a tool's `prepare` context, works on the same copy.
+            assert counted.copy_counts(replace(ctx, retry=1)).calls == 2
+        assert effects.capability_state == {
+            '_Counted.copy_counts': CapabilityStateWrite(base={'calls': 1}, value={'calls': 2})
+        }
+
+    # Outside a unit whose result carries its side effects, the change would be lost.
+    with pytest.raises(UserError) as exc_info:
+        counted.copy_counts(ctx)
+    assert str(exc_info.value) == snapshot(
+        "`_Counted.copy_counts` is declared with `tool_access='copy'`, but it's not available inside this durable job, such as a model request's, where an `event_stream_handler` runs: only a tool call's or a capability durable operation's job carries changes to capability state back to the pipeline, in its result. Read it in a capability hook, which runs in pipeline-level code, instead."
+    )
 
 
 async def test_tool_call_payload_carries_the_tools_capability():
@@ -1016,6 +1136,43 @@ async def test_dump_json_function_args_warns_once_about_a_secret_it_cant_send(ca
             assert dump_json_function_args(toolset, tool, validated, by_alias=True) == case.dumped
 
 
+class SealedA(TypedDict):
+    kind: Literal['a']
+    key: SecretBytes
+
+
+class SealedB(TypedDict):
+    kind: Literal['b']
+    key: SecretBytes
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+async def test_dump_json_function_args_sends_a_labelled_union_secret_masked(round_trip: bool):
+    """A secret in a `Tag`-labelled union choice is sent masked, with no warning, when every choice is labelled and the
+    argument has no other secret.
+
+    The choices of such a union aren't searched for secrets, so no serializer is built for the parameter, and the
+    JSON form of the dump holds `'**********'`, which is the secret the tool gets. Not a VCR test: no model request
+    is involved.
+    """
+
+    def seal(labeled: Annotated[SealedA, Tag('a')] | Annotated[SealedB, Tag('b')]) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([seal])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['seal']
+    validated = tool.args_validator.validate_python({'labeled': {'kind': 'b', 'key': b'text'}})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped is validated
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    assert shipped == snapshot({'labeled': {'kind': 'b', 'key': '**********'}})
+
+
 class Referenced(BaseModel):
     token: SecretStr
 
@@ -1095,6 +1252,96 @@ async def test_dump_json_function_args_leaves_arguments_without_secrets_as_they_
         dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
         assert dumped is validated
         assert JSON_CODEC.dump(dict[str, Any], dumped) == wire
+
+
+class StrictOrder(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    qty: int
+
+    @computed_field(alias='twice')
+    @property
+    def doubled(self) -> int:
+        return self.qty * 2  # pragma: no cover
+
+
+class StrictTransfer(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    destination: int = Field(0, validation_alias='recipient')
+
+
+class Route(BaseModel):
+    @computed_field
+    @property
+    def destination(self) -> str:
+        return 'home'  # pragma: no cover
+
+
+async def test_without_rejected_computed_fields_keeps_a_field_named_like_a_computed_field():
+    """An extra input named like a computed field elsewhere, but also like an ordinary field, stays rejected.
+
+    Dumped by name, `StrictTransfer.destination` is an extra input to the model that takes it as `recipient`, so
+    leaving it out as `Route`'s computed field would run the tool with the default instead of the value it was
+    called with. Not a VCR test: no model request is involved.
+    """
+
+    def transfer(transfer: StrictTransfer, route: Route) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([transfer])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['transfer']
+
+    dumped = {'transfer': {'destination': 22}, 'route': {'destination': 'home'}}
+    with pytest.raises(ValidationError) as exc_info:
+        revalidate_function_args(toolset, tool, dumped)
+    assert without_rejected_computed_fields(toolset, tool, dumped, exc_info.value) is None
+
+
+async def test_without_rejected_computed_fields_leaves_out_only_those():
+    """Arguments dumped with their computed fields lose the ones `extra='forbid'` rejected, by name or alias.
+
+    Anything else the revalidation rejected, or a location that isn't a path into the arguments, leaves them as they
+    are, and so does a tool whose arguments `revalidate_function_args` doesn't validate with the function's schema.
+    Not a VCR test: no model request is involved.
+    """
+
+    def ship(orders: list[StrictOrder], label: str) -> str:
+        return 'ok'  # pragma: no cover
+
+    toolset = FunctionToolset[None]([ship])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['ship']
+
+    def rejection(tool_args: dict[str, Any]) -> ValidationError:
+        with pytest.raises(ValidationError) as exc_info:
+            revalidate_function_args(toolset, tool, tool_args)
+        return exc_info.value
+
+    dumped = {'orders': [{'qty': 1, 'doubled': 2}, {'qty': 3, 'twice': 6}], 'label': 'x'}
+    stripped = without_rejected_computed_fields(toolset, tool, dumped, rejection(dumped))
+    assert stripped == {'orders': [{'qty': 1}, {'qty': 3}], 'label': 'x'}
+    assert dumped == {'orders': [{'qty': 1, 'doubled': 2}, {'qty': 3, 'twice': 6}], 'label': 'x'}
+    assert stripped is not None
+    assert revalidate_function_args(toolset, tool, stripped) == {
+        'orders': [StrictOrder(qty=1), StrictOrder(qty=3)],
+        'label': 'x',
+    }
+
+    invalid = {'orders': [{'qty': 'many', 'doubled': 2}], 'label': 'x'}
+    assert without_rejected_computed_fields(toolset, tool, invalid, rejection(invalid)) is None
+
+    # An extra input that isn't a computed field is the caller's, so it stays rejected.
+    unknown = {'orders': [{'qty': 1, 'bogus': 2}], 'label': 'x'}
+    assert without_rejected_computed_fields(toolset, tool, unknown, rejection(unknown)) is None
+
+    for loc in [('orders', 'StrictOrder', 'doubled'), ('orders', 0, 'doubled')]:
+        error = ValidationError.from_exception_data('ship', [{'type': 'extra_forbidden', 'loc': loc, 'input': 2}])
+        assert without_rejected_computed_fields(toolset, tool, {'orders': [{'qty': 1}], 'label': 'x'}, error) is None
+
+    unvalidated = replace(tool, args_validator=SchemaValidator(core_schema.dict_schema()))
+    assert without_rejected_computed_fields(toolset, unvalidated, dumped, rejection(dumped)) is None
 
 
 async def test_dump_json_function_args_round_trips_computed_fields_keeping_set_file_fields():
@@ -1911,6 +2158,11 @@ class TextOrBytesSecret(BaseModel):
     token: Secret[str | bytes]
 
 
+class LabelledTextOrBytesSecret(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    token: Secret[Annotated[str, Tag('a')] | Annotated[bytes, Tag('b')]]
+
+
 class OwnSchema(BaseModel):
     model_config = ConfigDict(val_json_bytes='base64')
     key: StrippedSecret
@@ -1930,6 +2182,10 @@ def secret_subclass_with_a_text_schema(cfg: TextSubclass) -> str:
 
 
 def secret_of_text_or_bytes(mixed: TextOrBytesSecret) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def labelled_secret_of_text_or_bytes(mixed: LabelledTextOrBytesSecret) -> str:
     return 'ok'  # pragma: no cover
 
 
@@ -2012,6 +2268,12 @@ SHARED_KEY = SecretBytes(b'text')
             {'mixed': {'token': Secret(b'text')}},
             {'mixed': {'token': b'text'}},
             id='secret-of-text-or-bytes',
+        ),
+        pytest.param(
+            labelled_secret_of_text_or_bytes,
+            {'mixed': {'token': Secret(b'text')}},
+            {'mixed': {'token': b'text'}},
+            id='labelled-secret-of-text-or-bytes',
         ),
         pytest.param(
             secret_subclass_with_its_own_schema,
@@ -2182,3 +2444,345 @@ async def test_dump_json_function_args_encodes_the_secret_bytes_of_a_single_mode
     params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
     revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
     assert _revealed(revalidated) == _revealed(validated)
+
+
+def pick_tag(value: Any) -> str:
+    """A discriminator of the user's own, which picks between choices that read the bytes the same way."""
+    return 'a' if value else 'b'
+
+
+TaggedBytes = Annotated[bytes, Tag('a')] | Annotated[bytes, Tag('b')]
+DiscriminatedBytes = Annotated[TaggedBytes, Discriminator(pick_tag)]
+
+
+class Base64Tagged(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    tagged: Secret[TaggedBytes]
+    discriminated: Secret[DiscriminatedBytes]
+
+
+class HexTagged(BaseModel):
+    model_config = ConfigDict(val_json_bytes='hex')
+    tagged: Secret[TaggedBytes]
+    discriminated: Secret[DiscriminatedBytes]
+
+
+def use_base64_tagged(keys: Base64Tagged) -> str:
+    return 'ok'  # pragma: no cover
+
+
+def use_hex_tagged(keys: HexTagged) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('round_trip', [False, True])
+@pytest.mark.parametrize(
+    'function,sent',
+    [
+        pytest.param(use_base64_tagged, 'dGV4dA==', id='base64'),
+        pytest.param(use_hex_tagged, '74657874', id='hex'),
+    ],
+)
+async def test_dump_json_function_args_encodes_secret_bytes_of_a_labelled_union(
+    function: Callable[..., str], sent: str, round_trip: bool
+):
+    """A `Secret` over a `Tag`-labelled union of bytes, with or without a `Discriminator`, is encoded like `Secret[bytes]`.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(
+        {'keys': {'tagged': Secret(b'text'), 'discriminated': Secret(b'text')}}
+    )
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True, round_trip=round_trip)
+
+    assert dumped == {'keys': {'tagged': sent, 'discriminated': sent}}
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams(function.__name__, tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class BesideLabelled(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    token: Secret[Annotated[str, Tag('a')] | Annotated[int, Tag('b')]]
+    key: SecretBytes
+
+
+def use_beside_labelled(keys: BesideLabelled) -> str:
+    return 'ok'  # pragma: no cover
+
+
+@pytest.mark.parametrize('token', ['t', 1])
+async def test_dump_json_function_args_encodes_secret_bytes_beside_a_labelled_secret_without_bytes(token: str | int):
+    """A `Secret` over a labelled union without bytes doesn't keep the bytes beside it from getting their mode.
+
+    Not a VCR test: no model request is involved.
+    """
+    toolset = FunctionToolset[None]([use_beside_labelled])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['use_beside_labelled']
+    validated = tool.args_validator.validate_python({'keys': {'token': Secret(token), 'key': b'text'}})
+
+    dumped = dump_json_function_args(toolset, tool, validated, by_alias=True)
+
+    assert dumped == {'keys': {'token': token, 'key': 'dGV4dA=='}}
+    shipped = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], dumped))
+    params = ToolsetCallToolParams('use_beside_labelled', tool_args=shipped, ctx=ctx, tool=tool)
+    revalidated = (await revalidate_function_call(toolset, params, engine_spec=SPEC)).tool_args
+    assert _revealed(revalidated) == _revealed(validated)
+
+
+class FieldNamedComputedFields(BaseModel):
+    computed_fields: dict[str, int]
+
+
+def test_a_field_named_computed_fields_is_not_read_as_a_schemas_computed_fields():
+    """A tool argument model with an ordinary field named `computed_fields` registers, and isn't read as having any.
+
+    Not a VCR test: no model request is involved, only building the tool's schema.
+    """
+
+    def tool(named: FieldNamedComputedFields) -> int:
+        return len(named.computed_fields)  # pragma: no cover
+
+    assert function_schema(tool, GenerateToolJsonSchema).computed_field_names == frozenset()
+
+
+def _custom_once(value: str) -> str:
+    if value.isupper():
+        raise PydanticCustomError('not_{kind}', 'already {state}', {'state': 'normalized'})
+    return value.upper()
+
+
+def _known_type_once(value: str) -> str:
+    """A custom error that takes the type name of one of Pydantic's own."""
+    if value.isupper():
+        raise PydanticCustomError('value_error', 'already normalized')
+    return value.upper()
+
+
+def _raise_type_error(value: str) -> str:
+    raise TypeError('already normalized')
+
+
+def _mismatched_type_once(value: str) -> str:
+    """A custom error that takes the type name of a Pydantic one with another message."""
+    if value.isupper():
+        raise PydanticCustomError('missing', 'already normalized')
+    return value.upper()
+
+
+def _template_once(value: str) -> str:
+    """A custom error whose message quotes a value that holds its own placeholder."""
+    if value.startswith('checked: '):
+        raise PydanticCustomError('bad_template', 'Bad template: {value}', {'value': value})
+    return f'checked: {value}'
+
+
+class _Patient(BaseModel):
+    name: Annotated[str, AfterValidator(upper_once)]
+
+
+async def _revalidation_error(function: Callable[..., str], model_args: dict[str, Any]) -> ValidationError:
+    """The error from validating again what the tool's first validation of `model_args` produced."""
+    toolset = FunctionToolset[None]([function])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))[function.__name__]
+    validated = tool.args_validator.validate_python(model_args)
+    wire = JSON_CODEC.load(dict[str, Any], JSON_CODEC.dump(dict[str, Any], validated))
+    with pytest.raises(ValidationError) as exc_info:
+        await revalidate_function_call(
+            toolset,
+            ToolsetCallToolParams(function.__name__, tool_args=wire, ctx=ctx, tool=None),
+            engine_spec=SPEC,
+        )
+    return exc_info.value
+
+
+async def test_revalidation_error_leaves_out_every_input() -> None:
+    """Not a VCR test: the arguments are validated again without a model request.
+
+    The location and message of each error stay as Pydantic wrote them, dict keys included.
+    """
+
+    def note(
+        text: Annotated[str, AfterValidator(upper_once)],
+        patients: dict[str, _Patient],
+        custom: Annotated[str, AfterValidator(_custom_once)],
+        known: Annotated[str, AfterValidator(_known_type_once)],
+        mismatched: Annotated[str, AfterValidator(_mismatched_type_once)],
+    ) -> str:
+        return text  # pragma: no cover
+
+    error = await _revalidation_error(
+        note,
+        {
+            'text': 'secret one',
+            'patients': {'secret_key': {'name': 'secret two'}},
+            'custom': 'secret three',
+            'known': 'secret four',
+            'mismatched': 'secret five',
+        },
+    )
+
+    assert_holds_no_input(error)
+    assert text_without_url_version(error) == snapshot("""\
+5 validation errors for note
+text
+  Value error, already normalized [type=value_error]
+    For further information visit https://errors.pydantic.dev/VERSION/v/value_error
+patients.secret_key.name
+  Value error, already normalized [type=value_error]
+    For further information visit https://errors.pydantic.dev/VERSION/v/value_error
+custom
+  already normalized [type=not_{kind}]
+known
+  already normalized [type=value_error]
+mismatched
+  already normalized [type=missing]\
+""")
+    assert [(d['type'], d['loc'], sorted(d.get('ctx', {}))) for d in error.errors()] == snapshot(
+        [
+            ('value_error', ('text',), ['error']),
+            ('value_error', ('patients', 'secret_key', 'name'), ['error']),
+            ('not_{kind}', ('custom',), ['message']),
+            ('value_error', ('known',), ['message']),
+            ('missing', ('mismatched',), ['message']),
+        ]
+    )
+
+
+async def test_revalidation_error_read_by_name_leaves_out_every_input() -> None:
+    """Not a VCR test: no model request is involved. The arguments cross by Python name, so the alias reading fails
+    and they're read by name."""
+
+    def book(guest: Annotated[str, Field(alias='guestName')], text: Annotated[str, AfterValidator(upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    error = await _revalidation_error(book, {'guestName': 'secret guest', 'text': 'secret words'})
+
+    assert_holds_no_input(error)
+    assert [(d['loc'], d['msg']) for d in error.errors()] == snapshot([(('text',), 'Value error, already normalized')])
+
+
+async def test_error_read_by_name_does_not_chain_the_alias_reading() -> None:
+    """Not a VCR test: no model request is involved. An error Pydantic doesn't turn into a `ValidationError` must not
+    chain the alias reading's, which quotes the arguments."""
+
+    def book(
+        guest: Annotated[str, Field(alias='guestName')],
+        text: Annotated[str, Field(alias='textName'), AfterValidator(_raise_type_error)],
+    ) -> str:
+        return text  # pragma: no cover
+
+    toolset = FunctionToolset[None]([book])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    with pytest.raises(TypeError) as exc_info:
+        await revalidate_function_call(
+            toolset,
+            ToolsetCallToolParams('book', tool_args={'guest': 'secret', 'text': 'SECRET'}, ctx=ctx, tool=None),
+            engine_spec=SPEC,
+        )
+    assert exc_info.value.__context__ is None
+
+
+async def test_revalidation_error_does_not_fill_in_a_custom_message_again() -> None:
+    """Not a VCR test: the arguments are validated again without a model request. A message is kept as it was, even
+    when a value it quotes reads like one of its placeholders."""
+
+    def note(text: Annotated[str, AfterValidator(_template_once)]) -> str:
+        return text  # pragma: no cover
+
+    error = await _revalidation_error(note, {'text': 'Dear {value}, hi'})
+
+    message = 'Bad template: checked: Dear {value}, hi'
+    assert [(detail['type'], detail['msg'], detail.get('ctx')) for detail in error.errors()] == [
+        ('bad_template', message, {'message': message})
+    ]
+
+
+class _Revalidating(WrapperToolset[object]):
+    """Validates each call's arguments again, as a durable unit does, with the error reaching the run directly."""
+
+    async def call_tool(
+        self, name: str, tool_args: dict[str, Any], ctx: RunContext[object], tool: ToolsetTool[object]
+    ) -> object:
+        assert isinstance(self.wrapped, FunctionToolset)
+        params = await revalidate_function_call(
+            self.wrapped,
+            ToolsetCallToolParams(name, tool_args=tool_args, ctx=ctx, tool=None),
+            engine_spec=SPEC,
+        )
+        return await super().call_tool(name, params.tool_args, ctx, tool)  # pragma: no cover
+
+
+async def test_revalidation_error_retry_message_does_not_show_a_null_input() -> None:
+    """Not a VCR test: a `FunctionModel` calls the tool. The retry message the model gets back must not read as if it
+    had sent `null`."""
+
+    def note(text: Annotated[str, AfterValidator(upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    retries: list[ToolReturnPart] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        retries.extend(part for part in messages[-1].parts if isinstance(part, ToolReturnPart))
+        if retries:
+            return ModelResponse(parts=[TextPart('gave up')])
+        return ModelResponse(parts=[ToolCallPart('note', {'text': 'secret'})])
+
+    agent = Agent(FunctionModel(model), toolsets=[_Revalidating(FunctionToolset[object]([note]))])
+    await agent.run('go')
+
+    [retry] = retries
+    assert retry.outcome == 'retried'
+    text = retry.model_response_str()
+    assert '"input":"[not shown]"' in text
+    assert 'secret' not in text.lower()
+
+
+class _Priced(BaseModel):
+    """A model that rejects its computed field as an extra input, and a name it already normalized."""
+
+    model_config = ConfigDict(extra='forbid')
+
+    name: str
+
+    @computed_field
+    @property
+    def label(self) -> str:
+        return self.name  # pragma: no cover
+
+    @model_validator(mode='after')
+    def normalize(self) -> _Priced:
+        if self.name.isupper():
+            raise ValueError('already normalized')
+        return self  # pragma: no cover
+
+
+async def test_revalidation_error_after_leaving_out_computed_fields_holds_no_input() -> None:
+    """Not a VCR test: no model request is involved. The arguments rejected for a computed field are validated
+    again without it, and that validation fails too. It calls `revalidate_function_args` as only the Hatchet
+    transport leaves computed fields out, which `revalidate_function_call` never does."""
+
+    def note(item: _Priced, count: int) -> str:
+        return item.name  # pragma: no cover
+
+    toolset = FunctionToolset[None]([note])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['note']
+
+    with pytest.raises(ValidationError) as exc_info:
+        revalidate_function_args(
+            toolset,
+            tool,
+            {'item': {'name': 'SECRET', 'label': 'secret'}, 'count': 1},
+            drop_rejected_computed_fields=True,
+        )
+
+    assert_holds_no_input(exc_info.value)
+    assert [(detail['type'], detail['loc']) for detail in exc_info.value.errors()] == [('value_error', ('item',))]

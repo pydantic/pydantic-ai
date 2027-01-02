@@ -17,7 +17,7 @@ from opentelemetry import baggage as otel_baggage, context as otel_context
 from opentelemetry.baggage import set_baggage
 from opentelemetry.context import attach, detach
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import Base64Bytes, BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -61,7 +61,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput
+from pydantic_ai.output import OutputContext, PromptedOutput, TextOutput, ToolOutput
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolRequests,
@@ -356,6 +356,8 @@ def test_logfire(
                     ]
                 )
             ),
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{"pydantic_ai.toolsets.FunctionToolset":[{}]}',
             'metadata': '{"env":"test"}',
             'logfire.json_schema': IsJson(
                 snapshot(
@@ -363,6 +365,8 @@ def test_logfire(
                         'type': 'object',
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'metadata': {'type': 'array'},
                             'final_result': {'type': 'object'},
                         },
@@ -534,6 +538,7 @@ def test_logfire(
             'logfire.span_type': 'span',
             'gen_ai.agent.name': 'my_agent',
             'gen_ai.agent.call.id': IsStr(),
+            'pydantic_ai.active_capabilities': ('instrumentation', 'tool_search'),
             'logfire.msg': 'chat test',
             'gen_ai.response.model': 'test',
             'gen_ai.usage.input_tokens': 51,
@@ -851,6 +856,8 @@ def test_instructions_with_structured_output(
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"Here are some instructions"}]',
             'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":false}]',
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{}',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -859,6 +866,8 @@ def test_instructions_with_structured_output(
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
                             'pydantic_ai.instructions': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -945,6 +954,8 @@ def test_instructions_with_structured_output_exclude_content(get_logfire_summary
                 )
             ),
             'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":false}]',
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{}',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -952,6 +963,8 @@ def test_instructions_with_structured_output_exclude_content(get_logfire_summary
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'pydantic_ai.instructions': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -1415,6 +1428,8 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                 )
             ),
             'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":false}]',
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{}',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -1422,6 +1437,8 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'pydantic_ai.instructions': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -1502,6 +1519,7 @@ def test_instructions_with_structured_output_exclude_content_v2_v3(
             'logfire.msg': 'chat test',
             'gen_ai.agent.name': 'my_agent',
             'gen_ai.agent.call.id': IsStr(),
+            'pydantic_ai.active_capabilities': ('instrumentation', 'tool_search'),
             'gen_ai.input.messages': IsJson(snapshot([{'role': 'user', 'parts': [{'type': 'text'}]}])),
             'pydantic_ai.instructions': '[{"source":{"kind":"agent"},"name":null,"dynamic":false}]',
             'gen_ai.output.messages': IsJson(
@@ -1602,9 +1620,21 @@ async def test_aggregated_usage_attribute_names_default(capfire: CaptureLogfire)
                 {'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]},
                 {'role': 'assistant', 'parts': [{'type': 'text', 'content': 'Hello!'}]},
             ],
+            'pydantic_ai.capabilities': {
+                'pydantic_ai.capabilities.Instrumentation': [
+                    {'id': 'instrumentation', 'defer_loading': False, 'active': True}
+                ],
+                'pydantic_ai.capabilities.ToolSearch': [{'id': 'tool_search', 'defer_loading': False, 'active': True}],
+            },
+            'pydantic_ai.toolsets': {},
             'logfire.json_schema': {
                 'type': 'object',
-                'properties': {'pydantic_ai.all_messages': {'type': 'array'}, 'final_result': {'type': 'object'}},
+                'properties': {
+                    'pydantic_ai.all_messages': {'type': 'array'},
+                    'pydantic_ai.capabilities': {'type': 'object'},
+                    'pydantic_ai.toolsets': {'type': 'object'},
+                    'final_result': {'type': 'object'},
+                },
             },
         }
     )
@@ -1782,6 +1812,7 @@ async def test_feedback(capfire: CaptureLogfire) -> None:
                     'gen_ai.conversation.id': IsStr(),
                     'gen_ai.agent.name': 'my_agent',
                     'gen_ai.agent.call.id': IsStr(),
+                    'pydantic_ai.active_capabilities': ('instrumentation', 'tool_search'),
                     'gen_ai.usage.input_tokens': 51,
                     'gen_ai.usage.output_tokens': 4,
                     'gen_ai.response.model': 'test',
@@ -1834,10 +1865,21 @@ async def test_feedback(capfire: CaptureLogfire) -> None:
                         {'role': 'user', 'parts': [{'type': 'text', 'content': 'Hello'}]},
                         {'role': 'assistant', 'parts': [{'type': 'text', 'content': 'success (no tool calls)'}]},
                     ],
+                    'pydantic_ai.capabilities': {
+                        'pydantic_ai.capabilities.Instrumentation': [
+                            {'id': 'instrumentation', 'defer_loading': False, 'active': True}
+                        ],
+                        'pydantic_ai.capabilities.ToolSearch': [
+                            {'id': 'tool_search', 'defer_loading': False, 'active': True}
+                        ],
+                    },
+                    'pydantic_ai.toolsets': {},
                     'logfire.json_schema': {
                         'type': 'object',
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'final_result': {'type': 'object'},
                         },
                     },
@@ -2024,6 +2066,173 @@ def test_include_tool_args_span_attributes(
                     'gen_ai.agent.call.id': IsStr(),
                 }
             )
+
+
+class _NoJsonForm:
+    def __str__(self) -> str:
+        return 'no JSON form'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    'data,recorded',
+    [
+        (b'hello', snapshot('{"data":"hello"}')),
+        (b'\x89PNG\xff', snapshot('{"data":"iVBOR_8="}')),
+        ('\udc80', snapshot('{"data":"\\udc80"}')),
+        ([b'\xff', '\udc80'], snapshot('{"data":["_w==","\\udc80"]}')),
+        (_NoJsonForm(), snapshot('{"data":"no JSON form"}')),
+    ],
+    ids=['utf8', 'non-utf8', 'lone-surrogate', 'both', 'no-json-form'],
+)
+def test_unencodable_tool_args_span_attributes(
+    get_logfire_summary: Callable[[], LogfireSummary], data: object, recorded: str
+) -> None:
+    """Arguments that can't be written as JSON are recorded as base64, escapes or their `str()`, not raised."""
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Explicit usage: estimating it fails on every one of these arguments but the UTF-8 one (#20418).
+        usage = RequestUsage(input_tokens=1, output_tokens=1)
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('decode_data', {'data': data})], usage=usage)
+        return ModelResponse(parts=[TextPart('done')], usage=usage)
+
+    agent = Agent(FunctionModel(model_function), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    def decode_data(data: object) -> str:
+        return 'decoded'
+
+    assert agent.run_sync('Decode the data.').output == 'done'
+
+    tool_attributes = next(
+        attributes
+        for attributes in get_logfire_summary().attributes.values()
+        if attributes.get('gen_ai.tool.name') == 'decode_data'
+    )
+    assert tool_attributes['gen_ai.tool.call.arguments'] == recorded
+
+
+_CIRCULAR: list[object] = []
+_CIRCULAR.append(_CIRCULAR)
+
+
+class _Base64InputModel(BaseModel):
+    model_config = ConfigDict(val_json_bytes='base64')
+    data: bytes
+
+
+def _decode_model_with_count(model: _Base64InputModel, count: int) -> str:
+    return 'decoded'
+
+
+class _ExcludedFieldModel(_Base64InputModel):
+    note: str = Field('not-for-dumps', exclude=True)
+
+
+def _decode_excluded_field_model_with_count(model: _ExcludedFieldModel, count: int) -> str:
+    return 'decoded'
+
+
+def _decode_base64(data: Base64Bytes) -> str:
+    return 'decoded'
+
+
+def _decode_base64_with_count(data: Base64Bytes, count: int) -> str:
+    return 'decoded'
+
+
+def _decode_object(data: object) -> str:
+    return 'decoded'
+
+
+def _decode_object_with_count(data: object, count: int) -> str:
+    return 'decoded'
+
+
+def _decode_mapping(data: dict[str, object]) -> str:
+    return 'decoded'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize(
+    'output_function,args,recorded',
+    [
+        (_decode_base64, '{"data":"aGVsbG8="}', snapshot('"hello"')),
+        (_decode_base64, '{"data":"iVBOR/8="}', snapshot('"iVBOR_8="')),
+        (_decode_base64_with_count, '{"data":"aGVsbG8=","count":1}', snapshot('{"data":"hello","count":1}')),
+        (_decode_base64_with_count, '{"data":"iVBOR/8=","count":1}', snapshot('{"data":"iVBOR_8=","count":1}')),
+        (_decode_object, {'data': '\udc80'}, snapshot('"\\udc80"')),
+        (_decode_object, {'data': {b'\xff': '\udc80'}}, snapshot('{"_w==":"\\udc80"}')),
+        (_decode_object, {'data': _NoJsonForm()}, snapshot('"no JSON form"')),
+        (_decode_object, {'data': _CIRCULAR}, snapshot('"[[...]]"')),
+        (_decode_object_with_count, {'data': _NoJsonForm(), 'count': 1}, snapshot('{"data":"no JSON form","count":1}')),
+        (_decode_mapping, {'data': {'k': _NoJsonForm()}}, snapshot('{"k":"no JSON form"}')),
+        (
+            _decode_mapping,
+            {'data': {'data': b'hello', 'other': b'\x89PNG\xff'}},
+            snapshot('{"data":"hello","other":"iVBOR_8="}'),
+        ),
+        # A model that can't serialize its own `bytes` is recorded as its text, as on tool spans; `count` stays apart.
+        (
+            _decode_model_with_count,
+            '{"model":{"data":"//4="},"count":1}',
+            snapshot('{"model":"data=b\'\\\\xff\\\\xfe\'","count":1}'),
+        ),
+        # Its text would include the excluded field, so only its type is recorded.
+        (
+            _decode_excluded_field_model_with_count,
+            '{"model":{"data":"//4="},"count":1}',
+            snapshot('{"model":"Unable to serialize: _ExcludedFieldModel","count":1}'),
+        ),
+    ],
+    ids=[
+        'utf8',
+        'non-utf8',
+        'utf8-arguments',
+        'non-utf8-arguments',
+        'lone-surrogate',
+        'bytes-key',
+        'no-json-form',
+        'circular',
+        'no-json-form-arguments',
+        'no-json-form-mapping',
+        'mapping-utf8-sibling',
+        'model-arguments',
+        'excluded-field-model-arguments',
+    ],
+)
+def test_unencodable_output_function_args_span_attributes(
+    get_logfire_summary: Callable[[], LogfireSummary],
+    output_function: Callable[..., str],
+    args: str | dict[str, object],
+    recorded: str,
+) -> None:
+    """Arguments that can't be written as JSON are recorded as base64, their `str()` or their type, not raised.
+
+    This is not a VCR test: the change is in how span attributes encode arguments, and several of these
+    values, such as a circular list, can't be carried by a provider response.
+    """
+
+    def model_function(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # Explicit usage: estimating it fails on some of these arguments (#20418).
+        usage = RequestUsage(input_tokens=1, output_tokens=1)
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)], usage=usage)
+
+    agent = Agent(
+        FunctionModel(model_function),
+        output_type=ToolOutput(output_function),
+        capabilities=[Instrumentation(settings=InstrumentationSettings())],
+    )
+
+    assert agent.run_sync('Decode the data.').output == 'decoded'
+
+    output_attributes = next(
+        attributes
+        for attributes in get_logfire_summary().attributes.values()
+        if attributes.get('gen_ai.tool.name') == 'final_result'
+    )
+    assert output_attributes['gen_ai.tool.call.arguments'] == recorded
 
 
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
@@ -3333,6 +3542,8 @@ def test_static_function_instructions_in_agent_run_span(
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"Here are some instructions"}]',
             'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{}',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -3341,6 +3552,8 @@ def test_static_function_instructions_in_agent_run_span(
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
                             'pydantic_ai.instructions': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -3529,6 +3742,8 @@ def test_dynamic_function_instructions_in_agent_run_span(
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"This is step 2"}]',
             'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{}',
             'pydantic_ai.variable_instructions': True,
             'logfire.json_schema': IsJson(
                 snapshot(
@@ -3538,6 +3753,8 @@ def test_dynamic_function_instructions_in_agent_run_span(
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
                             'pydantic_ai.instructions': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'pydantic_ai.variable_instructions': {},
                             'final_result': {'type': 'object'},
                         },
@@ -3671,6 +3888,8 @@ def test_function_instructions_with_history_in_agent_run_span(
                 )
             ),
             'pydantic_ai.new_message_index': 2,
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{}',
             'gen_ai.system_instructions': '[{"type":"text","content":"Instructions for the current agent run"}]',
             'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
             'logfire.json_schema': IsJson(
@@ -3680,6 +3899,8 @@ def test_function_instructions_with_history_in_agent_run_span(
                         'properties': {
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'pydantic_ai.new_message_index': {},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'gen_ai.system_instructions': {'type': 'array'},
                             'pydantic_ai.instructions': {'type': 'array'},
                             'final_result': {'type': 'object'},
@@ -3784,6 +4005,8 @@ async def test_run_stream(
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"Instructions for the current agent run"}]',
             'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{}',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -3792,6 +4015,8 @@ async def test_run_stream(
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
                             'pydantic_ai.instructions': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -3863,6 +4088,8 @@ def test_run_stream_sync(get_logfire_summary: Callable[[], LogfireSummary]) -> N
             ),
             'gen_ai.system_instructions': '[{"type":"text","content":"Instructions for the current agent run"}]',
             'pydantic_ai.instructions': '[{"source":null,"name":null,"dynamic":true}]',
+            'pydantic_ai.capabilities': '{"pydantic_ai.capabilities.Instrumentation":[{"id":"instrumentation","defer_loading":false,"active":true}],"pydantic_ai.capabilities.ToolSearch":[{"id":"tool_search","defer_loading":false,"active":true}]}',
+            'pydantic_ai.toolsets': '{}',
             'logfire.json_schema': IsJson(
                 snapshot(
                     {
@@ -3871,6 +4098,8 @@ def test_run_stream_sync(get_logfire_summary: Callable[[], LogfireSummary]) -> N
                             'pydantic_ai.all_messages': {'type': 'array'},
                             'gen_ai.system_instructions': {'type': 'array'},
                             'pydantic_ai.instructions': {'type': 'array'},
+                            'pydantic_ai.capabilities': {'type': 'object'},
+                            'pydantic_ai.toolsets': {'type': 'object'},
                             'final_result': {'type': 'object'},
                         },
                     }
@@ -6879,9 +7108,11 @@ def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatc
     convert_request = InstrumentationSettings._request_otel_messages  # pyright: ignore[reportPrivateUsage]
     convert_response = InstrumentationSettings._response_otel_message  # pyright: ignore[reportPrivateUsage]
 
-    def counting_request(self: InstrumentationSettings, message: ModelRequest) -> list[_otel_messages.ChatMessage]:
+    def counting_request(
+        self: InstrumentationSettings, message: ModelRequest, mcp_url_ids: frozenset[str]
+    ) -> list[_otel_messages.ChatMessage]:
         converted.append(id(message))
-        return convert_request(self, message)
+        return convert_request(self, message, mcp_url_ids)
 
     def counting_response(
         self: InstrumentationSettings, message: ModelResponse, sensitive_names: set[str]

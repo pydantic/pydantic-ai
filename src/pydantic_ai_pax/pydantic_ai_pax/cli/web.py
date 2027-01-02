@@ -80,8 +80,8 @@ async def run_web(
     workspace = None
     if resume and resume_from is None and (saved := await _start_in(store=store, conversation_id=resume)):
         workspace, project = saved
-    if project.pending_notice is not None:
-        console.print(project.pending_notice, markup=False)
+    for notice in project.notices:
+        console.print(notice, markup=False)
     shell = _web_session(
         settings_for=settings_for,
         project=project,
@@ -216,7 +216,8 @@ async def _serve_web(
                     ) as notice:
                         await shell.loader.load_all()
                         if _loaded_web(shell.loader) is None:
-                            await shell.loader.load(WEB, reason='startup')
+                            with shell.loader.starting():
+                                await shell.loader.load(WEB, reason='startup')
                         web = _loaded_web(shell.loader)
                         assert web is not None, 'a failed load raises'
                         # An agent of your own gets its approvals answered in the browser, but no tool it didn't define.

@@ -103,5 +103,5 @@ class DynamicOutputToolset(FunctionToolset[AgentDepsT]):
             name: Name of this run's active output schema to deactivate.
         """
         # Run-scoped deactivation executes in `DynamicOutput.after_tool_execute` (reading `args['name']`)
-        # so it uses the per-run clone's pinned record even when tools execute in a separate Temporal activity.
+        # so it uses the run's pinned record even when tools execute in a separate Temporal activity.
         return ''

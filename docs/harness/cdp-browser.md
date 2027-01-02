@@ -16,8 +16,6 @@ typed, one-action-per-call browsing, use [Playwright Browser](playwright.md) ins
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/cdp_browser/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: CDP Browser: drive a throwaway Chrome tab with raw CDP commands
@@ -83,7 +81,8 @@ With `wait_for_event`, such as `'Page.loadEventFired'`, it waits for that event 
   root=root)`, which returns an `OutsideUpload` (the path as written, and the file Chrome would read) for each file from
   outside `root` (every file, with `root=None`). It follows symlinks, retries relative paths (Chrome resolves them
   against its host process's directory) and paths holding a NUL, and counts a network path as outside without
-  resolving it, since that would contact its server.
+  resolving it, since that would contact its server. For the same reason it stops at a Windows symlink to a network
+  share, and counts the file behind it as outside.
 - `Page.navigate` only opens `http://` and `https://` URLs, and a URL the egress policy refuses is a retry that
   names the reason.
 - `Page.captureScreenshot` returns the image as image content, so a vision model sees the page rather than a base64
@@ -132,14 +131,14 @@ The tool allows three retries in a row, since CDP mistakes are common and the mo
 | Option | Default | Purpose |
 |---|---|---|
 | `headless` | `True` | Run Chrome without a window. A headed run shares the desktop's clipboard, and the model can paste from it. |
-| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which keeps network prediction on (see [Egress](#egress-and-ssrf)). |
+| `chrome_path` | `None` | The Chrome or Chromium binary. `None` reads `CHROME_PATH`, then searches the usual install locations. Do not use `chrome-headless-shell`, which does not read the guard's profile settings, so it keeps network prediction on (see [Egress](#egress-and-ssrf)). |
 | `chrome_sandbox` | `True` | Run Chrome with its renderer sandbox. Turn it off only where the sandbox cannot start (see [Limitations](#limitations)). |
-| `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile)). |
+| `user_data_dir` | `None` | A Chrome profile directory to use and keep across runs, or a sync/async callable `(ctx: RunContext) -> str \| Path` for per-run isolation; `None` gives each run a throwaway one (see [Keeping a profile](#keeping-a-profile) and [Multi-tenant configuration](#multi-tenant-configuration)). |
 | `extra_args` | `()` | More Chrome flags, added after the ones `CDPBrowser` always passes. Flags it sets itself, such as `--proxy-server`, `--user-data-dir` or `--disable-features`, flags that open pages or leave the profile, such as `--app`, `--incognito` or `--profile-directory`, and anything not starting with `--` raise `UserError`. |
 | `allowed_methods` | `DEFAULT_ALLOWED_CDP_METHODS` | The CDP commands the model may send. |
-| `allowed_domains` | `None` | Egress allowlist for navigation and data requests; `None` allows every public host (see [Egress](#egress-and-ssrf)). |
+| `allowed_domains` | `None` | Egress allowlist for navigation and data requests, or a sync/async callable `(ctx: RunContext) -> list[str]` for per-run policies; `None` allows every public host (see [Egress](#egress-and-ssrf) and [Multi-tenant configuration](#multi-tenant-configuration)). |
 | `block_private_addresses` | `True` | Refuse private, loopback, link-local and other reserved addresses, written as an IP or reached through a hostname that resolves to one. |
-| `policy` | `None` | Full `EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
+| `policy` | `None` | Full `EgressPolicy`, or a sync/async callable `(ctx: RunContext) -> EgressPolicy`, for rules the two shorthands cannot express. Mutually exclusive with them. |
 | `overlay` | `False` | Draw a cursor and labelled box on each action for a viewer; requires `headless=False` (see [Overlay](#overlay)). |
 | `driver` | `None` | Decision model or `CDPDriver` that adds `browser_drive` (see [Driving toward a goal](#driving-toward-a-goal)). |
 | `session_scope` | `'run'` | `'agent'` keeps one Chrome across the agent's runs (see [Session reuse](#session-reuse)). |
@@ -182,8 +181,10 @@ caps every call (the model can ask for fewer steps, not more). Every model reque
 limits; the drive stops as `stuck` when the limit leaves no room for another request plus the outer model's request to
 read the report.
 
-Page text and control labels are untrusted. Instructions tell driver models to treat them as data, but a page can still
-influence what they pick.
+Page text and control labels are untrusted. The decision and tiebreak models pick from choices that name a control
+only by its number (`Click element 3`), so page text stays out of their output schema; each control's label, nearby
+text, value, and options are in the page data under that name. Instructions tell driver models to treat that data as
+data, but a page can still influence what they pick.
 
 ## Overlay
 
@@ -233,13 +234,76 @@ A kept profile holds whatever the agent signed in to. Anyone who can read the di
 so keep it private to the user the agent runs as.
 
 Chrome runs with extensions and QUIC turned off, since an extension's proxy setting would take precedence over the
-egress guard's, and a saved HTTP/3 destination would be reached with no request for it to check. Each launch resets
+egress guard's, and a saved HTTP/3 destination would be reached with no request for it to check. It always opens the
+`Default` sub-profile, which holds the guard's settings. They stay in the profile after the run, so a Chrome you start
+on it yourself also refuses `file://` pages and links to desktop apps (see [Egress](#egress-and-ssrf)). Each launch resets
 the profile's site settings: permissions and their defaults, remembered approvals to open desktop apps, and the
 pages to open at startup. It also removes, as a best effort, the stores Chrome is known to send requests from
 outside the egress guard: stored service workers (with the sites' offline data and Background Fetch jobs), pending
 downloads, reports and attribution reports, learned preconnects, and device-bound session refreshes. A linked
 sub-profile such as `Default` fails the run. Tabs also skip service workers, which takes the `Network` domain, whose
 events can carry cookies, so `wait_for_event` then takes only events of a domain `allowed_methods` has commands for.
+
+## Multi-tenant configuration
+
+To serve multiple tenants from one shared `Agent`, pass sync or async callables taking `RunContext[Deps]` to
+`user_data_dir`, `allowed_domains`, or `policy`. Each run resolves its own profile directory and egress policy once
+when the run starts (or when the capability is loaded with `defer_loading=True`), so concurrent runs stay isolated:
+
+```python {title="cdp_browser_multi_tenant.py"}
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import CDPBrowser
+
+
+@dataclass
+class TenantDeps:
+    tenant_id: str
+    allowed_domains: list[str]
+
+
+PROFILES_BASE = Path('/var/lib/my-agent/profiles')
+
+
+def tenant_profile(ctx: RunContext[TenantDeps]) -> Path:
+    tenant_id = ctx.deps.tenant_id
+    if not tenant_id:
+        raise ValueError('tenant_id must be non-empty')
+    digest = hashlib.sha256(tenant_id.encode('utf-8')).hexdigest()
+    return PROFILES_BASE / digest
+
+
+async def tenant_domains(ctx: RunContext[TenantDeps]) -> list[str]:
+    return ctx.deps.allowed_domains
+
+
+agent = Agent(
+    '{{ anthropic:medium }}',
+    deps_type=TenantDeps,
+    capabilities=[CDPBrowser(user_data_dir=tenant_profile, allowed_domains=tenant_domains)],
+)
+```
+
+Callables fail closed with `UserError` without launching Chrome if a lookup returns an invalid value:
+
+- `user_data_dir` must return a non-empty `str` or `Path` (`None`, empty or whitespace strings, and `Path('')` /
+  `Path('.')` raise `UserError`). Ensure any tenant identifier used to derive a profile path comes from authenticated
+  application state and hash it (as above) or validate it as a single case-normalized path component so values such as
+  `../other` (or `Acme` vs `acme` on case-insensitive filesystems) cannot select another tenant's profile.
+- `allowed_domains` must return a sequence of `str` (`[]` denies all hosts; `None`, bare `str`/`bytes`, and entries
+  that are blank or contain whitespace or control characters raise `UserError`; surrounding whitespace is stripped).
+- `policy` must return an `EgressPolicy` (`None` and other types raise `UserError`). With a kept `user_data_dir`,
+  overlapping runs share a Chrome only when their egress settings match: a plain `EgressPolicy` matches by its field
+  values, whereas for a subclass you should return the same instance for a tenant's overlapping runs in the same
+  process. The domains in `allowed_domains` and `policy` are included in the model's instructions, so they must come
+  from application-controlled data.
+
+Sync callables run inline on the event loop and should not block; make a callable `async` if it performs I/O. Per-run
+callables cannot be combined with `session_scope='agent'` (which shares one Chrome across runs) and raise `UserError` at
+construction.
 
 ## Two of them
 
@@ -249,6 +313,8 @@ differ, since merging them could widen the commands or the egress one of them wa
 own `id` and wrap them in [PrefixTools](../capabilities/prefix-tools.md), since both register `browser_cdp`.
 
 ## Egress and SSRF
+
+Under [`Egress`](../egress.md), `CDPBrowser` raises `UserError` at the start of the run and when its tools are listed, and a deferred one raises `UserError` when the model loads it, before any Chrome starts: the browser's connections don't go through the run's proxy.
 
 `CDPBrowser` takes the same egress settings as [Playwright Browser](playwright.md#egress-and-ssrf), and the same
 `EgressPolicy` object. By default every public host is reachable, and private, loopback, link-local and other
@@ -282,7 +348,12 @@ connection (DNS rebinding) cannot reach a private address. A connection it refus
 `net::ERR_SOCKS_CONNECTION_FAILED`. The proxy applies the address block alone: Chrome shares one connection between
 requests of different kinds to a host, so the domain lists stay with the guard, which sees each request. It checks
 every name it connects to, whatever `resolved_kinds` holds, and a custom `EgressPolicy.refuse` that admits a private
-address does not reach it over `http` or `https`; set `block_private_addresses=False` for that.
+address does not reach it over `http` or `https`; set `block_private_addresses=False` for that. A policy that only
+limits domains sends `http` and `https` through the proxy too, without the address block.
+
+The guard and the proxies do not see WebRTC and WebTransport connections. Under any policy that enforces something, as
+the default does, pages have no `RTCPeerConnection`, and a WebTransport connection fails, since Chrome does not open one
+through a proxy. With `block_private_addresses=False` and no other rule, both work.
 
 Chrome sends some requests outside any page, where `Fetch` interception does not see them, so `CDPBrowser` turns off
 the features that send them in the Chrome it launches, whatever the policy: FedCM, the Reporting API, Network Error
@@ -292,6 +363,17 @@ turned-off features, such as a FedCM sign-in or a `PaymentRequest` checkout, do 
 off by a profile preference that `chrome-headless-shell` does not read, so there a page's prefetch or prerender can
 reach a host the policy refuses. Use Chrome or Chromium.
 
+Chrome and Chromium open only `http`, `https`, `about`, `blob` and `data` URLs and their own `chrome://` pages, whatever
+the egress policy. A link to a desktop app, such as `mailto:`, or to a `file://` page leads to an error page.
+`chrome-headless-shell` does not read the profile setting behind this either, but it opens no desktop apps.
+
+Chrome keeps this as a blocklist and an allowlist, and an administrator's `URLBlocklist` and `URLAllowlist` policies each
+replace only the list of the same name. Set both on a machine that has either:
+
+- With only `URLBlocklist`, this browser's allowlist still applies, so entries such as `*` or `http://*` no longer block
+  web pages, while an entry naming a host does. Links to desktop apps open unless that list blocks them.
+- With only `URLAllowlist`, every other URL is refused.
+
 What the guard does not cover:
 
 - Speculative connections: Chrome can open a TCP connection to a host the domain lists refuse before the request is
@@ -299,7 +381,6 @@ What the guard does not cover:
 - 103 Early Hints: a permitted server's `103 Early Hints` response can make Chrome send a preload request, or open a
   connection, to a host the policy refuses. The guard does not see it. To block it, enforce egress at the network
   level.
-- Traffic other than HTTP requests and WebSockets: block it with an egress firewall.
 
 Set `allowed_domains` when the agent acts on untrusted input, and run it on a network where these gaps are
 acceptable.
@@ -326,11 +407,14 @@ Chrome, unless they share a `user_data_dir` (see [Keeping a profile](#keeping-a-
 If Chrome's DevTools connection is lost, Chrome is killed at once in either scope, since its paused requests would
 otherwise resume without the egress guard.
 
-An agent with a durability capability (such as [Temporal](../durable_execution/temporal.md)'s `TemporalDurability`) is
+An agent with a durability capability (such as [Temporal](temporal.md)'s `TemporalDurability`) is
 rejected at construction, and so is wrapping the agent in a deprecated wrapper agent such as `TemporalAgent`: a live
 browser cannot survive activity replay or a worker restart.
 
 ## Session reuse
+
+For how `'run'` and `'agent'` compare with the other browser capabilities, see
+[session scopes](browser-use.md#session-reuse).
 
 `session_scope` controls how long a Chrome lives:
 
@@ -429,7 +513,7 @@ runs it graded fully correct. Cost comes from each run's token counts priced wit
 
 `browser_cdp` adds no spans of its own: Core's tool-call spans record each `browser_cdp` call, with its arguments and result under the usual content settings. Requests the egress policy refuses get no span: Chrome reports them on its event stream outside any tool call, and a refused `Page.navigate` already shows in its tool result, as the policy's refusal or as a network error.
 
-Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`cdp_browser.drive.status`), the steps it took (`cdp_browser.drive.steps`) and its step limit (`cdp_browser.drive.max_steps`), plus the goal (`cdp_browser.drive.goal`) when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
+Each `browser_drive` call is one `cdp_browser.drive` span, recording how it ended (`pydantic_ai.cdp_browser.drive.status`), the steps it took (`pydantic_ai.cdp_browser.drive.steps`) and its step limit (`pydantic_ai.cdp_browser.drive.max_steps`), plus the goal (`pydantic_ai.cdp_browser.drive.goal`) when the run includes content. A drive that raises marks the span as an error with `error.type`, and records the exception's message only when the run includes content. The model runs it makes, named `cdp_driver`, `cdp_driver_text`, `cdp_driver_tiebreak` and `cdp_driver_dialog`, are agent runs inside that span. They use the instrumentation settings of the run that called `browser_drive`, including its tracer provider and `include_content`, since they read page text and write field values. A run without instrumentation leaves them untraced, whatever `Agent.instrument_all()` says.
 
 Launching Chrome, or attaching to one a run shares through `user_data_dir`, is not traced, whenever it happens (see [Lifecycle](#lifecycle)): at run start by default, even when the run never calls its tools.
 

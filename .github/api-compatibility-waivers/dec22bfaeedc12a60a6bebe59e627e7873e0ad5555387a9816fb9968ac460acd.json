@@ -1,0 +1,5 @@
+{
+  "against": "v2.83.0",
+  "reason": "Pax 1.0 removes the `prompt_api_key` re-export from `pydantic_ai_pax.plugins`, deprecated since 2026-12-20 with a warning naming `choose_key`.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/19633"
+}

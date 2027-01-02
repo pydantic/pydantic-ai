@@ -18,7 +18,6 @@ from typing_extensions import TypedDict
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.toolsets import FunctionToolset
-from pydantic_ai_harness._warn import warn_argument_renamed
 
 try:
     import pixeltable as pxt
@@ -348,8 +347,6 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
         columns: list[str] | None = None,
         limit: int = 5,
         index_name: str | None = None,
-        *,
-        idx: str | None = None,
     ) -> RowsResult:
         """Nearest-neighbor search on a column that has an embedding index.
 
@@ -362,17 +359,11 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
                 and unstored computed or iterator columns are rejected.
             limit: Maximum rows to return, capped by the capability.
             index_name: Embedding index name. Required when the column has more than one index.
-            idx: Deprecated name of `index_name`.
 
         Returns:
             Rows ordered by similarity, each with a `score` field. If the table has a column by
             that name, the field takes `similarity_` prefixes until it is free.
         """
-        if idx is not None:
-            if index_name is not None:
-                raise TypeError('Pass `index_name` only: `idx` is its deprecated name.')
-            warn_argument_renamed('PixeltableToolset.similarity_search', 'idx', 'index_name')
-            index_name = idx
         if not query.strip():
             raise ModelRetry('similarity_search query must be non-empty')
         t = self._open_table(table)
@@ -422,7 +413,6 @@ class PixeltableToolset(FunctionToolset[AgentDepsT]):
             Rows ordered by similarity, each with a `score` field. If the table has a column by
             that name, the field takes `similarity_` prefixes until it is free.
         """
-        # Pass index_name positionally so subclasses overriding the old `idx` signature still work.
         return self.similarity_search(table, query, column, columns, limit, index_name)
 
     def _metadata(self, t: pxt.Table) -> pxt.TableMetadata:

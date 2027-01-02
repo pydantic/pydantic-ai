@@ -11,8 +11,6 @@ description: "Scan a Pydantic AI agent's memory files and skills for prompt inje
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/artifact_scanning/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](index.md#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Artifact Scanning: check memory and skills before they are stored or loaded
@@ -116,17 +114,16 @@ class LengthLimitedScanner(ArtifactScanner):
 
 ## Telemetry
 
-Each decision a capability takes on a flagged artifact records a zero-duration `artifact_scan flagged` span on the run's tracer:
+Each decision a capability takes on a flagged artifact records a zero-duration `artifact_scan flagged` span through `ctx.instrumentation`, under the namespace of the capability that took it: `<namespace>` below is `memory` for `Memory` and `skills` for `Skills`. Like every capability span, it also carries `pydantic_ai.capability.id` and `pydantic_ai.capability.namespace`.
 
 | Attribute | Value |
 |---|---|
-| `artifact_scan.artifact` | `memory` or `skill` |
-| `artifact_scan.action` | `rejected_write`, `withheld`, or `skipped` |
-| `artifact_scan.threats` | the threats found |
-| `artifact_scan.patterns` | the pattern names that matched |
-| `artifact_scan.findings` | the number of matches |
-| `artifact_scan.source` | what was scanned, such as `memory:MEMORY.md` or `skill:code-review`, only when `trace_include_content` is on, since the model chooses memory filenames |
-| `artifact_scan.excerpts` | the matched excerpts, only when `trace_include_content` is on |
+| `pydantic_ai.<namespace>.artifact_scan.action` | `rejected_write`, `withheld`, or `skipped` |
+| `pydantic_ai.<namespace>.artifact_scan.threats` | the threats found |
+| `pydantic_ai.<namespace>.artifact_scan.patterns` | the pattern names that matched |
+| `pydantic_ai.<namespace>.artifact_scan.findings` | the number of matches |
+| `pydantic_ai.<namespace>.artifact_scan.source` | what was scanned, such as `memory:MEMORY.md` or `skill:code-review`, only when the run captures content, since the model chooses memory filenames |
+| `pydantic_ai.<namespace>.artifact_scan.excerpts` | the matched excerpts, only when the run captures content |
 
 Scanning an artifact that nothing flags emits nothing. `ArtifactScanner.scan` called directly emits nothing either.
 

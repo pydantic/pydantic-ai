@@ -13,6 +13,7 @@ from ...messages import ThinkingPart
 from ...profiles.openai import OPENAI_REASONING_EFFORT_MAP, SAMPLING_PARAMS, OpenAIModelProfile, OpenAIReasoningEffort
 from ...settings import ThinkingLevel
 from .. import ModelRequestParameters
+from ._persistent import timing_input
 from ._settings import OpenAIChatModelSettings, OpenAIResponsesModelSettings
 
 _REASONING_EFFORT_ORDER: tuple[OpenAIReasoningEffort, ...] = get_args(OpenAIReasoningEffort)
@@ -151,7 +152,23 @@ def set_reasoning_context(
             reasoning['context'] = reasoning_context
 
 
-def map_reasoning_item(item: responses.ResponseReasoningItem, provider_name: str) -> list[ThinkingPart]:
+def is_empty_reasoning_part(part: ThinkingPart) -> bool:
+    """Whether a thinking part carries no summary text, no encrypted content, and no raw content.
+
+    Persistent-reasoning timing items are `ThinkingPart`s too; they are not empty reasoning.
+    """
+    return bool(
+        part.id
+        and not part.content
+        and not part.signature
+        and not (part.provider_details or {}).get('raw_content')
+        and timing_input(part.provider_details) is None
+    )
+
+
+def map_reasoning_item(
+    item: responses.ResponseReasoningItem, provider_name: str, *, keep_empty: bool = False
+) -> list[ThinkingPart]:
     """Map a Responses reasoning item to the `ThinkingPart`s that replay it."""
     signature = item.encrypted_content
     # Handle raw CoT content from gpt-oss models
@@ -176,7 +193,11 @@ def map_reasoning_item(item: responses.ResponseReasoningItem, provider_name: str
             # We only need to store the signature and raw_content once.
             signature = None
             provider_details = {}
-    elif signature or provider_details:
+    elif signature or provider_details or (keep_empty and item.id):
+        # A background response retrieved by polling carries no encrypted content. With no
+        # summary either, the item would otherwise be dropped, but OpenAI requires it by ID
+        # before the items that followed it, so keep it for those responses
+        # (https://github.com/pydantic/pydantic-ai/issues/15815).
         parts.append(
             ThinkingPart(
                 content='',

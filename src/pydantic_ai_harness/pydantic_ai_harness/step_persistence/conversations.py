@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import blake2b
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 from uuid import uuid4
 
 from anyio.to_thread import run_sync
@@ -30,7 +30,6 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai_harness._message_text import user_prompt_texts
-from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.media import SqliteMediaStore, externalize_media, restore_media
 from pydantic_ai_harness.media._walker import may_externalize
 from pydantic_ai_harness.step_persistence._helpers import ensure_private_file
@@ -647,7 +646,7 @@ class SqliteSessionStore:
                 _delete_runs(conn, runs)
 
     async def prune_runs(self, *, finished_before: datetime) -> int:
-        """Delete the step data of runs, delegated ones included, that finished before `finished_before`.
+        """Delete the step data of runs, delegated ones included, whose latest event is a finish before `finished_before`.
 
         Conversation heads are kept, and so are the runs a head may still recover from (its `run_id` while its
         outcome is `running`, `failed` or `cancelled`) and every run with a kept run below it, so deleting the
@@ -665,7 +664,11 @@ class SqliteSessionStore:
             finished = {
                 run_id
                 for run_id, timestamp in conn.execute(
-                    "SELECT run_id, timestamp FROM events WHERE kind IN ('run_completed', 'run_failed')"
+                    'SELECT e.run_id, e.timestamp '
+                    'FROM events e '
+                    'JOIN (SELECT run_id, MAX(seq) AS max_seq FROM events GROUP BY run_id) latest '
+                    'ON e.run_id = latest.run_id AND e.seq = latest.max_seq '
+                    "WHERE e.kind IN ('run_completed', 'run_failed')"
                 )
                 if _aware(datetime.fromisoformat(timestamp)) < cutoff
             }
@@ -723,19 +726,3 @@ def _delete_runs(conn: sqlite3.Connection, runs: list[tuple[str]]) -> int:
             # Fixed internal table names, never user input.
             conn.executemany(f'DELETE FROM {table} WHERE run_id=?', runs)
     return conn.executemany('DELETE FROM runs WHERE run_id=?', runs).rowcount
-
-
-if TYPE_CHECKING:
-    # Deprecated aliases, resolved by `__getattr__` at runtime with a warning.
-    SqliteConversationStore = SqliteSessionStore
-    ConversationConflict = SessionConflict
-
-
-def __getattr__(name: str) -> object:
-    if name == 'SqliteConversationStore':
-        warn_class_renamed(name, 'SqliteSessionStore', __name__)
-        return SqliteSessionStore
-    if name == 'ConversationConflict':
-        warn_class_renamed(name, 'SessionConflict', __name__)
-        return SessionConflict
-    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

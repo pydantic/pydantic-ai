@@ -54,6 +54,7 @@ from pydantic_ai_pax.plugins import (
     SidePanel,
     TurnEnd,
 )
+from pydantic_ai_pax.plugins.keys import choose_key
 from pydantic_ai_pax.plugins.menus import Dialogs, FieldRow, ModelFieldSource, SettingsMenu
 from pydantic_ai_pax.runtime import agent_instrumentation
 from pydantic_ai_pax.ui import telemetry
@@ -143,6 +144,8 @@ class LogfirePlugin(Plugin[LogfireSettings]):
     at the same instance while it is loaded and restores when it unloads.
     """
 
+    shapes_context = False
+
     scope = 'process'
     """Global instrumentation, configured once for the process; `SessionTracing` keeps a root per session."""
     _active_httpx: ClassVar[list['LogfirePlugin']] = []
@@ -183,7 +186,13 @@ class LogfirePlugin(Plugin[LogfireSettings]):
                 # UI events and handled errors name settings, keys, plugins, and events, such as `sessions.naming`,
                 # `OPENAI_API_KEY`, or `SessionEnd`, that look like secrets. The callback only keeps those names, and
                 # only on Pax's own records, so everything else is scrubbed as usual.
-                scrubbing=logfire.ScrubbingOptions(callback=telemetry.keep_names),
+                # The default patterns miss Agent37's key header. With the capture variable
+                # `OTEL_INSTRUMENTATION_HTTP_CAPTURE_HEADERS_CLIENT_REQUEST` naming it, HTTPX instrumentation exports it
+                # under hyphen and underscore spellings. The anchored pattern matches only the whole attribute name.
+                scrubbing=logfire.ScrubbingOptions(
+                    callback=telemetry.keep_names,
+                    extra_patterns=[r'^http\.request\.header\.x[-_]agent37[-_]key\Z'],
+                ),
                 advanced=logfire.AdvancedOptions(base_url=settings.base_url) if settings.base_url else None,
             )
         finally:
@@ -247,8 +256,15 @@ class LogfirePlugin(Plugin[LogfireSettings]):
         return PanelView(url=live_view_url(self._project, trace=trace, run=run))
 
     def settings_menu(self) -> SettingsMenu:
-        """The settings menu; its project row runs the setup that signs in and picks where traces go."""
-        return SettingsMenu(source=LogfireSource(self.host), actions={PROJECT: partial(_set_up, host=self.host)})
+        """The settings menu; its project row runs setup and its variables key row picks a `/keys` entry."""
+        source = LogfireSource(self.host)
+        return SettingsMenu(
+            source=source,
+            actions={
+                PROJECT: partial(_set_up, host=self.host),
+                VARIABLES_KEY: partial(_pick_variables_key, source=source),
+            },
+        )
 
     # The UI lifecycle goes only to this plugin's own instance: every enabled copy of the plugin hears these events.
     async def on_session_start(self, event: SessionStart) -> None:
@@ -493,8 +509,16 @@ _ROWS = (
     FieldRow(
         key=VARIABLES_KEY,
         label='Variables API key',
-        description='The name of a /keys entry holding a Logfire API key with the project:read_variables scope, '
-        'for capabilities that read managed variables, such as Agent Control. Write tokens cannot read them.',
+        description='\n'.join(
+            [
+                'Logfire API key (project:read_variables scope) for',
+                '  capabilities that read managed variables, such as',
+                '  Agent Control. Write tokens cannot read them.',
+                'Enter: pick a saved key in /keys, or paste a new',
+                '  one to save as LOGFIRE_API_KEY.',
+                'R: forget it, and read LOGFIRE_API_KEY if set.',
+            ]
+        ),
         default='LOGFIRE_API_KEY, if set',
     ),
 )
@@ -577,6 +601,19 @@ async def _set_up(dialogs: Dialogs, /, *, host: PluginHost[None]) -> list[str]:
         f'Logfire traces now go to {chosen.project.label}. Its write token is saved in /keys as '
         f'{chosen.token.name}; plugin settings keep {kept}.'
     ]
+
+
+async def _pick_variables_key(dialogs: Dialogs, /, *, source: LogfireSource) -> list[str]:
+    """The Variables API key row: a key saved in `/keys`, or a new one saved there as `LOGFIRE_API_KEY`."""
+    key = await choose_key(
+        name='LOGFIRE_API_KEY',
+        label='Logfire API key (saved in /keys as LOGFIRE_API_KEY)',
+        dialogs=dialogs,
+    )
+    if key is None:
+        return []
+    await to_thread.run_sync(source.save, source.settings.model_copy(update={VARIABLES_KEY: key}))
+    return [f'Observability reads managed variables with {key.name}. Manage it in /keys.']
 
 
 def _destination(

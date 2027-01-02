@@ -94,6 +94,12 @@ class MoonshotAIProvider(_OpenAISDKProvider):
                 ('kimi-k3', 'kimi-k2.6', 'kimi-k2.7')
             ),
         )
+        if model_name.lower().startswith('kimi-k3'):
+            # Moonshot fixes `temperature` at 1.0 and `top_p` at 0.95 for the K3 series and returns an error for any
+            # other value (https://platform.kimi.ai/docs/api/models-overview). Declared here, not in
+            # `moonshotai_model_profile`: that family profile is also routed through gateways whose parameter
+            # handling hasn't been verified.
+            reasoning_profile['openai_unsupported_model_settings'] = ('temperature', 'top_p')
         if thinking_false_body is not None:
             reasoning_profile['openai_chat_thinking_false_body'] = thinking_false_body
         if can_disable_thinking:

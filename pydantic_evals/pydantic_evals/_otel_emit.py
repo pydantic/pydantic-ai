@@ -20,9 +20,17 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from opentelemetry import baggage, trace
-from opentelemetry._logs import LogRecord, SeverityNumber, get_logger
 from opentelemetry.context import Context
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
+
+# The lock holds an `opentelemetry-api` below 1.46, which has no `opentelemetry.logs` for the type checker to read.
+if TYPE_CHECKING:
+    from opentelemetry._logs import LogRecord, SeverityNumber, get_logger
+else:
+    try:
+        from opentelemetry.logs import LogRecord, SeverityNumber, get_logger
+    except ImportError:  # `opentelemetry-api` < 1.46
+        from opentelemetry._logs import LogRecord, SeverityNumber, get_logger
 
 from .evaluators.evaluator import EvaluationResult, EvaluatorFailure
 from .evaluators.spec import EvaluatorSpec

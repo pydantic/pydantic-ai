@@ -40,6 +40,7 @@ from ..messages import (
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
+    _retry_feedback_speaks_for_the_harness,  # pyright: ignore[reportPrivateUsage]
     _translate_legacy_retry_part,  # pyright: ignore[reportPrivateUsage]
     is_multi_modal_content,
 )
@@ -452,9 +453,15 @@ class _Conversation:
         elif isinstance(part, ToolReturnPart):
             self._tool_return(part, calls)
         elif isinstance(part, RetryFeedbackPart):
-            # The application speaking, after the latest request: as a user message it would read as a newer
-            # request, the one under judgement.
-            self._message('developer', part.model_response())
+            if _retry_feedback_speaks_for_the_harness(part):
+                # The framework's fixed text, after the latest request: as a bare user message it would read as a
+                # newer request, the one under judgement.
+                self._message('developer', part.model_response())
+            else:
+                # It quotes the model's own output, so it has no authority to go in the `developer` role. It goes
+                # in the user voice, fenced behind the line saying the application is speaking, as on every other
+                # model, which also keeps it from reading as a newer request.
+                self._user([part.model_response()])
         # TODO(v3): remove `RetryPromptPart`
         elif isinstance(part, RetryPromptPart):  # pyright: ignore[reportDeprecated]
             # A direct `request()` skips `prepare_messages`; send the deprecated part as what it always meant.
@@ -574,9 +581,41 @@ def _question(name: str, question: DecisionQuestion) -> Question:
         assert_never(question)
 
 
+_INSTRUCTION_LABELS = (
+    ('background', 'Background'),
+    ('premise', 'Premise'),
+    ('context', 'Context'),
+    ('field', 'Field'),
+    ('question', 'Question'),
+    ('option', 'Option'),
+    ('goal', 'Goal'),
+    ('yes', 'If yes'),
+    ('no', 'If no'),
+)
+"""The labelled parts of a question's instructions, in the order they're sent, with the label each is sent under."""
+
+
 def _instructions(instructions: JsonValue) -> str:
-    """A question's instructions as the text the API requires on every question: empty where there are none."""
-    return '' if instructions is None else _text(instructions)
+    """A question's instructions as the text the API requires on every question: empty where there are none.
+
+    The API takes plain text: `openai.types.decision_create_params` types `instructions` as a string or content
+    parts for per-question images, and the [Decisions guide](https://developers.openai.com/api/docs/guides/decisions)
+    only shows prose. So labelled parts go as one `Label: text` line each rather than as a JSON object. A field's name
+    is only sent when there is no question to say what it asks.
+    """
+    if instructions is None:
+        return ''
+    if not isinstance(instructions, dict):
+        return _text(instructions)
+    lines = [
+        f'{label}: {_text(value)}'
+        for key, label in _INSTRUCTION_LABELS
+        if (value := instructions.get(key)) is not None and (key != 'field' or instructions.get('question') is None)
+    ]
+    # Parts without a label, such as ones a `decide` caller adds, go last under their own key.
+    known = {key for key, _ in _INSTRUCTION_LABELS}
+    lines += [f'{key}: {_text(value)}' for key, value in instructions.items() if key not in known and value is not None]
+    return '\n'.join(lines)
 
 
 def _with_meanings(instructions: JsonValue, criteria: NoulCriteria) -> JsonValue:

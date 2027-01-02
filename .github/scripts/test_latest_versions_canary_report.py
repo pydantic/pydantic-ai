@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.parse
 from collections.abc import Mapping
@@ -18,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import latest_versions_canary_report as report
 
 CANARY = Path(__file__).parents[1] / 'workflows' / 'latest-versions-canary.yml'
+CANARY_PR = CANARY.with_name('latest-versions-canary-pr.yml')
 NIGHTLY = CANARY.with_name('latest-versions-canary-nightly.yml')
 REPO = 'pydantic/pydantic-ai'
 BOT = 'github-actions[bot]'
@@ -479,15 +482,24 @@ def test_a_missing_leg_makes_the_run_incomplete(tmp_path: Path, root: Path):
 
 class _Step(BaseModel):
     uses: str = ''
+    run: str = ''
     settings: dict[str, str] = Field(default_factory=dict[str, str], alias='with')
 
 
 class _Job(BaseModel):
+    needs: str | list[str] | None = None
+    condition: str | None = Field(default=None, alias='if')
+    permissions: dict[str, str] | None = None
+    concurrency: dict[str, str] | None = None
+    uses: str | None = None
     env: dict[str, str] = Field(default_factory=dict[str, str])
     steps: list[_Step] = Field(default_factory=list[_Step])
 
 
 class _Workflow(BaseModel):
+    triggers: dict[str, object] = Field(default_factory=dict[str, object], alias='on')
+    permissions: dict[str, str] | None = None
+    concurrency: dict[str, str] | None = None
     jobs: dict[str, _Job]
 
 
@@ -862,3 +874,89 @@ def test_main_files_a_cancelled_canary(
         assert report.main() == 0
         [(_, comment)] = client.posted
         assert comment.endswith(f'({note}).\n')
+
+
+def test_canary_pr_trigger_guards_concurrency_and_preserves_self_test():
+    # `BaseLoader` preserves the `on` key instead of interpreting it as a YAML 1.1 boolean.
+    pr = _Workflow.model_validate(yaml.load(CANARY_PR.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
+    canary_wf = _Workflow.model_validate(yaml.load(CANARY.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
+
+    assert pr.triggers == {'pull_request': {'types': ['labeled']}}
+    assert pr.permissions == {}
+    assert pr.concurrency is None
+
+    authorize = pr.jobs['authorize']
+    assert authorize.condition == (
+        "github.event.label.name == 'trigger:latest-versions' "
+        '&& github.event.pull_request.head.repo.full_name == github.repository'
+    )
+    assert authorize.permissions == {'contents': 'read'}
+
+    canary = pr.jobs['canary']
+    assert canary.needs == 'authorize'
+    assert canary.condition == "needs.authorize.result == 'success'"
+    assert canary.permissions == {'contents': 'read'}
+    assert canary.uses == './.github/workflows/latest-versions-canary.yml'
+    assert canary.concurrency == {
+        'group': 'latest-versions-canary-pr-${{ github.event.pull_request.number }}',
+        'cancel-in-progress': 'true',
+    }
+    assert canary.concurrency is not None and canary_wf.concurrency is not None
+    assert canary.concurrency['group'] != canary_wf.concurrency['group']
+
+    assert set(canary_wf.triggers) == {'workflow_dispatch', 'pull_request', 'workflow_call'}
+    assert canary_wf.triggers['pull_request'] == {'paths': ['.github/workflows/latest-versions-canary.yml']}
+    assert canary_wf.permissions == {'contents': 'read'}
+    assert canary_wf.concurrency == {
+        'group': 'latest-versions-canary-${{ github.ref }}',
+        'cancel-in-progress': 'true',
+    }
+
+
+@pytest.mark.parametrize(
+    ('sender_type', 'permission', 'api_fails', 'allowed'),
+    [
+        pytest.param('User', 'write', False, True, id='write'),
+        pytest.param('User', 'admin', False, True, id='admin'),
+        pytest.param('User', 'read', False, False, id='triage-or-read'),
+        pytest.param('Bot', 'write', False, False, id='bot'),
+        pytest.param('User', 'write', True, False, id='api-error'),
+    ],
+)
+def test_canary_pr_authorize_requires_write_user_and_fails_closed(
+    tmp_path: Path, sender_type: str, permission: str, api_fails: bool, allowed: bool
+):
+    pr = _Workflow.model_validate(yaml.load(CANARY_PR.read_text(encoding='utf-8'), Loader=yaml.BaseLoader))
+    script = pr.jobs['authorize'].steps[0].run
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    gh = bin_dir / 'gh'
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "${1:-}" != "api" || "${2:-}" != "repos/${REPO}/collaborators/${SENDER}/permission" '
+        '|| "${3:-}" != "--jq" || "${4:-}" != ".permission" ]]; then\n'
+        '  echo "unexpected gh args: $*" >&2\n'
+        '  exit 2\n'
+        'fi\n'
+        'if [[ "${FAKE_API_FAILS}" == "1" ]]; then exit 1; fi\n'
+        'printf "%s\\n" "${FAKE_PERMISSION}"\n',
+        encoding='utf-8',
+    )
+    gh.chmod(0o755)
+    result = subprocess.run(
+        ['bash', '-e', '-c', script],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}',
+            'GH_TOKEN': 'stub-token',
+            'REPO': REPO,
+            'SENDER': 'maintainer',
+            'SENDER_TYPE': sender_type,
+            'FAKE_PERMISSION': permission,
+            'FAKE_API_FAILS': '1' if api_fails else '0',
+        },
+        check=False,
+    )
+    assert (result.returncode == 0) is allowed

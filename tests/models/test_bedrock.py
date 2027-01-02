@@ -19,7 +19,7 @@ import anyio.from_thread
 import anyio.to_thread
 import pytest
 from _pytest.mark import ParameterSet
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
@@ -71,7 +71,9 @@ from pydantic_ai.capabilities import AbstractCapability, NativeTool
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
+    ModelRequestRejectedError,
     ModelRetry,
     ModelTimeoutError,
     UsageLimitExceeded,
@@ -93,7 +95,7 @@ from pydantic_ai.providers import Provider
 from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -290,6 +292,7 @@ async def test_bedrock_model(allow_model_requests: None, bedrock_provider: Bedro
         'global.openai.gpt-6-sol',
         'global.openai.gpt-6-luna',
         'global.openai.gpt-6-astra',
+        'global.openai.gpt-6.3-astra',
     ],
 )
 @pytest.mark.vcr(additional_matchers=['body'])
@@ -335,6 +338,26 @@ async def test_gateway_bedrock_openai_converse(
     assert isinstance(response, ModelResponse)
     assert response.model_name == model_name
     assert response.finish_reason == 'stop'
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_tool_name_outside_charset_hint(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+):
+    """Converse rejects a dotted tool name with a 400; the error hints at the tool and how to rename it."""
+    model = BedrockConverseModel('us.anthropic.claude-haiku-4-5-20251001-v1:0', provider=bedrock_provider)
+    agent = Agent(model, tools=[Tool(lambda: 'ok', name='admin.tools.list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
 
 
 @pytest.mark.vcr()
@@ -1561,6 +1584,10 @@ async def test_bedrock_model_other_parameters(allow_model_requests: None, bedroc
     assert result.output == snapshot(
         'The capital of France is Paris. Paris is not only the capital city but also the most populous city in France, known for its significant cultural, political, and economic influence both within the country and globally. It is famous for landmarks such as the Eiffel Tower, the Louvre Museum, and the Notre-Dame Cathedral, among many other historical and architectural treasures.'
     )
+    assert result.response.provider_details == {
+        'finish_reason': 'max_tokens',
+        'additional_model_response_fields': 'test',
+    }
 
 
 async def test_bedrock_unified_service_tier(
@@ -4299,11 +4326,99 @@ async def test_bedrock_empty_list_tool_result_uses_non_empty_content_block(bedro
             {
                 'role': 'user',
                 'content': [
-                    {'toolResult': {'toolUseId': 'id1', 'content': [{'json': []}], 'status': 'success'}},
+                    {
+                        'toolResult': {
+                            'toolUseId': 'id1',
+                            'content': [{'json': {'return_value': []}}],
+                            'status': 'success',
+                        }
+                    },
                 ],
             },
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ('content', 'outcome', 'expected'),
+    [
+        pytest.param([21, 23], 'success', [{'json': {'return_value': 21}}, {'json': {'return_value': 23}}], id='list'),
+        pytest.param(7, 'success', [{'json': {'return_value': 7}}], id='number'),
+        pytest.param(True, 'success', [{'json': {'return_value': True}}], id='bool'),
+        pytest.param({'foo': 'bar'}, 'success', [{'json': {'foo': 'bar'}}], id='object-unchanged'),
+        pytest.param(None, 'success', [{'json': None}], id='null-unchanged'),
+        pytest.param(
+            [{'type': 'missing', 'loc': ['country']}],
+            'retried',
+            [{'json': {'return_value': [{'type': 'missing', 'loc': ['country']}]}}],
+            id='retried',
+        ),
+    ],
+)
+async def test_bedrock_mistral_tool_result_json_block_is_an_object_or_null(
+    bedrock_provider: BedrockProvider, content: Any, outcome: Literal['success', 'retried'], expected: list[Any]
+):
+    """Converse takes only an object, or `null`, in a `toolResult` `json` block, so other values are wrapped.
+
+    A unit test so each kind of value is pinned without a recording per case.
+    """
+    req = [
+        ModelRequest(
+            parts=[ToolReturnPart(tool_name='lookup', content=content, tool_call_id='id1', outcome=outcome)],
+            timestamp=IsDatetime(),
+        ),
+    ]
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    _, bedrock_messages = await model._map_messages(req, ModelRequestParameters(), BedrockModelSettings())  # type: ignore[reportPrivateUsage]
+
+    assert bedrock_messages[0]['content'][0]['toolResult']['content'] == expected  # pyright: ignore[reportTypedDictNotRequiredAccess]
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_tool_returning_list(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """A tool returning a list reaches Mistral as a `toolResult` `json` object, which Converse accepts.
+
+    The body is part of the match, so the replay fails when the request stops carrying the recorded object.
+    """
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    agent = Agent(model, model_settings={'temperature': 0.0})
+
+    @agent.tool_plain
+    def get_temperatures() -> list[int]:
+        """Get the temperatures."""
+        return [21, 23]
+
+    result = await agent.run('Get the temperatures and report them.')
+    assert result.output == snapshot(
+        "The current temperatures are **21°C** and **23°C**. Is there anything else you'd like to know or do?"
+    )
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_mistral_output_validation_retry(allow_model_requests: None, bedrock_provider: BedrockProvider):
+    """The validation errors of a retried output tool call reach Mistral as a `toolResult` `json` object.
+
+    The body is part of the match, so the replay fails when the request stops carrying the recorded object.
+    """
+    model = BedrockConverseModel('mistral.mistral-large-3-675b-instruct', provider=bedrock_provider)
+    attempts = 0
+
+    class City(BaseModel):
+        name: str
+
+        @field_validator('name')
+        @classmethod
+        def reject_first_attempt(cls, value: str) -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ValueError('try again')
+            return value
+
+    agent = Agent(model, output_type=City, model_settings={'temperature': 0.0})
+    result = await agent.run('What is the capital of France?')
+    assert attempts == 2
+    assert result.output == snapshot(City(name='The capital of France is Paris.'))
 
 
 async def test_bedrock_no_tool_choice(bedrock_provider: BedrockProvider):
@@ -7383,7 +7498,9 @@ async def test_uploaded_file_no_extension_defaults_to_octet_stream(
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     agent = Agent(model)
 
-    with pytest.raises(UserError, match='Unsupported media type for Bedrock UploadedFile: application/octet-stream'):
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile: application/octet-stream'
+    ) as exc_info:
         await agent.run(
             [
                 'Analyze this file',
@@ -7392,6 +7509,8 @@ async def test_uploaded_file_no_extension_defaults_to_octet_stream(
                 ),  # No extension, defaults to octet-stream
             ]
         )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 async def test_uploaded_file_unsupported_media_type(allow_model_requests: None, bedrock_provider: BedrockProvider):
@@ -7399,7 +7518,9 @@ async def test_uploaded_file_unsupported_media_type(allow_model_requests: None, 
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     agent = Agent(model)
 
-    with pytest.raises(UserError, match='Unsupported media type for Bedrock UploadedFile'):
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile'
+    ) as exc_info:
         await agent.run(
             [
                 'Analyze this file',
@@ -7408,6 +7529,8 @@ async def test_uploaded_file_unsupported_media_type(allow_model_requests: None, 
                 ),
             ]
         )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 async def test_uploaded_file_image(bedrock_provider: BedrockProvider):
@@ -8131,8 +8254,25 @@ async def test_document_url_unsupported_format(bedrock_provider: BedrockProvider
         ModelRequest(parts=[UserPromptPart(content=['Summarize this document', doc_url])]),
     ]
 
-    with pytest.raises(UserError, match='Unsupported document format: rtf'):
+    with pytest.raises(ModelFeatureUnsupportedError, match='Unsupported document format: rtf') as exc_info:
         await model._map_messages(req, ModelRequestParameters(), None)  # type: ignore[reportPrivateUsage]
+    assert exc_info.value.feature == 'document_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
+
+
+async def test_binary_content_unsupported_document_format(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
+    """Binary document content with an unsupported format raises the feature error naming this model.
+
+    Not a VCR test: the model refuses the document while mapping, before any request is sent.
+    """
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+
+    with pytest.raises(ModelFeatureUnsupportedError, match='Unsupported document format: rtf') as exc_info:
+        await Agent(model).run(['Summarize this document', BinaryContent(b'{\\rtf1 hi}', media_type='application/rtf')])
+    assert exc_info.value.feature == 'document_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 async def test_response_speech_part_raises_user_error(bedrock_provider: BedrockProvider):
@@ -8158,13 +8298,17 @@ async def test_uploaded_file_unsupported_video_media_type(
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     agent = Agent(model)
 
-    with pytest.raises(UserError, match='Unsupported media type for Bedrock UploadedFile: video/avi'):
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile: video/avi'
+    ) as exc_info:
         await agent.run(
             [
                 'Describe this video',
                 UploadedFile(file_id='s3://bucket/video.avi', provider_name='bedrock', media_type='video/avi'),
             ]
         )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 async def test_uploaded_file_audio_not_supported(allow_model_requests: None, bedrock_provider: BedrockProvider):
@@ -8172,13 +8316,30 @@ async def test_uploaded_file_audio_not_supported(allow_model_requests: None, bed
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     agent = Agent(model)
 
-    with pytest.raises(UserError, match='Audio files are not supported for Bedrock UploadedFile'):
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Audio files are not supported for Bedrock UploadedFile'
+    ) as exc_info:
         await agent.run(
             [
                 'Transcribe this audio',
                 UploadedFile(file_id='s3://bucket/audio.wav', provider_name='bedrock', media_type='audio/wav'),
             ]
         )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
+
+    # Audio types with no Bedrock format take the unsupported-media-type branch.
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile: audio/mp4'
+    ) as exc_info:
+        await agent.run(
+            [
+                'Transcribe this audio',
+                UploadedFile(file_id='s3://bucket/audio.m4a', provider_name='bedrock', media_type='audio/mp4'),
+            ]
+        )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 @pytest.mark.vcr()

@@ -8,7 +8,7 @@ run's `deps`, and the worker validates them back and rebuilds the `RunContext` f
 from __future__ import annotations
 
 import types
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, Union, cast, get_args, get_origin, get_type_hints
 
@@ -19,9 +19,9 @@ from pydantic_ai._instrumentation import model_request_telemetry_url_ids
 from pydantic_ai.durable_exec._capability_operation import (
     CapabilityMethodDeclaration,
     CapabilityOperationParams,
-    serialized_with_history_processed,
-    split_history_processed,
+    without_history_processed,
 )
+from pydantic_ai.durable_exec._engine_support import revalidate_function_args
 from pydantic_ai.durable_exec._operation import (
     DynamicToolsetCallToolParams,
     EventStreamHandlerParams,
@@ -33,7 +33,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetCallToolParams,
     ToolsetGetToolsParams,
 )
-from pydantic_ai.durable_exec._toolset import revalidate_function_call
+from pydantic_ai.durable_exec._toolset import revalidate_function_call, unit_validation_context
 from pydantic_ai.durable_exec._workspace import WorkspaceCall, WorkspaceCallParams
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse
@@ -465,18 +465,15 @@ class _CapabilityOperationTransport(_JSONTransport[CapabilityOperationParams, _C
         return (
             _CapabilityOperationWire(
                 arguments=params.arguments,
-                serialized_run_context=serialized_with_history_processed(self._serialize(params.run_context), params),
+                serialized_run_context=self._serialize(params.run_context),
                 model_id=params.model_id,
             ),
             params.run_context.deps,
         )
 
     def from_wire(self, wire: _CapabilityOperationWire, ctx_deps: Any) -> CapabilityOperationParams:
-        serialized_run_context, history_processed = split_history_processed(wire.serialized_run_context)
-        ctx = self._deserialize(serialized_run_context, ctx_deps)
-        return CapabilityOperationParams(
-            ctx, arguments=wire.arguments, model_id=wire.model_id, history_processed=history_processed
-        )
+        ctx = self._deserialize(without_history_processed(wire.serialized_run_context), ctx_deps)
+        return CapabilityOperationParams(ctx, arguments=wire.arguments, model_id=wire.model_id)
 
 
 @dataclass(kw_only=True)
@@ -535,7 +532,19 @@ class HatchetParameterTransports(ParameterTransports):
         self, toolset: FunctionToolset[Any], params: ToolsetCallToolParams
     ) -> ToolsetCallToolParams:
         # The arguments crossed as JSON, so the tool gets them revalidated against its schema.
-        return await revalidate_function_call(toolset, params, engine_spec=HATCHET_ENGINE_SPEC)
+        if params.tool is None:
+            return await revalidate_function_call(toolset, params, engine_spec=HATCHET_ENGINE_SPEC)
+        # They're dumped with their computed fields, which a model with `extra='forbid'` rejects. Leaving them
+        # out of the dump instead would change the input of the call's child task, which a replay compares
+        # against the recorded one, so a durable task in flight across the upgrade would fail to replay.
+        tool_args = revalidate_function_args(
+            toolset,
+            params.tool,
+            params.tool_args,
+            context=unit_validation_context(params.ctx),
+            drop_rejected_computed_fields=True,
+        )
+        return replace(params, tool_args=tool_args)
 
     def mcp_call(self, toolset: AbstractToolset[Any]) -> _MCPCallTransport:
         return _MCPCallTransport(self._runtime, toolset)

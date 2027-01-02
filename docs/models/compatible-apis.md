@@ -72,7 +72,7 @@ agent = Agent(model)
 ```
 
 !!! note "Document input is not supported"
-    The DashScope compatible-mode Chat Completions API does not accept document content parts, so passing a [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] or document [`BinaryContent`][pydantic_ai.messages.BinaryContent] to an [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] backed by [`AlibabaProvider`][pydantic_ai.providers.alibaba.AlibabaProvider] raises a `UserError`.
+    The DashScope compatible-mode Chat Completions API does not accept document content parts, so passing a [`DocumentUrl`][pydantic_ai.messages.DocumentUrl] or document [`BinaryContent`][pydantic_ai.messages.BinaryContent] to an [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] backed by [`AlibabaProvider`][pydantic_ai.providers.alibaba.AlibabaProvider] raises a [`ModelFeatureUnsupportedError`][pydantic_ai.exceptions.ModelFeatureUnsupportedError].
 
 ## Fireworks AI
 
@@ -309,6 +309,48 @@ print(result.output)
 
 For a complete list of available models, see the [SambaNova supported models documentation](https://docs.sambanova.ai/docs/en/models/sambacloud-models).
 
+## Sarvam AI
+
+[Sarvam AI](https://www.sarvam.ai/) serves its own Sarvam-105B models, built for Indian languages, and open-weight GLM, DeepSeek, Qwen and Gemma models. Create an [API key](https://docs.sarvam.ai/api-reference/authentication) on the [Sarvam dashboard](https://indus.sarvam.ai/).
+
+You can set the `SARVAM_API_KEY` environment variable and use [`SarvamProvider`][pydantic_ai.providers.sarvam.SarvamProvider] by name:
+
+```python
+from pydantic_ai import Agent
+
+agent = Agent('sarvam:sarvam-105b')
+result = agent.run_sync('What is the capital of France?')
+print(result.output)
+#> The capital of France is Paris.
+```
+
+Or initialise the model and provider directly:
+
+```python
+from pydantic_ai import Agent, ModelSettings
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.sarvam import SarvamProvider
+
+model = OpenAIChatModel(
+    'glm5.3',
+    provider=SarvamProvider(api_key='your-sarvam-api-key'),
+)
+agent = Agent(model, model_settings=ModelSettings(thinking='high', max_tokens=16_384))
+result = agent.run_sync('What is the capital of France?')
+print(result.output)
+#> The capital of France is Paris.
+```
+
+Set both [`thinking`](../capabilities/thinking.md) and [`max_tokens`][pydantic_ai.settings.ModelSettings.max_tokens] on `glm5.3`, as above: by default it reasons at `'max'` effort and stops after 2,048 output tokens, reasoning included, so on a longer task it can run out before it answers. `gemma4` only reasons if you set `thinking`, and `sarvam-105b-conversations`, for voice agents, never does.
+
+`sarvam-105b` and `qwen38-27b` skip reasoning when a request forces a tool call or sets a `response_format`, and their answers get worse. So an `output_type` that doesn't pick a mode uses [Prompted Output](../output.md#prompted-output) on them, and [Tool Output](../output.md#tool-output) on the other models. Use [`NativeOutput`][pydantic_ai.output.NativeOutput] on these two for simple extraction, not for answers the model has to work out.
+
+`gemma4`, `glm5.3-flash`, `qwen38-27b` and the `deepseekv4.1-flash-*` models read images. Sarvam doesn't fetch image URLs, so pass a [`BinaryContent`][pydantic_ai.messages.BinaryContent], or set `force_download=True` on an [`ImageUrl`][pydantic_ai.messages.ImageUrl].
+
+For text embeddings, use `sarvam:embeddinggemma-2` with an [`Embedder`][pydantic_ai.embeddings.Embedder], and start each text with the [prefix for its task](https://docs.sarvam.ai/api/token-factory/models/embeddinggemma-2#task-prefixes).
+
+For a complete list of available models, see the [Sarvam models documentation](https://docs.sarvam.ai/api/token-factory/models).
+
 ## Stav
 
 [Stav](https://stav.ai) is a European AI inference gateway: one API key for models from many labs, addressed as `creator/model` (for example `deepseek-ai/deepseek-v4-flash-0731` or `mistral-ai/mistral-large-4`), with the option to keep compute in the EU or EEA. Create an API key on the [API keys page](https://stav.ai/app/connect/api-keys) of your Stav workspace.
@@ -456,6 +498,29 @@ print(result.output)
 !!! note "Multiple system messages are merged by default"
     Some vLLM chat templates reject multiple leading system messages, so `VLLMProvider` merges them by default. To opt out, pass an [`OpenAIModelProfile`][pydantic_ai.profiles.openai.OpenAIModelProfile] with `openai_chat_supports_multiple_system_messages=True`. See [Models that accept only one leading system message](#models-that-accept-only-one-leading-system-message).
 
+### Nebius Serverless AI {#nebius-serverless-ai}
+
+[Nebius Serverless AI](https://docs.nebius.com/serverless/overview) runs a vLLM server you deploy as an endpoint, as vLLM's [Nebius Serverless AI guide](https://docs.vllm.ai/en/stable/deployment/frameworks/nebius/) shows. It's separate from [Nebius AI Studio](#nebius-ai-studio), which [`NebiusProvider`][pydantic_ai.providers.nebius.NebiusProvider] connects to. Pass the endpoint's managed HTTPS URL followed by `/v1` as `base_url`, and, if you enabled token authentication on the endpoint, its token as `api_key`; the endpoint token is not your Nebius CLI credentials. If your agent uses tools, add the flags from the tool calling note above to the endpoint's vLLM arguments:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.vllm import VLLMProvider
+
+model = OpenAIChatModel(
+    'Qwen/Qwen3-0.6B',  # the model your endpoint serves
+    provider=VLLMProvider(
+        base_url='https://<endpoint-url>/v1',
+        api_key='your-endpoint-token',
+    ),
+)
+agent = Agent(model)
+...
+```
+
+!!! note "Wait for the model to load"
+    The endpoint can report `RUNNING` before vLLM has loaded the model, so wait until its `/health` check succeeds and `/v1/models` lists the model before sending requests.
+
 ## Other endpoints
 
 For an OpenAI-compatible service or server that Pydantic AI has no provider for, use [`OpenAICompatibleProvider`][pydantic_ai.providers.openai_compatible.OpenAICompatibleProvider] with a name for the service, its `base_url` and, if it needs one, its `api_key`. Use [`OpenAIChatModel`][pydantic_ai.models.openai.OpenAIChatModel] for a Chat Completions endpoint, or [`OpenAIResponsesModel`][pydantic_ai.models.openai.OpenAIResponsesModel] if the service implements the Responses API:
@@ -541,6 +606,27 @@ Helmcode's model IDs, such as `glm5.3-flash` and `deepseek-v4-flash`, have no `<
 
 Helmcode [does not stream `/v1/responses`](https://helmcode.com/docs/pydantic-ai) yet, so use `OpenAIChatModel`.
 
+### Inference.net {#inference-net}
+
+[Inference.net](https://inference.net/) serves open-source and closed-source models through an [OpenAI-compatible Chat Completions API](https://inference.net/docs/api/quickstart/) at `https://api.inference.net/v1`, or at `https://us.api.inference.net/v1` to keep requests on US infrastructure for the models its catalog marks US. Pass your [Inference.net API key](https://inference.net/docs/api-keys/) (`INFERENCE_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'inference-net',
+    base_url='https://api.inference.net/v1',
+    api_key='your-inference-net-api-key',
+)
+model = OpenAIChatModel('moonshotai/kimi-k3', provider=provider)
+agent = Agent(model)
+...
+```
+
+Model IDs with a `<vendor>/` prefix, such as `moonshotai/kimi-k3`, get the profile of their family, as [Other endpoints](#other-endpoints) explains. IDs without one, such as `deepseek-v4.1-flash`, get the profile OpenAI-compatible APIs share, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning for those, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to a level `GET https://api.inference.net/v1/models` [lists in the model's `reasoning_efforts`](https://inference.net/docs/api/reasoning/). That endpoint lists the current model IDs without an API key; Inference.net also publishes a [model catalog](https://inference.net/models/).
+
 ### Oracle Cloud Infrastructure (OCI) Generative AI {#oci-generative-ai}
 
 [OCI Generative AI](https://docs.oracle.com/en-us/iaas/Content/generative-ai/home.htm) serves an [OpenAI-compatible API](https://docs.oracle.com/en-us/iaas/Content/generative-ai/openai-compatible-api.htm) at `https://inference.generativeai.<region>.oci.oraclecloud.com/openai/v1`. Create a [Generative AI API key](https://docs.oracle.com/en-us/iaas/Content/generative-ai/api-keys.htm) in the region of the model you want to use, and pass it as `api_key`:
@@ -567,6 +653,28 @@ The [API key documentation](https://docs.oracle.com/en-us/iaas/Content/generativ
 
 !!! note "Allow API keys in an IAM policy"
     An API key works only once an IAM policy lets API keys use Generative AI. To authorize every key in a compartment, create the policy before the key. To limit the policy to one key, create the key first and use its OCID. See [Adding Key Permissions](https://docs.oracle.com/en-us/iaas/Content/generative-ai/add-api-permission.htm) for the policy statements.
+
+### Rapid-MLX {#rapid-mlx}
+
+[Rapid-MLX](https://rapidmlx.com) runs open models locally on Apple Silicon Macs and serves an [OpenAI-compatible Chat Completions API](https://rapidmlx.com/docs/openai-compatible-server) at `http://127.0.0.1:8000/v1`. Install it, start a model by its [alias](https://rapidmlx.com/models/), and pass the alias as the model name:
+
+```bash
+brew install rapid-mlx
+rapid-mlx serve qwen3.5-9b-4bit
+```
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider('rapid-mlx', base_url='http://127.0.0.1:8000/v1')
+model = OpenAIChatModel('qwen3.5-9b-4bit', provider=provider)
+agent = Agent(model)
+...
+```
+
+If port 8000 is taken, the server listens on the next free port, and its startup banner prints the URL. `GET http://127.0.0.1:8000/v1/models` lists the model the server is serving. Aliases such as `qwen3.5-9b-4bit` have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share. The server checks no API key unless you start it with `--api-key` or `RAPID_MLX_API_KEY`; then pass the same key as `api_key`. The [Rapid-MLX guide for Pydantic AI](https://rapidmlx.com/docs/pydantic-ai) has a multi-turn tool example.
 
 ### WaveSpeed AI {#wavespeed-ai}
 

@@ -27,7 +27,11 @@ __all__ = (
     'ConnectPoolTimeoutCap',
     'HTTPAuth',
     'HTTPTimeout',
+    'LegacyHTTPStatusError',
+    'LegacyTimeoutException',
+    'LegacyTransportError',
     'create_async_httpx2_client',
+    'httpx_module',
     'legacy_httpx',
     'to_httpx2_timeout',
     'warn_if_legacy_httpx_client',
@@ -41,9 +45,13 @@ See https://github.com/openai/openai-python/blob/v1.54.4/src/openai/_constants.p
 """
 
 try:
-    import httpx as legacy_httpx
+    import httpx as httpx_module
 except ImportError:
-    legacy_httpx = None
+    httpx_module = None
+
+# After `httpx2.alias_httpx()`, `import httpx` returns `httpx2`, so there is no legacy HTTPX to tell apart. Use
+# `legacy_httpx` to handle the second HTTPX family, and `httpx_module` for whatever `import httpx` resolves to.
+legacy_httpx = None if httpx_module is httpx2 else httpx_module
 
 if TYPE_CHECKING:
     import httpx
@@ -52,11 +60,19 @@ if TYPE_CHECKING:
     HTTPAuth: TypeAlias = httpx.Auth | httpx2.Auth
     HTTPTimeout: TypeAlias = httpx.Timeout | httpx2.Timeout
     LegacyTimeout: TypeAlias = httpx.Timeout
+    from httpx import (
+        HTTPStatusError as LegacyHTTPStatusError,
+        TimeoutException as LegacyTimeoutException,
+        TransportError as LegacyTransportError,
+    )
 elif legacy_httpx is not None:
     AsyncHTTPClient = legacy_httpx.AsyncClient | httpx2.AsyncClient
     HTTPAuth = legacy_httpx.Auth | httpx2.Auth
     HTTPTimeout = legacy_httpx.Timeout | httpx2.Timeout
     LegacyTimeout = legacy_httpx.Timeout
+    LegacyHTTPStatusError = legacy_httpx.HTTPStatusError
+    LegacyTransportError = legacy_httpx.TransportError
+    LegacyTimeoutException = legacy_httpx.TimeoutException
 else:
     AsyncHTTPClient = httpx2.AsyncClient
     HTTPAuth = httpx2.Auth
@@ -65,6 +81,11 @@ else:
     # `isinstance` check in `to_httpx2_timeout` falls back to the type the SDKs already accept and
     # the conversion just rebuilds an equivalent value.
     LegacyTimeout = httpx2.Timeout
+    # Likewise no error is one of legacy HTTPX's classes, so the `httpx2` ones, which the SDK error mapping catches
+    # anyway, stand in for them.
+    LegacyHTTPStatusError = httpx2.HTTPStatusError
+    LegacyTransportError = httpx2.TransportError
+    LegacyTimeoutException = httpx2.TimeoutException
 
 _NotGivenT = TypeVar('_NotGivenT')
 

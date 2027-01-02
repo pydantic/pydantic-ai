@@ -251,7 +251,7 @@ async def test_replacing_a_shared_key_needs_confirmation(tmp_path: Path) -> None
     kept = ScriptedDialogs([Pick(value='key'), Pick(value='enter'), Type(text='other'), Confirm(yes=False)])
     assert await shell.act('login', kept) == []
     confirm = kept.asked[-1]
-    assert (confirm.title, confirm.no) == ('GITHUB_TOKEN is already in /keys', 'Keep the saved token')
+    assert (confirm.title, confirm.no) == ('GITHUB_TOKEN is already in /keys', 'Cancel, keeping the saved token')
     assert api_keys.load_keys()['GITHUB_TOKEN'].get_secret_value() == 'shared'
     replaced = ScriptedDialogs([Pick(value='key'), Pick(value='enter'), Type(text='other'), Confirm(yes=True)])
     assert await shell.act('login', replaced) == ['GitHub uses the saved key GITHUB_TOKEN. Manage it in /keys.']

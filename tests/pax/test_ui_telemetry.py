@@ -34,7 +34,7 @@ from pydantic_ai_pax.cli.command_context import CommandContext
 from pydantic_ai_pax.cli.self_update import Installed, Updates, latest
 from pydantic_ai_pax.commands import Command, Commands
 from pydantic_ai_pax.config import Settings, UpdateChannel
-from pydantic_ai_pax.config.api_keys import delete_key, prompt_api_key, rename_key, save_key
+from pydantic_ai_pax.config.api_keys import delete_key, rename_key, save_key
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import PluginError, PluginSettingsError
 from pydantic_ai_pax.plugins.keys import choose_key
@@ -419,7 +419,7 @@ def test_handled_errors_do_not_need_ui_events(exporter: InMemorySpanExporter, tm
 
 
 async def test_settings_and_keys_record_names_not_secrets(
-    exporter: InMemorySpanExporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: SettingsStore
+    exporter: InMemorySpanExporter, tmp_path: Path, store: SettingsStore
 ) -> None:
     context = CommandContext(
         settings=Settings(),
@@ -434,18 +434,6 @@ async def test_settings_and_keys_record_names_not_secrets(
     save_key(name='OPENAI_API_KEY', value='second-secret')
     rename_key(name='OPENAI_API_KEY', new_name='RENAMED', store=store)
     delete_key(name='RENAMED')
-
-    class Typed:
-        def __init__(self, value: str | None) -> None:
-            self.value = value
-
-        async def prompt_async(self, label: str, /, *, is_password: bool = False) -> str:
-            if self.value is None:
-                raise EOFError
-            return self.value
-
-    assert await prompt_api_key(prompt=Typed('third-secret'), label='API key value') == 'third-secret'
-    assert await prompt_api_key(prompt=Typed(None), label='API key value') is None
     assert recorded(exporter) == [
         ('setting display.thinking changed', {'setting': 'display.thinking', 'value': False}),
         ('setting sessions.naming_model changed', {'setting': 'sessions.naming_model', 'value': 'null'}),
@@ -455,8 +443,6 @@ async def test_settings_and_keys_record_names_not_secrets(
         ('key saved', {'key_name': 'OPENAI_API_KEY', 'replaced': True}),
         ('key renamed', {'key_name': 'OPENAI_API_KEY', 'new_key_name': 'RENAMED'}),
         ('key deleted', {'key_name': 'RENAMED'}),
-        ('key prompt', {'label': 'API key value', 'answer': 'typed'}),
-        ('key prompt', {'label': 'API key value', 'answer': 'cancelled'}),
     ]
     assert 'secret' not in json.dumps([own for _, own in recorded(exporter)])
 
@@ -607,12 +593,3 @@ async def test_plugin_key_prompts_record_the_kind_of_answer_not_the_key(exporter
         ('key prompt', {'key_name': 'DEMO_TOKEN', 'answer': 'no key'}),
     ]
     assert 'secret' not in json.dumps([own for _, own in recorded(exporter)])
-
-
-def test_ui_span_is_a_deprecated_alias_of_ui_span_class() -> None:
-    from pydantic_ai.exceptions import PydanticAIDeprecationWarning
-
-    with pytest.warns(PydanticAIDeprecationWarning, match='`UiSpan` has been renamed to `UISpan`'):
-        from pydantic_ai_pax.ui.telemetry import UiSpan
-    assert UiSpan is telemetry.UISpan
-    assert not hasattr(telemetry, 'UiSpans')

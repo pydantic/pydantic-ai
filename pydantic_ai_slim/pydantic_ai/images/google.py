@@ -7,7 +7,7 @@ from typing import Literal, assert_never, cast
 import httpx2
 
 from pydantic_ai._model_errors import connection_error, google_status_error, google_transport_status_error
-from pydantic_ai._utils import is_google_files_api_url, is_str_dict
+from pydantic_ai._utils import is_body_mapping, is_google_files_api_url
 from pydantic_ai.exceptions import (
     ContentFilterError,
     ModelAPIError,
@@ -29,6 +29,10 @@ from .result import GeneratedImage, ImageGenerationResult
 from .settings import ImageGenerationSettings
 
 try:
+    from google.auth.exceptions import (
+        RefreshError as GoogleAuthRefreshError,
+        TransportError as GoogleAuthTransportError,
+    )
     from google.genai import Client, errors
     from google.genai.types import (
         BlobDict,
@@ -47,6 +51,7 @@ try:
     from pydantic_ai.models.google import (
         _GEMINI_API_PROVIDER_NAMES,  # pyright: ignore[reportPrivateUsage]
         _GOOGLE_CLOUD_PROVIDER_NAMES,  # pyright: ignore[reportPrivateUsage]
+        _map_google_credential_error,  # pyright: ignore[reportPrivateUsage]
         _metadata_as_usage,  # pyright: ignore[reportPrivateUsage]
         _move_caller_user_agent,  # pyright: ignore[reportPrivateUsage]
     )
@@ -257,6 +262,8 @@ class GoogleImageGenerationModel(ImageGenerationModel):
             # `google.genai` doesn't wrap connection errors and timeouts in its own exceptions.
             timeout = isinstance(e, httpx2.TimeoutException)
             raise connection_error(self.model_name, transport_error_message(e), e, timeout=timeout) from e
+        except (GoogleAuthTransportError, GoogleAuthRefreshError) as e:
+            raise _map_google_credential_error(self.model_name, e) from e
 
         return self._map_response(prompt, response)
 
@@ -429,8 +436,8 @@ def _resolve_google_settings(
         http_options['headers'] = headers
     # `extra_body` is typed `object`, and only a string-keyed mapping can be merged into a JSON body.
     if extra_body := settings.get('extra_body'):
-        if is_str_dict(extra_body):
-            http_options['extra_body'] = extra_body
+        if is_body_mapping(extra_body):
+            http_options['extra_body'] = dict(extra_body)
         else:
             ignored.append('extra_body')
 

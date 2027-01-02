@@ -170,32 +170,62 @@ def describe_element(el: Element) -> str:
     return ' '.join(parts)
 
 
-def build_choices(snapshot: Snapshot) -> tuple[dict[str, str], dict[str, Action]]:
-    """The `Choices` descriptions offered to the decision model, and the action each key stands for.
+def _name(el: Element) -> str:
+    """The name choices and the page state give an element, built from the snapshot's numbering, never page text."""
+    return f'element {el.id}'
+
+
+def element_name(action: Action) -> str | None:
+    """The name a choice gives the element it acts on, as in `Click element 3`, or `None` for one that acts on none."""
+    match action:
+        case ClickAction(element=el) | TypeAction(element=el) | SelectAction(element=el):
+            return _name(el)
+        case _:
+            return None
+
+
+def _element_choices(el: Element, limit: int) -> tuple[dict[str, str], dict[str, Action], str]:
+    """The choices for one element, at most `limit` of them, with each key's action, and what the page says about it."""
+    name = _name(el)
+    if not el.options:
+        action: Action = TypeAction(element=el) if el.editable else ClickAction(element=el)
+        key = f'type_{el.id}' if el.editable else f'click_{el.id}'
+        description = f'Type into {name}' if el.editable else f'Click {name}'
+        return {key: description}, {key: action}, describe_element(el)
+    descriptions: dict[str, str] = {}
+    actions: dict[str, Action] = {}
+    offered = el.options[:limit]
+    for idx, opt in enumerate(offered):
+        key = f'select_{el.id}_{idx}'
+        descriptions[key] = f'Select option {idx} in {name}'
+        actions[key] = SelectAction(element=el, option=opt)
+    listed = ', '.join(f'{idx}="{opt.label}"' for idx, opt in enumerate(offered))
+    return descriptions, actions, f'{describe_element(el)} options: {listed}'
+
+
+def build_choices(snapshot: Snapshot) -> tuple[dict[str, str], dict[str, str], dict[str, Action]]:
+    """The `Choices` descriptions offered to the decision model, the elements they name, and each key's action.
+
+    The descriptions go in the output schema, which a model reads with the application's authority, so they hold no
+    page text: a choice names its element, as in `Click element 3`. What the page says about that element (its label,
+    nearby text, placeholder, value, and options) goes in the second mapping, keyed by that name, for the framed page
+    state.
 
     At most `MAX_CHOICES` in all, under the 255 options decision models take: the stop, scroll and Enter choices are
     always offered, and controls and `<select>` options fill the rest in snapshot order.
     """
     descriptions: dict[str, str] = {}
+    elements: dict[str, str] = {}
     actions: dict[str, Action] = {}
     room = MAX_CHOICES - 2 - snapshot.typing - snapshot.can_scroll_down - snapshot.can_scroll_up
 
     for el in snapshot.elements:
         if len(actions) >= room:
             break
-        if el.options:
-            for idx, opt in enumerate(el.options[: room - len(actions)]):
-                key = f'select_{el.id}_{idx}'
-                descriptions[key] = f'Select "{opt.label}" in {describe_element(el)}'
-                actions[key] = SelectAction(element=el, option=opt)
-        elif el.editable:
-            key = f'type_{el.id}'
-            descriptions[key] = f'Type into {describe_element(el)}'
-            actions[key] = TypeAction(element=el)
-        else:
-            key = f'click_{el.id}'
-            descriptions[key] = f'Click {describe_element(el)}'
-            actions[key] = ClickAction(element=el)
+        el_descriptions, el_actions, details = _element_choices(el, room - len(actions))
+        descriptions.update(el_descriptions)
+        actions.update(el_actions)
+        elements[_name(el)] = details
 
     if snapshot.typing:
         descriptions['press_enter'] = 'Press Enter to submit the active input field'
@@ -211,7 +241,7 @@ def build_choices(snapshot: Snapshot) -> tuple[dict[str, str], dict[str, Action]
     actions['done'] = DoneAction()
     descriptions['stuck'] = 'Stop: the goal cannot be accomplished from this page'
     actions['stuck'] = StuckAction()
-    return descriptions, actions
+    return descriptions, elements, actions
 
 
 def step_signature(step: Step) -> str:

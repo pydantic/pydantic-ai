@@ -30,14 +30,22 @@ The simplest and fastest way to exercise most of your application code is using 
     There's no ML or AI in `TestModel`, it's just plain old procedural Python code that tries to generate data that satisfies the JSON schema of a tool.
 
     The resulting data won't look pretty or relevant, but it should pass Pydantic's validation in most cases.
+    Recursive schemas are handled the same way: a schema that refers back to itself, such as a tree node with a list of child nodes, generates the smallest data that satisfies it — a recursive list or mapping is left empty, a recursive union member falls back to another branch, and a nullable recursive field becomes `null`.
+    A schema with no finite instance — every branch recurses back into itself — raises a [`UserError`][pydantic_ai.exceptions.UserError] instead of generating data.
     It doesn't generate strings that match a `pattern`, or values that avoid what a `not` rejects, so such a field can get a value its schema rejects. A string `format` it doesn't know gets an ordinary string.
     If you want something more sophisticated, use [`FunctionModel`][pydantic_ai.models.function.FunctionModel] and write your own data generation logic.
 
 !!! note "Testing agents with native tools"
     [`TestModel`][pydantic_ai.models.test.TestModel] cannot emulate provider-executed [native tools](native-tools.md).
-    If your production agent is configured with native tools via `capabilities`, override them in tests with
-    `agent.override(model=TestModel(), native_tools=[])` unless the test is specifically checking that native
-    tools are passed to the model.
+    It accepts them in requests and records them on `last_model_request_parameters`, but never calls them, so its
+    responses contain no native tool calls or results. The exception is [`ToolSearch`](capabilities/tool-search.md) with a
+    provider-native strategy such as `'bm25'`, which `TestModel` rejects. To check which native tools are passed to the
+    model, inspect `model.last_model_request_parameters.native_tools` after the run.
+
+    A capability with a local fallback, such as `WebSearch(local=...)`, doesn't offer the fallback to `TestModel`,
+    because `TestModel` reports the native tool as supported. To leave the agent's own native tools out of a test, and
+    offer their local fallbacks instead, use `agent.override(model=TestModel(), native_tools=[])`. The override keeps
+    native tools passed to the run itself through `capabilities=`, so leave those out of the run call.
 
 Let's write unit tests for the following application code:
 

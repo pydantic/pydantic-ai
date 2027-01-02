@@ -28,7 +28,10 @@ from temporalio.worker import Replayer, Worker
 from pydantic_ai.durable_exec.temporal import AgentPlugin, PydanticAIPlugin
 from tests.harness._temporal_cases import RUNNER, temporal_durability
 
-pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal')]
+pytestmark = [
+    pytest.mark.temporal,
+    pytest.mark.xdist_group(name='harness-temporal-tool-call-judge-temporal-tool-call-judge'),
+]
 
 _verdicts: list[ToolCallVerdict] = []
 _refunds: list[int] = []

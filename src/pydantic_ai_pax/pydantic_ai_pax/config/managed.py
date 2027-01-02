@@ -24,12 +24,13 @@ One module holds the format, so a change to it touches one place. The file holds
 import functools
 import hashlib
 import os
+import struct
 import sys
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
@@ -110,10 +111,12 @@ class LoadedManaged:
     settings: ManagedSettings
     fingerprint: str
     """`sha256:` and the hex digest of the file's bytes."""
-    locked_down: bool | None
-    """False when the current user, who is not root, can write the file or its folder: it applies, but anyone can change it.
+    locked_down: bool
+    """False when the file can be changed by someone who is not privileged: it applies, but they can change it.
 
-    `None` on Windows, where `os.access` ignores ACLs, so it can't tell.
+    On POSIX, a user who is not root can write the file or its folder. On Windows, an account other than
+    `Administrators`, `SYSTEM` and `TrustedInstaller` owns the file or can write, delete or take over it or its folder,
+    or the path leads somewhere else, such as through a junction or symbolic link.
     """
     managed_rules: list['PermissionRule[Any]'] = field(default_factory=list['PermissionRule[Any]'])
     """`requirements.permission_rules`, compiled."""
@@ -154,10 +157,12 @@ class LoadedManaged:
             )
 
     def span_attributes(self) -> dict[str, str]:
-        """What every span of a run records, so an admin can see the file applied on this machine."""
-        attributes = {'pax.managed.source': f'file:{self.path}', 'pax.managed.fingerprint': self.fingerprint}
-        if self.locked_down is not None:
-            attributes['pax.managed.locked_ok'] = str(self.locked_down).lower()
+        """What the session root and each run's span record, so an admin can see the file applied on this machine."""
+        attributes = {
+            'pax.managed.source': f'file:{self.path}',
+            'pax.managed.fingerprint': self.fingerprint,
+            'pax.managed.locked_ok': str(self.locked_down).lower(),
+        }
         if self.settings.version is not None:
             attributes['pax.managed.version'] = self.settings.version
         return attributes
@@ -182,13 +187,178 @@ def _json(value: JsonValue) -> str:
     return setting_json(value)
 
 
-def _locked_down(path: Path) -> bool | None:
-    """Whether only root can change `path` and its folder; `None` on Windows, where `os.access` ignores ACLs."""
+def _locked_down(path: Path, file: BinaryIO) -> bool:
+    """Whether only privileged accounts can change `path` and its folder.
+
+    On POSIX that is root, as `os.access` says. On Windows, where `os.access` ignores ACLs, it is the owner and DACL of
+    the `file` Pax read and of its folder, read through handles that name `path` itself.
+    """
     if sys.platform == 'win32':
-        return None
+        return _only_privileged_can_change(path, file)
     if os.geteuid() == 0:
         return True
     return not (os.access(path, os.W_OK) or os.access(path.parent, os.W_OK))
+
+
+_PRIVILEGED_SIDS: Final = frozenset(
+    {
+        'S-1-5-18',  # SYSTEM
+        'S-1-5-32-544',  # Administrators
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464',  # TrustedInstaller
+    }
+)
+_WRITE_RIGHTS: Final = (
+    0x2  # write data, or add a file to a folder
+    | 0x4  # append data, or add a subfolder
+    | 0x10  # write extended attributes
+    | 0x40  # delete a folder's child
+    | 0x100  # write attributes
+    | 0x10000  # delete
+    | 0x40000  # change the ACL
+    | 0x80000  # take ownership
+    | 0x10000000  # generic all
+    | 0x40000000  # generic write
+)
+# What lets an account replace the file from its folder, or take the folder over. Adding files and subfolders does
+# not: the default `ProgramData` ACL lets every user do that in the folders under it, and none of them can touch
+# a file an administrator owns.
+_REPLACE_RIGHTS: Final = 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000
+_DENY_ACE_TYPES: Final = frozenset({1, 6, 10, 12})
+_INHERIT_ONLY: Final = 0x08
+
+
+@dataclass(frozen=True)
+class _WindowsAce:
+    sid: str
+    mask: int
+    inherit_only: bool
+
+
+@dataclass(frozen=True)
+class _WindowsAcl:
+    owner: str
+    aces: tuple[_WindowsAce, ...] | None
+    """`None` for a missing DACL, which lets everyone do anything."""
+
+
+def _only_privileged_can_change(path: Path, file: BinaryIO) -> bool:
+    """Whether the file has a privileged owner and only privileged writers, and so does its folder for the rights that replace the file."""
+    try:
+        return _privileged_only(_windows_file_acl(file, path), _WRITE_RIGHTS) and _privileged_only(
+            _windows_folder_acl(path.parent), _REPLACE_RIGHTS
+        )
+    except OSError:
+        return False
+
+
+def _privileged_only(acl: _WindowsAcl, rights: int) -> bool:
+    """Whether the owner, who can rewrite the ACL, and each account with one of `rights` is privileged.
+
+    Deny entries are ignored, so an account a deny entry blocks still counts as a writer.
+    """
+    if acl.owner not in _PRIVILEGED_SIDS or acl.aces is None:
+        return False
+    return all(ace.sid in _PRIVILEGED_SIDS for ace in acl.aces if ace.mask & rights and not ace.inherit_only)
+
+
+def _windows_file_acl(file: BinaryIO, path: Path) -> _WindowsAcl:  # pragma: lax no cover -- the Windows job runs it
+    """The owner and DACL of the open `file`, which must be the file `path` names, not one a junction or link leads to."""
+    import msvcrt
+
+    return _windows_acl(getattr(msvcrt, 'get_osfhandle')(file.fileno()), path)
+
+
+def _windows_folder_acl(folder: Path) -> _WindowsAcl:  # pragma: lax no cover -- the Windows job runs it
+    """The owner and DACL of `folder`, opened once, which must be the folder `folder` names."""
+    import ctypes
+
+    kernel32 = getattr(ctypes, 'WinDLL')('kernel32', use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    # `READ_CONTROL | FILE_READ_ATTRIBUTES`, shared with everyone, `OPEN_EXISTING`, `FILE_FLAG_BACKUP_SEMANTICS`.
+    handle = kernel32.CreateFileW(str(folder), 0x20080, 0x7, None, 3, 0x02000000, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise OSError(f'cannot open {folder}')
+    try:
+        return _windows_acl(handle, folder)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _windows_acl(handle: int, path: Path) -> _WindowsAcl:  # pragma: lax no cover -- the Windows job runs it
+    """Read the owner and DACL of an open `handle` with `GetSecurityInfo`; raises `OSError` when Windows refuses.
+
+    It also refuses a handle whose final path is not `path`: a junction or link in `path` leads somewhere else, and
+    that place's ACL says nothing about the file Pax would apply.
+    """
+    import ctypes
+
+    win_dll = getattr(ctypes, 'WinDLL')
+    advapi32 = win_dll('advapi32', use_last_error=True)
+    kernel32 = win_dll('kernel32', use_last_error=True)
+    kernel32.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    advapi32.GetSecurityInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    final = ctypes.create_unicode_buffer(32768)
+    if not kernel32.GetFinalPathNameByHandleW(handle, final, len(final), 0):
+        raise OSError(f'cannot find where {path} is')
+    final_path = final.value.removeprefix('\\\\?\\')
+    if os.path.normcase(final_path) != os.path.normcase(str(path)):
+        raise OSError(f'{path} leads to {final_path}')
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    # `SE_FILE_OBJECT`, with `OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION`.
+    status = advapi32.GetSecurityInfo(
+        handle, 1, 0x5, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor)
+    )
+    if status:
+        raise OSError(status, f'cannot read the permissions of {path}')
+
+    def sid_text(sid: ctypes.c_void_p) -> str:
+        text = ctypes.c_wchar_p()
+        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise OSError(f'cannot read an account of {path}')
+        try:
+            return text.value or ''
+        finally:
+            kernel32.LocalFree(text)
+
+    try:
+        if dacl.value is None:
+            return _WindowsAcl(owner=sid_text(owner), aces=None)
+        # ACL header: revision, padding, size (u16), ACE count (u16), padding. Each ACE: type, flags, size (u16), mask (u32), SID.
+        raw = ctypes.string_at(dacl.value, struct.unpack_from('<H', ctypes.string_at(dacl.value, 4), 2)[0])
+        count = struct.unpack_from('<H', raw, 4)[0]
+        aces: list[_WindowsAce] = []
+        offset = 8
+        for _ in range(count):
+            ace_type, flags, size = struct.unpack_from('<BBH', raw, offset)
+            if ace_type not in _DENY_ACE_TYPES:
+                (mask,) = struct.unpack_from('<I', raw, offset + 4)
+                sid = sid_text(ctypes.c_void_p(dacl.value + offset + 8))
+                aces.append(_WindowsAce(sid=sid, mask=mask, inherit_only=bool(flags & _INHERIT_ONLY)))
+            offset += size
+        return _WindowsAcl(owner=sid_text(owner), aces=tuple(aces))
+    finally:
+        kernel32.LocalFree(descriptor)
 
 
 def load_managed_settings(path: Path | None = None) -> LoadedManaged | None:
@@ -211,7 +381,10 @@ def _startup(path: Path) -> LoadedManaged | None:
 
 def _read(path: Path) -> LoadedManaged | None:
     try:
-        raw = path.read_bytes()
+        # One handle: the bytes Pax applies and the permissions it checks come from the same file.
+        with path.open('rb') as file:
+            raw = file.read()
+            locked_down = _locked_down(path, file)
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
@@ -229,7 +402,7 @@ def _read(path: Path) -> LoadedManaged | None:
         path=path,
         settings=settings,
         fingerprint=f'sha256:{hashlib.sha256(raw).hexdigest()}',
-        locked_down=_locked_down(path),
+        locked_down=locked_down,
         managed_rules=_compile_rules(settings.requirements.permission_rules, path=path),
         defaults=defaults,
     )

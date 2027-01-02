@@ -10,7 +10,6 @@ Client ID.
 """
 
 import os
-import webbrowser
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Generic, Literal
@@ -69,6 +68,7 @@ class _NotSetUpError(UserError):
 class SlackPlugin(Plugin[SlackSettings, DepsT]):
     """`Slack` with a token resolved for each run; a run without one gets no Slack tools."""
 
+    _mcp_server = 'Slack'
     credentials = (_KEY_SLOT, _SIGN_IN)
 
     def get_capabilities(self) -> Sequence[AgentCapability[DepsT]]:
@@ -127,10 +127,7 @@ class SlackPlugin(Plugin[SlackSettings, DepsT]):
         source = SlackSource(self.host)
         url = slack_app.create_app_url()
         if source.settings.client_id is None:  # With an app set up, this only changes the ID; R starts over.
-            try:
-                await to_thread.run_sync(open_browser, url)
-            except webbrowser.Error:
-                pass  # The dialog shows the link either way.
+            await to_thread.run_sync(open_browser, url)  # The dialog shows the link either way.
         client_id = await dialogs.text(
             title="Paste your Pax Slack app's Client ID (Basic Information > App Credentials)",
             label='Client ID',

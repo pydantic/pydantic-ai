@@ -1,4 +1,5 @@
 from copy import deepcopy
+from datetime import timedelta
 from typing import Annotated, Literal, cast, get_args
 
 import pytest
@@ -96,6 +97,29 @@ def test_bedrock_provider_timeout(env: TestEnv):
     config = cast(BedrockRuntimeClient, provider.client).meta.config
     assert config.read_timeout == 1  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     assert config.connect_timeout == 1  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+
+def test_bedrock_provider_zero_timeout_argument_falls_back(env: TestEnv, monkeypatch: pytest.MonkeyPatch):
+    """botocore rejects a timeout of 0 at client creation, so `0` keeps falling back.
+
+    Not a VCR test: provider construction sends no request, so this pins the botocore client config.
+    """
+    env.set('AWS_DEFAULT_REGION', 'us-east-1')
+    monkeypatch.delenv('AWS_READ_TIMEOUT', raising=False)
+    monkeypatch.delenv('AWS_CONNECT_TIMEOUT', raising=False)
+    for zero in (0, 0.0):
+        provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
+        config = provider.client.meta.config
+        assert config.read_timeout == 300  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        assert config.connect_timeout == 60  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+
+    monkeypatch.setenv('AWS_READ_TIMEOUT', '120')
+    monkeypatch.setenv('AWS_CONNECT_TIMEOUT', '30')
+    for zero in (0, 0.0):
+        provider = BedrockProvider(aws_read_timeout=zero, aws_connect_timeout=zero)
+        config = provider.client.meta.config
+        assert config.read_timeout == 120  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        assert config.connect_timeout == 30  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 
 
 def test_bedrock_provider_model_profile(env: TestEnv, mocker: MockerFixture):
@@ -1212,6 +1236,18 @@ def test_ergo_profile_supports_native_output(model_name: str) -> None:
     profile = BedrockProvider.model_profile(model_name)
     assert profile is not None
     assert profile.get('supports_json_schema_output') is True
+
+
+@pytest.mark.parametrize('model_name', ['global.amazon.ergo-1.0', 'us.amazon.ergo-1.0'])
+def test_ergo_profile_caching_flags(model_name: str) -> None:
+    """Ergo caches instructions only: tool, message and marker caching stay off pending a tools-only probe."""
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    assert profile.get('supports_cache') is True
+    assert profile.get('bedrock_supports_instruction_caching') is True
+    assert not profile.get('bedrock_supports_prompt_caching')
+    assert not profile.get('bedrock_supports_tool_caching')
+    assert profile.get('default_cache_retention') == timedelta(minutes=30)
 
 
 @pytest.mark.parametrize(

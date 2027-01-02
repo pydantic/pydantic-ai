@@ -30,7 +30,7 @@ from ...messages import (
     UploadedFileProviderName,
     VideoUrl,
 )
-from .._utils import custom_file_identifier
+from .._utils import client_file_error, custom_file_identifier
 
 if TYPE_CHECKING:
     from ag_ui.core import FileSource
@@ -146,9 +146,13 @@ def multimodal_input_to_content(
             identifier=identifier,
         )
     if isinstance(source, InputContentDataSource):
+        try:
+            data = b64decode(source.value)
+        except ValueError as e:
+            raise client_file_error(f'Input content data must be base64-encoded: {e}', source.value) from e
         return BinaryContent.narrow_type(
             BinaryContent(
-                data=b64decode(source.value),
+                data=data,
                 media_type=source.mime_type,
                 vendor_metadata=vendor_metadata,
                 identifier=identifier,

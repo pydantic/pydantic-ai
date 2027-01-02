@@ -1,11 +1,14 @@
 """Shared Git diff, base-branch resolution, and temporary-index helpers.
 
-Used by both the web UI Changes panel (`builtin_plugins/web/changes.py`) and
-the TUI `/diffs` review browser (`runtime/diff_review.py`).
+Used by the web UI Changes panel (`builtin_plugins/web/changes.py`), the TUI
+`/diffs` review browser (`runtime/diff_review.py`), and the approval card's
+proposed diff (`runtime/permissions.py`). Also builds unified diff rows from
+two texts (`unified_rows`).
 """
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import shutil
@@ -20,7 +23,7 @@ from typing import Literal
 from anyio import create_task_group, fail_after, open_process, run_process, to_thread
 from anyio.abc import ByteReceiveStream
 
-from pydantic_ai_pax.runtime.git_command import GitError, git_command, git_environment
+from pydantic_ai_pax.runtime.git_command import GitError, git_command, git_environment, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.runtime.temporary_directory import temporary_directory
 
@@ -104,7 +107,7 @@ def _git_environment(index: Path | None = None, *, isolated: bool = False) -> di
     if isolated:
         env = {**git_environment(), 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1'}
     else:
-        env = {**os.environ, 'LC_ALL': 'C'}
+        env = {**without_api_keys(os.environ), 'LC_ALL': 'C'}
     if index is not None:
         env['GIT_INDEX_FILE'] = str(index)
     return env
@@ -121,8 +124,8 @@ async def run_git(
     """Return stdout from `git *args` in `workspace`, raising `GitError` on failure or timeout.
 
     `OSError` (such as a missing `git` binary) propagates so callers can report it directly.
-    With `index`, Git uses that index file instead of the repository's own. When `isolated` is
-    true, API-key env vars are filtered, prompts are disabled, and stdin is closed.
+    With `index`, Git uses that index file instead of the repository's own. API-key env vars are
+    always filtered; with `isolated`, prompts are disabled and stdin is closed.
     """
     cmd_timeout = GIT_TIMEOUT if timeout is None else timeout
     command = await _git_command(args)
@@ -268,6 +271,107 @@ async def base_branch(
     return None
 
 
+def _stat_times(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return st.st_atime_ns, st.st_mtime_ns
+
+
+def _existing_paths(root: Path, paths: Sequence[bytes]) -> list[bytes]:
+    """Return paths in `paths` that currently exist on disk (without following symlinks)."""
+    present: list[bytes] = []
+    for rel in paths:
+        try:
+            (root / os.fsdecode(rel)).lstat()
+        except OSError:  # Missing, under a file or a symlink loop: nothing there to diff.
+            continue
+        present.append(rel)
+    return present
+
+
+def nul_split(raw: bytes) -> list[bytes]:
+    """Split Git's `-z` output into its NUL-terminated fields."""
+    return raw.rstrip(b'\0').split(b'\0') if raw else []
+
+
+async def inspect_index(
+    root: Path,
+    index: Path,
+    *,
+    modes: dict[bytes, bytes] | None = None,
+    timeout: float | None = None,
+    isolated: bool = False,
+) -> tuple[dict[bytes, str], list[bytes], list[bytes], list[bytes]]:
+    """Read stage-0 blob OIDs plus `assume-unchanged`, `skip-worktree`, and dual-flagged paths from `index`."""
+    entries = nul_split(
+        await run_git(root, 'ls-files', '-v', '--stage', '-z', index=index, timeout=timeout, isolated=isolated)
+    )
+    blob_oids: dict[bytes, str] = {}
+    assume_only: list[bytes] = []
+    skip_only: list[bytes] = []
+    both_flagged: list[bytes] = []
+    for entry in entries:
+        meta, _, path = entry.partition(b'\t')
+        parts = meta.split(b' ')
+        tag = parts[0]
+        if len(parts) >= 4 and parts[3] == b'0':
+            blob_oids[path] = parts[2].decode()
+            if modes is not None:
+                modes[path] = parts[1]
+        if tag == b'S':
+            skip_only.append(path)
+        elif tag == b's':
+            both_flagged.append(path)
+        elif len(tag) == 1 and b'a' <= tag <= b'z':
+            assume_only.append(path)
+    return blob_oids, assume_only, skip_only, both_flagged
+
+
+async def clear_index_flags(
+    root: Path,
+    index: Path,
+    *,
+    assume_only: Sequence[bytes],
+    skip_only: Sequence[bytes],
+    both_flagged: Sequence[bytes],
+    timeout: float | None = None,
+    isolated: bool = False,
+) -> None:
+    """Clear `assume-unchanged` and present `skip-worktree` bits on `index`, keeping absent sparse paths intact."""
+    if not (assume_only or skip_only or both_flagged):
+        return
+    times = await to_thread.run_sync(_stat_times, index)
+    present_skip = await to_thread.run_sync(_existing_paths, root, skip_only) if skip_only else []
+    present_both = await to_thread.run_sync(_existing_paths, root, both_flagged) if both_flagged else []
+    clear_assume = [*assume_only, *present_both]
+    clear_skip = [*present_skip, *present_both]
+    if clear_assume:
+        await run_git(
+            root,
+            'update-index',
+            '--no-assume-unchanged',
+            '-z',
+            '--stdin',
+            input=b''.join(p + b'\0' for p in clear_assume),
+            index=index,
+            timeout=timeout,
+            isolated=isolated,
+        )
+    if clear_skip:
+        await run_git(
+            root,
+            'update-index',
+            '--no-skip-worktree',
+            '-z',
+            '--stdin',
+            input=b''.join(p + b'\0' for p in clear_skip),
+            index=index,
+            timeout=timeout,
+            isolated=isolated,
+        )
+    if clear_assume or clear_skip:
+        await to_thread.run_sync(partial(os.utime, index, ns=times))
+
+
 def _copy_index(own: Path, target: Path) -> tuple[int, int] | None:
     if not own.exists():
         return None
@@ -281,13 +385,16 @@ async def temp_index(
     workspace: Path,
     *,
     intent_to_add: bool = False,
+    clear_flags: bool = False,
     timeout: float | None = None,
     isolated: bool = False,
 ) -> AsyncGenerator[Path]:
     """Yield a temporary copy of the repository's index, leaving the real index untouched.
 
     Preserves the original index's mtime so Git's racy-git check still catches same-second,
-    same-size edits after copying or running `git add --intent-to-add`.
+    same-size edits after copying, clearing flags, or running `git add --intent-to-add`.
+    With `clear_flags=True`, clears `assume-unchanged` and present `skip-worktree` bits on the copy
+    before any `intent_to_add` pass so index flags cannot hide working-tree edits.
     """
     own = (
         workspace
@@ -296,6 +403,22 @@ async def temp_index(
     async with temporary_directory() as folder:
         index = folder / 'index'
         times = await to_thread.run_sync(_copy_index, own, index)
+        if clear_flags and times is not None:
+            root = Path(
+                (await git(workspace, 'rev-parse', '--show-toplevel', timeout=timeout, isolated=isolated)).strip()
+            )
+            _, assume_only, skip_only, both_flagged = await inspect_index(
+                root, index, timeout=timeout, isolated=isolated
+            )
+            await clear_index_flags(
+                root,
+                index,
+                assume_only=assume_only,
+                skip_only=skip_only,
+                both_flagged=both_flagged,
+                timeout=timeout,
+                isolated=isolated,
+            )
         if intent_to_add:
             await git(workspace, 'add', '--intent-to-add', '--', ':/', index=index, timeout=timeout, isolated=isolated)
             if times is not None:
@@ -538,6 +661,23 @@ def _unquote_git_path(raw: str) -> str:
         unescaped = _GIT_ESCAPE_RE.sub(_decode_git_escape, candidate[1:-1].encode(errors='surrogateescape'))
         return unescaped.decode(errors='surrogateescape')
     return candidate
+
+
+def unified_rows(old: str, new: str, *, context: int = 3) -> list[str]:
+    """The hunk rows of the unified diff from `old` to `new`, to be joined with line feeds; none when they are the same.
+
+    Lines end only at line feeds, as in `git diff`. The row of a last line that lacks one also holds Git's marker,
+    after a line feed.
+    """
+    sides: list[list[str]] = []
+    for text in (old, new):
+        # A line break is left on an unterminated last line alone, so a change to the final one still differs.
+        *lines, last = text.split('\n')
+        sides.append([*lines, f'{last}\n'] if last else lines)
+    # The first two rows are the file headers.
+    before, after = sides
+    rows = list(difflib.unified_diff(before, after, n=context, lineterm=''))[2:]
+    return [f'{row}\\ No newline at end of file' if row.endswith('\n') else row for row in rows]
 
 
 def clip_diff_chars(diff: str, *, max_chars: int = MAX_DIFF_CHARS) -> tuple[str, bool]:

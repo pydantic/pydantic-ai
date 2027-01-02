@@ -7,12 +7,13 @@ import sys
 from collections.abc import Awaitable, Callable
 from copy import copy
 from dataclasses import KW_ONLY, dataclass, field
-from typing import Any
+from typing import Any, ClassVar, cast
 
 import anyio.to_thread
+from opentelemetry.util.types import AttributeValue
 from pydantic_core import to_jsonable_python
 
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, durable_operation
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, durable_operation
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import TextContent, ToolCallPart, ToolReturn
 from pydantic_ai.run import AgentRunResult
@@ -20,7 +21,6 @@ from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelect
 from pydantic_ai_harness._from_spec import use_default_from_spec
 from pydantic_ai_harness._judge import SerializableToolSelector
 from pydantic_ai_harness._tool_names import SelectorCoverage
-from pydantic_ai_harness._warn import renamed_selector
 
 try:
     from stackone_defender import DefenseResult, PromptDefense
@@ -83,30 +83,41 @@ def _diagnostics(verdict: DefenseResult) -> dict[str, object]:
 
 
 def _trace(ctx: RunContext[Any], call: ToolCallPart, verdict: DefenseResult) -> None:
-    """Mark a flagged verdict with a zero-duration span.
-
-    Sanitized field names come from the tool result, so they are only recorded with `trace_include_content`.
-    """
-    span = ctx.tracer.start_span('prompt_injection flagged')
-    if span.is_recording():
-        attributes: dict[str, str | float | list[str]] = {
-            'gen_ai.tool.name': call.tool_name,
-            'gen_ai.tool.call.id': call.tool_call_id,
-            'prompt_injection.action': 'reported' if verdict.allowed else 'blocked',
-            'prompt_injection.risk_level': verdict.risk_level,
-            'prompt_injection.detections': list(verdict.detections),
-        }
-        if verdict.tier2_score is not None:
-            attributes['prompt_injection.tier2_score'] = verdict.tier2_score
-        if ctx.trace_include_content:
-            attributes['prompt_injection.fields_sanitized'] = list(verdict.fields_sanitized)
-        span.set_attributes(attributes)
-    span.end()
+    """Record a flagged verdict as a decision."""
+    attributes: dict[str, AttributeValue] = {
+        'gen_ai.tool.name': call.tool_name,
+        'gen_ai.tool.call.id': call.tool_call_id,
+        'pydantic_ai.prompt_injection.action': 'reported' if verdict.allowed else 'blocked',
+        'pydantic_ai.prompt_injection.risk_level': verdict.risk_level,
+        'pydantic_ai.prompt_injection.detections': list(verdict.detections),
+    }
+    if verdict.tier2_score is not None:
+        attributes['pydantic_ai.prompt_injection.tier2_score'] = verdict.tier2_score
+    ctx.instrumentation.record_decision(
+        'prompt_injection flagged',
+        attributes=attributes,
+        # Sanitized field names come from the tool result.
+        content={'pydantic_ai.prompt_injection.fields_sanitized': list(verdict.fields_sanitized)},
+    )
 
 
 def _payload(value: object) -> object:
-    """Put a bare string under Defender's standard `content` field."""
-    return {'content': value} if isinstance(value, str) else to_jsonable_python(value, fallback=str)
+    """Put each string outside a mapping under Defender's standard `content` field."""
+    return _label_strings(to_jsonable_python(value, fallback=str))
+
+
+def _label_strings(value: object) -> object:
+    """Label a bare string, and the strings in a list, as `content`; leave mappings as they are.
+
+    Tier 1 only checks a string that is the direct value of a risky field, so a string list
+    under `content` would still go unchecked: each string is labelled on its own.
+    """
+    if isinstance(value, str):
+        return {'content': value}
+    if isinstance(value, list):
+        # `isinstance` narrows to `list[Unknown]`; the items are JSON values from `to_jsonable_python`.
+        return [_label_strings(item) for item in cast(list[object], value)]
+    return value
 
 
 def _model_visible_values(result: object) -> list[object]:
@@ -145,8 +156,8 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
 
     Pass `semantic_detection=True` to add the local ML classifier, which is what catches
     injection in text under unrecognized fields (pattern detection inspects known risky
-    fields, bare string results, and `ToolReturn` content). Pass a fully configured
-    `defense` for anything beyond the defaults.
+    fields, bare string results, the strings in a list result, and `ToolReturn` content).
+    Pass a fully configured `defense` for anything beyond the defaults.
 
     Provider-native tools (for example hosted web search) run server-side and never transit
     the client, so they are not classified here.
@@ -210,12 +221,12 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
     May reference `{tool_name}` and `{risk_level}`; literal braces must be doubled.
     """
 
-    tool_filter: ToolSelector[AgentDepsT] | None = None
-    """Deprecated: renamed to `tools`."""
-
     _defense: PromptDefense = field(init=False, repr=False)
-    _coverage: SelectorCoverage = field(init=False, repr=False, compare=False, default_factory=SelectorCoverage)
     _probe: list[bool] = field(init=False, repr=False, compare=False, default_factory=list[bool])
+
+    # Only hooks read and change it, in the run's own code, which a durable engine replays, so the default
+    # `tool_access='refuse'` keeps it out of every durable unit's payload.
+    _coverage: ClassVar[CapabilityState[SelectorCoverage]] = CapabilityState(SelectorCoverage)
 
     # Core reads this signature to generate the spec's JSON schema. Inherited, core reads `__init__`, and `defense`'s
     # `PromptDefense` has no JSON schema, so only the bare `'PromptInjectionDefender'` is published.
@@ -232,7 +243,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         tools: SerializableToolSelector = 'all',
         on_detection: None = None,
         blocked_message: str = _DEFAULT_BLOCKED_MESSAGE,
-        tool_filter: SerializableToolSelector | None = None,
     ) -> PromptInjectionDefender[AgentDepsT]:
         """Build from an agent spec, where `defense` and `on_detection` can only be `None`."""
         return cls(
@@ -245,7 +255,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
             tools=tools,
             on_detection=on_detection,
             blocked_message=blocked_message,
-            tool_filter=tool_filter,
         )
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -253,10 +262,6 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         use_default_from_spec(cls, PromptInjectionDefender)
 
     def __post_init__(self) -> None:
-        self.tools, self.tool_filter = (
-            renamed_selector('PromptInjectionDefender', 'tool_filter', self.tool_filter, self.tools),
-            None,
-        )
         try:
             self.blocked_message.format(tool_name='tool', risk_level='high')
         except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
@@ -325,24 +330,27 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         await anyio.to_thread.run_sync(self._defense.warmup_tier2)
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> PromptInjectionDefender[AgentDepsT]:
-        """Count this run's tools and matches apart from other runs'."""
-        run = copy(self)
-        run._coverage = SelectorCoverage()
-        return run
+        """Return a copy, so each registration of one instance counts its tools and matches on its own.
+
+        The coverage is per-run capability state, which is kept per instance: without a copy for each registration,
+        two registrations of one instance would share their counts, and the first to report would keep the other
+        from reporting. A shallow copy, so the copies share the classifier probe.
+        """
+        return copy(self)
 
     async def prepare_tools(self, ctx: RunContext[AgentDepsT], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         """Note the tools offered this step, unchanged."""
-        self._coverage.offered.update(tool_def.name for tool_def in tool_defs)
+        self._coverage(ctx).offered.update(tool_def.name for tool_def in tool_defs)
         return tool_defs
 
     async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
         """Warn about a listed tool name the run never had, and record the matched count."""
-        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        self._coverage(ctx).report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
         return result
 
     async def on_run_error(self, ctx: RunContext[AgentDepsT], *, error: BaseException) -> AgentRunResult[Any]:
         """Report a failed run's coverage too, then let the error propagate."""
-        self._coverage.report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
+        self._coverage(ctx).report(ctx, self.tools, owner='PromptInjectionDefender', prefix='prompt_injection')
         raise error
 
     async def after_tool_execute(
@@ -357,7 +365,7 @@ class PromptInjectionDefender(AbstractCapability[AgentDepsT]):
         """Classify each model-visible part; withhold the whole result when any part is blocked."""
         if not await matches_tool_selector(self.tools, ctx, tool_def):
             return result
-        self._coverage.matched += 1
+        self._coverage(ctx).matched += 1
         payloads = [_payload(value) for value in _model_visible_values(result)]
         # A supplied defense may run Tier 2 or Tier 3, which can't run in workflow code either.
         if self.semantic_detection or self.defense is not None:

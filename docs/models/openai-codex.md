@@ -123,7 +123,7 @@ async def main():
 !!! tip "Protect the credentials file"
     The file holds a refresh token that grants access to your subscription, so treat it like any other secret: keep it wherever your app keeps secrets (not in `~/.codex`, which belongs to the Codex CLI), and restrict it to the current user, for example with `self.path.chmod(0o600)` after writing.
 
-If `save()` raises, the refreshed credentials stay live in memory and a [`CredentialsPersistenceError`][pydantic_ai.providers.openai_codex.CredentialsPersistenceError] is raised. Both it and [`CredentialsRefreshError`][pydantic_ai.providers.openai_codex.CredentialsRefreshError] subclass [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], so a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] treats an unusable login like any other provider failure.
+If `save()` raises, the refreshed credentials stay live in memory and a [`CredentialsPersistenceError`][pydantic_ai.providers.openai_codex.CredentialsPersistenceError] is raised. A rejected refresh raises [`CredentialsRefreshError`][pydantic_ai.providers.openai_codex.CredentialsRefreshError]; when its message says the grant was rejected, the user has to sign in again. Both subclass [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError], so a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] treats an unusable login like any other provider failure.
 
 ## Tracing without exposing credentials
 

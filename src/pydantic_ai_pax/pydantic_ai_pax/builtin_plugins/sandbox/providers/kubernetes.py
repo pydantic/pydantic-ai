@@ -9,10 +9,11 @@ can exec into the pod or read its volume can read it too. It goes when the claim
 The claim has no time limit, so the sandbox lives until `/workspace delete`.
 """
 
-import shutil
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+from anyio import to_thread
 
 from pydantic_ai.workspaces import WorkspaceRef
 from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
@@ -23,7 +24,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.providers.base import (
     undo,
 )
 from pydantic_ai_pax.builtin_plugins.sandbox.seed import SandboxBackend
-from pydantic_ai_pax.runtime.processes import working_directory_program
+from pydantic_ai_pax.runtime.processes import absolute_program, shadowing_program, working_directory_program
 
 if TYPE_CHECKING:
     from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
@@ -36,6 +37,13 @@ _LEGACY_NAMESPACE_NAME = 'CLAI_KUBERNETES_NAMESPACE'
 
 def _saved_key(name: str, legacy: str) -> str | None:
     return saved_key(name) or saved_key(legacy)
+
+
+def _claim_keys() -> tuple[str | None, str]:
+    """The warm pool and namespace to claim from, read from `/keys`."""
+    return _saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME), (
+        _saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default'
+    )
 
 
 @dataclass(frozen=True)
@@ -60,8 +68,18 @@ class KubernetesProvider:
                 f'The folder Pax runs in holds {kubectl}, which Windows would run instead of the kubectl on PATH. '
                 'Move it out, or start Pax from another folder.'
             )
-        if shutil.which('kubectl') is None:
+        # Not `shutil.which`, which honours relative `PATH` entries such as `.`.
+        if absolute_program('kubectl') is None:
             return 'Install kubectl: Pax reaches the sandbox pods through kubectl port-forward.'
+        # k8s_agent_sandbox 1.0.11 starts `kubectl` by bare name with no way to pass a path or `env`
+        # (`asyncio.create_subprocess_exec('kubectl', 'port-forward', ...)` in its `async_connector.py`,
+        # inheriting `os.environ`), so a relative `PATH` entry, or one inside the folder Pax runs in, ahead of the
+        # installed one would run that `kubectl` instead. Pax can't give that one process a clean `PATH`, so refuse.
+        if (shadow := shadowing_program('kubectl')) is not None:
+            return (
+                f'A PATH entry inside the folder Pax runs in, or a relative one, would run {shadow} instead of an '
+                'installed kubectl. Remove that entry from PATH, or start Pax from another folder.'
+            )
         if _saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME) is None:
             return (
                 f'Add the agent-sandbox warm pool to claim sandboxes from in /keys as {WARM_POOL_NAME}, '
@@ -74,9 +92,10 @@ class KubernetesProvider:
     ) -> tuple[WorkspaceRef, SandboxBackend]:
         from pydantic_ai_harness.kubernetes_sandbox import KubernetesSandboxBackend
 
+        warm_pool, namespace = await to_thread.run_sync(_claim_keys)
         backend = KubernetesSandboxBackend(
-            warm_pool=_saved_key(WARM_POOL_NAME, _LEGACY_WARM_POOL_NAME),
-            namespace=_saved_key(NAMESPACE_NAME, _LEGACY_NAMESPACE_NAME) or 'default',
+            warm_pool=warm_pool,
+            namespace=namespace,
             sandbox_timeout=None,
             working_dir=self.working_dir,
             env=SANDBOX_ENV,

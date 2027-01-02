@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from typing import NotRequired
 
 from typing_extensions import TypedDict
 
 from pydantic_ai import ModelRetry
+from pydantic_ai.messages import WorkspaceSource
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai_harness.skills._loader import SkillDefinition, catalog_description
+from pydantic_ai_harness.skills._parts import SkillPart
 
 
 class SkillListing(TypedDict):
@@ -29,6 +31,8 @@ class UntrustedSkills:
 
     skills: list[SkillDefinition]
     skipped: list[str]
+    user_sources: Mapping[str, WorkspaceSource] = field(default_factory=dict[str, WorkspaceSource])
+    """The source of each skill at `'user'` authority, by name, whose instructions `load_skill` adds as a `SkillPart`."""
 
 
 class UntrustedSkillsToolset(FunctionToolset[AgentDepsT]):
@@ -66,8 +70,14 @@ class UntrustedSkillsToolset(FunctionToolset[AgentDepsT]):
         """
         read = await self._read(ctx)
         for skill in read.skills:
-            if skill.name == name:
+            if skill.name != name:
+                continue
+            source = read.user_sources.get(name)
+            if source is None:
                 return skill.render()
+            # The user's skill goes in the conversation as framed data attributed to their file, after this result.
+            ctx.enqueue(SkillPart(content=skill.render(), source=source, skill=name))
+            return f"The instructions of skill {name!r} follow this result, attached from the user's file."
         skipped = ''.join(f'\n- {message}' for message in read.skipped)
         if skipped:
             skipped = f'\nSkipped:{skipped}'

@@ -24,6 +24,7 @@ from pydantic_ai_pax.config import SETTING_FIELDS, PluginSettings, Settings
 from pydantic_ai_pax.config.builtins import DEFAULT_PLUGINS, STOCK_PLUGINS
 from pydantic_ai_pax.config.project_settings import ProjectSettings, opened_project, with_current_approvals
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from pydantic_ai_pax.dotenv_loading import load_launch_dotenv, loads_after_trust, pending_variables, untrusted_notice
 from pydantic_ai_pax.pax_docs import LEGACY_CAPABILITY_ID, ClaiDocs, PaxDocs
 from pydantic_ai_pax.plugins import SessionEndReason
 from pydantic_ai_pax.plugins.loader import SessionPlugins, plugin_summary, plugin_tool_names
@@ -33,14 +34,21 @@ from pydantic_ai_pax.runtime.reloading import reload_pax
 from pydantic_ai_pax.runtime.session import StockAgent
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell, saved_id
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
-from pydantic_ai_pax.runtime.workspace_trust import display_path, prompt_detail, trust_folder
+from pydantic_ai_pax.runtime.termination import end_on_signals
+from pydantic_ai_pax.runtime.workspace_trust import (
+    WorkspaceTrust,
+    display_path,
+    prompt_detail,
+    trust_folder,
+    trust_scope,
+)
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.terminal import Terminal
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.welcome import print_welcome
 from pydantic_ai_pax.ui.stderr_relay import relay_stderr
-from pydantic_ai_pax.ui.telemetry_log import telemetry_log, unhandled_log
+from pydantic_ai_pax.ui.telemetry_log import runtime_log, telemetry_log, unhandled_log
 from pydantic_ai_pax.ui.terminal_background import TerminalBackground, terminal_background
 
 DepsT = TypeVar('DepsT')
@@ -146,6 +154,10 @@ async def chat(
     Esc cancels the current turn; Ctrl+C also clears idle input. Ctrl+D and `/exit` quit.
     Failed and cancelled turns retain their captured history. Resume never replays tools.
 
+    On Unix, in the main thread, `SIGTERM` and `SIGHUP` end the conversation as `/exit` does, cancelling a running
+    turn, unless your application ignores or handles them. The process then exits within 8 seconds, whatever still
+    runs, and a `SIGTERM` after the first signal ends it at once.
+
     Args:
         agent: The agent each turn runs.
         deps: The dependencies each run gets.
@@ -187,6 +199,7 @@ async def chat(
         ValueError: Before anything is drawn, for a combination of `resume`, `fork_session` and `session_id` the
             CLI rejects or a `session_id` that is not a UUID; before the session starts, for a `launch_plugins`
             name no plugin has, one only the project declares, or any with `load_plugins=False`.
+        SystemExit: With `128 + signal` as its code, once a `SIGTERM` or `SIGHUP` has ended the conversation.
     """
     # Before anything is drawn, as the CLI checks these before it starts.
     session_id = launch_session_id(resume=resume, session_id=session_id, fork=fork_session)
@@ -231,6 +244,7 @@ async def chat(
     warming: warm_imports.Warming | None = None
     served: WebHandoff | None = None
     with (
+        end_on_signals() as termination,
         telemetry_log(shell.context.store.path.with_name('telemetry.log'), console=console),
         unhandled_log(
             shell.context.store.path.with_name('asyncio.log'),
@@ -238,6 +252,7 @@ async def chat(
             notice='The event loop reported problems, such as connections reset while closing',
             console=console,
         ),
+        runtime_log(shell.context.store.path.with_name('pax.log'), console=console),
         relay_stderr() if console.is_terminal else nullcontext(),
     ):
         async with AsyncExitStack() as stack:
@@ -273,6 +288,7 @@ async def chat(
                     try:
                         # Sessions the web UI opens run beside this one, from the start: plugins may open some.
                         async with create_task_group() as workers, shell.process.live.serving():
+                            termination.cancels(workers.cancel_scope)
                             workers.start_soon(shell.process.namer.run)
                             try:
                                 with transcript.capture(console):
@@ -294,6 +310,7 @@ async def chat(
                                 reason = await shell.run()
                             finally:
                                 workers.cancel_scope.cancel()
+                        termination.exit_if_signalled()
                         completed = True
                     except BaseExceptionGroup as exc:
                         if len(exc.exceptions) == 1:
@@ -305,14 +322,14 @@ async def chat(
                         last = await _close_home_shell(
                             shell,
                             terminal,
-                            reason=reason,
+                            reason=termination.end_reason(reason),
                             completed=completed,
                             transcript=transcript,
                             console=console,
                             on_resumable_exit=on_resumable_exit,
                         )
                 assert warming is not None, 'a finished run started warming'
-                if not last.reload_requested:
+                if not termination.restarts(last.reload_requested):
                     break
                 last.reload_requested = False
                 warming.join()
@@ -342,7 +359,7 @@ async def chat(
                     with transcript.capture(console):
                         console.print('Pax reloaded. Conversation preserved.', style=theme.color(theme.INFO))
                     fresh = True
-            if (relaunch := last.relaunch(web=served)) is not None:
+            if (relaunch := termination.restarts(last.relaunch(web=served))) is not None:
                 raise relaunch
             _report_resumable(last, on_resumable_exit)
 
@@ -429,6 +446,9 @@ async def _decide_trust(
     """
     trust = shell.session.trust
     if trust is None or trust.decided or not (console.is_terminal and sys.stdin.isatty()):
+        # No question about the launch folder here; without a question at all (a pinned workspace), `/trust` is the way,
+        # except in the home folder or the filesystem root, whose notice says so.
+        await _say_dotenv_untrusted(console, loads_after_trust(), undecided=trust is not None)
         return
     target, detail = await to_thread.run_sync(
         lambda: (
@@ -443,6 +463,10 @@ async def _decide_trust(
             ),
         )
     )
+    # The launch folder whose `.env` waits for a Yes, when this question is about its trust scope.
+    dotenv = await _dotenv_for_question(console, trust)
+    if dotenv is not None:
+        detail = await _with_dotenv_variables(detail, dotenv)
     if ask is None:
         from pydantic_ai_pax.ui.menus.trust_prompt import ask_trust
 
@@ -450,6 +474,7 @@ async def _decide_trust(
     else:
         trusted = await ask(target, detail)
     if trusted is None:
+        await _say_dotenv_untrusted(console, dotenv)
         console.print(
             'Untrusted for this session. /trust changes it.',
             style=theme.color(theme.INFO),
@@ -457,9 +482,41 @@ async def _decide_trust(
         )
         return
     await shell.process.decide_trust(trust, trusted=trusted)
-    if not trusted:
-        held = '' if trust.scope.remembered else ' for this session'
-        console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+    if trusted:
+        if dotenv is not None:
+            await to_thread.run_sync(lambda: load_launch_dotenv(dotenv))
+        return
+    await _say_dotenv_untrusted(console, dotenv)
+    held = '' if trust.scope.remembered else ' for this session'
+    console.print(f'Untrusted{held}. /trust changes it.', style=theme.color(theme.INFO), markup=False)
+
+
+async def _with_dotenv_variables(detail: str, folder: Path) -> str:
+    """`detail`, with the variables a Yes would apply from `folder`'s `.env` named on a line of their own."""
+    dotenv = await to_thread.run_sync(lambda: pending_variables(folder))
+    return detail if dotenv is None else f'{detail}\n{dotenv}'
+
+
+async def _dotenv_for_question(console: Console, trust: WorkspaceTrust) -> Path | None:
+    """The launch folder whose `.env` a Yes to `trust`'s question loads, saying why when the question is about another.
+
+    Only the `pax` command sets a launch folder (`loads_after_trust`); a `chat()` called from code never touches a
+    `.env`. A session that `--resume` moved into another repository is asked about that one, which doesn't cover it.
+    """
+    dotenv = loads_after_trust()
+    if dotenv is None or await to_thread.run_sync(lambda: trust_scope(dotenv).key == trust.scope.key):
+        return dotenv
+    await _say_dotenv_untrusted(console, dotenv, undecided=True)
+    return None
+
+
+async def _say_dotenv_untrusted(console: Console, folder: Path | None, *, undecided: bool = False) -> None:
+    """Say that `folder`'s `.env` is not loaded because the folder isn't trusted, when there is one; `None` says nothing."""
+    if folder is None:
+        return
+    notice = await to_thread.run_sync(lambda: untrusted_notice(folder, undecided=undecided))
+    if notice is not None:
+        console.print(notice, style=theme.color(theme.INFO), markup=False)
 
 
 def _loaded_names(shell: SessionRuntime[DepsT, OutputT], terminal: Terminal[DepsT, OutputT]) -> frozenset[str]:
@@ -688,4 +745,5 @@ def _report_project_plugins(loader: SessionPlugins[DepsT], console: Console) -> 
         console.print(
             f'Project plugins not loaded; approve one with /plugins enable NAME: {", ".join(waiting)}',
             style=theme.color(theme.INFO),
+            markup=False,
         )

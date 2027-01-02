@@ -15,14 +15,14 @@ async def execute(ctx: RunContext[None], command: list[str]) -> str:
     return result.stdout
 ```
 
-`LocalWorkspace(working_dir, *, read_only=False, authority='operator', path_authority=None, env=None)` runs host subprocesses and provides no
+`LocalWorkspace(working_dir, *, read_only=False, authority='operator', env=None)` runs host subprocesses and provides no
 isolation: `working_dir` is only the default directory and the base for relative paths, not a jail
 or a security boundary. Use it only for trusted work. `working_dir` is required; a relative path
 such as `'.'` resolves against the current directory at construction, and a leading `~` is
 expanded; the caller owns that directory. Commands inherit only `PATH`,
 `HOME`, and the locale variables `LANG`, `LC_ALL`, and `LC_CTYPE` from the agent process, with `env` and then the per-call `env` layered on top. Never pass `os.environ` wholesale: it hands the
 model's commands every secret in the process, LLM API keys included. `read_only=True` wraps it in `ReadOnlyWorkspace`,
-and `authority='user'` or `'none'` (or any `path_authority`) in `AuthorityWorkspace`, for files the operator didn't write (a user's upload, a cloned repo). Two
+and `authority='user'` or `'none'` (or a mapping of paths to levels) in `AuthorityWorkspace`, for files the operator didn't write (a user's upload, a cloned repo). Two
 `LocalWorkspace`s share the default id `local_workspace` and combine into the last one (none of
 the earlier one's settings carry over); give one a distinct `id` to keep both.
 Its ref is `WorkspaceRef(provider='local', id=<absolute working_dir>)` from construction (the
@@ -47,8 +47,8 @@ operations, delegate the rest to `self.wrapped`), `ReadOnlyWorkspace` blocks com
 and `workspace.read_only` lets a tool provider leave write tools out. `AuthorityWorkspace` changes no operation:
 `workspace.authority` (`'operator' | 'user' | 'none'`, the lowest of any wrappers) is the authority of its files.
 Set it with `AuthorityWorkspace`: overriding `authority` on another wrapper changes neither `authority_of` nor what outer layers report.
-`path_authority={path: level}` (on the wrapper or `LocalWorkspace`) overrides it per directory or file: the longest
-matching path wins, relative paths resolve against the working directory, and a path outside it is at `'none'` unless
+`authority={path: level}` (on the wrapper or `LocalWorkspace`) sets it per directory or file, with `'.'` for the
+working directory (`'operator'` when left out): the most specific path wins, so a file beats its directory, relative paths resolve against the working directory, and a path outside it is at `'none'` unless
 listed. `await workspace.authority_of(path)` gives one file's level, following symlinks and taking the lower of the
 link's and the target's level. A capability that puts file text it reads from the workspace in instructions asks
 `authority_of` per file when it reads it, keeps that level with the text, and sends the text with no more authority
@@ -60,6 +60,16 @@ workspace access for a run on purpose, pass `workspace=UnavailableWorkspace(reas
 
 `run(..., cwd=path)` starts one command in another existing directory (relative to the working directory)
 on any backend, by changing into it through `sh`; a missing one raises `FileNotFoundError`.
+
+`await workspace.read_file(path)` returns a file as `BinaryContent` (a `BinaryImage` for images), with the media type
+taken from the extension as in `BinaryContent.from_path` (`application/octet-stream` when unknown). It reads the whole
+file with no size limit; check `stat(path).size` first to refuse large ones. To get a file the agent made out after the
+run, call it on `result.workspace`. With only a stored ref, for example in a download endpoint, wrap `backend(ref)` of the
+capability that created the sandbox (`DockerContainer`, `E2BSandbox` and the other harness sandboxes that create their
+own environment; wrappers such as `BubblewrappedWorkspace` have none), configured the same way (its `working_dir` and
+`env` carry over), in `Workspace(...)`: the backend attaches on first use, without starting a run. Serve only paths the app chose: `read_file` doesn't confine a path to the working
+directory (absolute paths and `..` reach any file the environment can read), so check a path from the client or the
+model with `realpath` against `working_dir()` first.
 
 `move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
 there and raise `IsADirectoryError` for a directory there (`NotADirectoryError` for a file there when `src` is a directory).

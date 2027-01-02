@@ -15,6 +15,9 @@ from rich.text import Text
 
 from pydantic_ai import (
     Agent,
+    CompactionEndEvent,
+    CompactionRecord,
+    CompactionStartEvent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelRequestContext,
@@ -26,6 +29,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import (
     BinaryContent,
+    CompactionPart,
     FilePart,
     ModelMessage,
     ModelRequest,
@@ -853,3 +857,38 @@ async def test_the_shell_shows_the_saved_window_without_compaction(
     )
     await shell.run()
     assert shell.status.context_window == 32_000
+
+
+def test_status_observes_compaction_events() -> None:
+    """`Status.observe` shows `compacting` on active start events and clears on end.
+
+    Not a VCR test: feeds synthetic compaction lifecycle events to `Status` without model requests.
+    """
+    status = Status()
+    status.observe(
+        CompactionStartEvent(
+            reason='threshold', model_name='test-model', provider_name='test', messages_before=12, cancelled=True
+        )
+    )
+    assert status.activity == 'ready'
+    status.observe(
+        CompactionStartEvent(reason='threshold', model_name='test-model', provider_name='test', messages_before=12)
+    )
+    assert status.activity == 'compacting'
+    status.observe(
+        CompactionEndEvent(
+            record=CompactionRecord(
+                part=CompactionPart(content='Kept key decisions.'),
+                handler='summarizing',
+                reason='threshold',
+                model_name='test-model',
+                provider_name='test',
+                messages_before=12,
+                messages_after=4,
+                kept_from=1,
+                part_message_index=0,
+                part_index=0,
+            )
+        )
+    )
+    assert status.activity == 'working'

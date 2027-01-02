@@ -13,6 +13,7 @@ from typing_extensions import TypedDict
 
 WORKFLOW = Path(__file__).parents[1] / 'workflows' / 'ci.yml'
 BENCHMARK_WORKFLOW = Path(__file__).parents[1] / 'workflows' / 'benchmark.yml'
+CANARY_TAG_WORKFLOW = WORKFLOW.with_name('latest-versions-canary-tag.yml')
 
 
 class Workflow(TypedDict):
@@ -460,10 +461,11 @@ def test_harness_only_tier(tmp_path: Path, changed_files: list[tuple[str, str]],
 def test_harness_only_tier_skips_only_jobs_outside_the_harness():
     jobs = _workflow()['jobs']
     harness_skip = "needs.classify.outputs.harness_only != 'true'"
-    for name in ('mypy', 'test-temporal-latest', 'test-examples'):
+    for name in ('mypy', 'test-render-local-runtime', 'test-temporal-latest', 'test-examples'):
         assert harness_skip in CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])['if']
     for name in (
         'quality',
+        'workflow-checks',
         'complexity',
         'docs-assets',
         'test',
@@ -746,6 +748,7 @@ def test_python_test_jobs_use_content_only_output():
         'test',
         'test-all-extras',
         'test-durable-exec',
+        'test-render-local-runtime',
         'test-lowest-versions',
         'test-temporal-latest',
         'test-examples',
@@ -757,8 +760,9 @@ def test_python_test_jobs_use_content_only_output():
         job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
         assert "needs.classify.outputs.content_only != 'true'" in job['if']
 
-    quality = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['quality'])
-    assert quality['if'] == "needs.classify.outputs.content_only != 'true'"
+    for name in ('quality', 'workflow-checks'):
+        job = CONDITIONAL_JOB_ADAPTER.validate_python(jobs[name])
+        assert job['if'] == "needs.classify.outputs.content_only != 'true'"
     complexity = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['complexity'])
     assert complexity['if'] == (
         "needs.classify.outputs.content_only != 'true' && needs.classify.outputs.reuse != 'true'"
@@ -784,6 +788,12 @@ def test_docs_only_job_runs_docs_and_skill_example_tests():
         'tests/harness/test_docs_installation.py',
         'tests/test_docs_parity.py',
         'tests/test_docs_navigation.py',
+        # They read the docs pages, which a harness-only change can edit (#18929).
+        'tests/test_docs_comparison_counts.py',
+        'tests/test_docs_model_aliases.py',
+        'tests/test_docs_skip_reasons.py',
+        # It also checks the skills' links against the docs headings a docs-only change can rename.
+        'tests/test_skill_references.py',
         'tests/harness/test_docs_parity.py',
         'tests/harness/test_doc_snippets.py',
         'tests/harness/test_workspace_quickstarts.py',
@@ -832,6 +842,7 @@ def test_aggregate_requires_the_selected_lightweight_job():
     assert {'test-pax-web'} <= harness_skips
     for job in (
         'quality',
+        'workflow-checks',
         'complexity',
         'docs-assets',
         'test',
@@ -845,13 +856,23 @@ def test_aggregate_requires_the_selected_lightweight_job():
     assert harness_skips <= set(check['needs'])
 
 
-def test_latest_versions_canary_runs_on_tags_without_gating_any_job():
+def test_latest_versions_canary_runs_on_tags_in_its_own_workflow():
     jobs = _workflow()['jobs']
-    canary = CONDITIONAL_JOB_ADAPTER.validate_python(jobs['latest-versions-canary'])
-    assert canary['if'] == "startsWith(github.ref, 'refs/tags/')"
+    # Not a job in `CI`: a canary failure, timeout or cancellation there would set the tag run's
+    # conclusion, which the release judges by `publish to PyPI` alone.
+    assert 'latest-versions-canary' not in jobs
     for name, job in jobs.items():
         needs = DEPENDENT_JOB_ADAPTER.validate_python(job).get('needs', [])
         assert 'latest-versions-canary' not in ([needs] if isinstance(needs, str) else needs), name
+
+    # BaseLoader preserves the `on` key instead of interpreting it as a YAML 1.1 boolean.
+    ci: object = yaml.load(WORKFLOW.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    tag: object = yaml.load(CANARY_TAG_WORKFLOW.read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    assert isinstance(ci, dict) and isinstance(tag, dict)
+    # The tag workflow runs on the same tag pushes as `CI`'s release path.
+    assert tag['on']['push']['tags'] == ci['on']['push']['tags']
+    assert tag['permissions'] == {'contents': 'read'}
+    assert tag['jobs'] == {'canary': {'uses': './.github/workflows/latest-versions-canary.yml'}}
 
 
 def test_only_tag_jobs_of_ci_run_setup_uv_without_the_retry():

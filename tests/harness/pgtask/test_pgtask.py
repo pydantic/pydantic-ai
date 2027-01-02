@@ -252,6 +252,7 @@ class TestConstruction:
         spec = PGTaskDurability.engine_spec
         assert (spec.replays_orchestrator_code, spec.thread_wakeable_loop) == (True, True)
         assert spec._records_unit_failures is False  # pyright: ignore[reportPrivateUsage]
+        assert spec._records_concurrent_units is False  # pyright: ignore[reportPrivateUsage]
 
     async def test_requires_name(self) -> None:
         with pytest.raises(UserError, match='unique `name`'):
@@ -1593,7 +1594,9 @@ async def test_a_parallel_input_guard_runs_in_a_unit_of_its_own(pgtask_db: PGTas
 
     task_id = await run_in_task(pgtask_db, body)
     assert outputs == ['done']
-    assert any('.unit-' in name for name, _ in await checkpoints(pgtask_db, task_id))
+    guard, request = sorted(name for name, _ in await checkpoints(pgtask_db, task_id))
+    assert guard.startswith('guarded__capability__guard.guard.unit-')
+    assert request == 'guarded__model.request'
 
 
 async def test_gathered_sub_agents_keep_their_own_steps_on_retry(pgtask_db: PGTaskDatabase) -> None:

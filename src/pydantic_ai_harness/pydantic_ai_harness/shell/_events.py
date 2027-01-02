@@ -9,14 +9,12 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Literal, Protocol, runtime_checkable
 
 from pydantic import AliasChoices, Field, GetPydanticSchema
 from pydantic_core import core_schema
-from typing_extensions import deprecated
 
 from pydantic_ai import CapabilityEvent
-from pydantic_ai_harness._warn import HarnessDeprecationWarning
 
 SHELL_EVENTS = 'shell'
 
@@ -76,9 +74,17 @@ class BackgroundShellJob(Protocol):
         ...
 
 
+@runtime_checkable
+class StoppableShellJob(BackgroundShellJob, Protocol):
+    """A background shell job a host can stop, as every job `Shell` starts is."""
+
+    async def kill(self) -> None:
+        """Stop the job's processes: `SIGTERM`, then `SIGKILL` for those that outlive a short grace period."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class ShellJobHandle:
-    """The `BackgroundShellJob` `Shell` hands a watcher; not exported."""
+    """The `StoppableShellJob` `Shell` hands a watcher; not exported."""
 
     job_id: str
     command: str
@@ -90,12 +96,16 @@ class ShellJobHandle:
     status_path: str
     _status: Callable[[], Awaitable[tuple[bool, int | None]]] = field(repr=False, compare=False)
     _is_alive: Callable[[], Awaitable[bool]] = field(repr=False, compare=False)
+    _kill: Callable[[], Awaitable[None]] = field(repr=False, compare=False)
 
     async def status(self) -> tuple[bool, int | None]:
         return await self._status()
 
     async def is_alive(self) -> bool:
         return await self._is_alive()
+
+    async def kill(self) -> None:
+        await self._kill()
 
 
 _JOB_HANDLE_SCHEMA = GetPydanticSchema(
@@ -121,6 +131,14 @@ class CommandOutputEvent(CapabilityEvent, namespace=SHELL_EVENTS):
 
 
 @dataclass(kw_only=True)
+class CommandProgressEvent(CapabilityEvent, namespace=SHELL_EVENTS):
+    """The command's output log grew after its `CommandOutputEvent` budget was spent."""
+
+    log_bytes: int
+    """The log's size in bytes."""
+
+
+@dataclass(kw_only=True)
 class CommandFinishedEvent(CapabilityEvent, namespace=SHELL_EVENTS):
     """The tool stopped waiting for the command, which may still be running.
 
@@ -135,12 +153,6 @@ class CommandFinishedEvent(CapabilityEvent, namespace=SHELL_EVENTS):
     """Whether output beyond the per-call event budget was left in the log, or `max_log_bytes` emptied it."""
     line_count: Annotated[int | None, Field(validation_alias=AliasChoices('line_count', 'total_lines'))] = 0
     """Logical lines in the log up to 1 MiB; `None` for larger logs, which are not scanned, and emptied ones."""
-
-    @property
-    @deprecated('`total_lines` is deprecated, use `line_count` instead.', category=HarnessDeprecationWarning)
-    def total_lines(self) -> int | None:
-        """Deprecated alias for `line_count`."""
-        return self.line_count
 
 
 @dataclass(kw_only=True)

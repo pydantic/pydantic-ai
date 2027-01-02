@@ -18,6 +18,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.boxlite_sandbox import BoxLiteSandbox, BoxLiteSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .fake_boxlite import FakeBoxLite
 
 
@@ -26,7 +27,7 @@ async def _destroy(backend: WorkspaceBackend) -> None:
     await BoxLiteSandbox[None]().destroy(backend.ref)
 
 
-class TestFakeBoxLiteSandboxBackend(WorkspaceBackendSuite):
+class TestFakeBoxLiteSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def working_dir(self, fake_boxlite: FakeBoxLite, tmp_path: Path) -> str:
         # Resolved so the directory `pwd -P` reports matches it on hosts whose temp directory is a symlink.

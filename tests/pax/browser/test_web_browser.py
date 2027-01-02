@@ -16,6 +16,7 @@ from playwright.async_api import Browser, Dialog, Error as PlaywrightError, Page
 
 from pydantic_ai import Agent, ModelRetry, models
 from pydantic_ai.messages import (
+    CompactionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -29,7 +30,15 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.builtin_plugins.web.app import HEADER, ASGIApp, create_app
-from pydantic_ai_pax.builtin_plugins.web.protocol import Item, OrchestratorMessage, OrchestratorState
+from pydantic_ai_pax.builtin_plugins.web.protocol import (
+    CompactionDone,
+    CompactionSkipped,
+    Item,
+    ItemAdded,
+    OrchestratorMessage,
+    OrchestratorState,
+    TurnEnded,
+)
 from pydantic_ai_pax.builtin_plugins.web.server import WebServer
 from pydantic_ai_pax.plugins import InstallProgress
 from pydantic_ai_pax.plugins.menus import Option
@@ -2778,3 +2787,110 @@ async def test_deleting_a_session_drops_its_unsent_draft_and_images(page: Page, 
     await open_session(page, 'Browser Moved')
     await expect(composer).to_have_value('')
     await expect(page.get_by_role('button', name=re.compile(r'^Remove red-'))).to_have_count(0)
+
+
+async def test_compaction_row_folds_its_summary(page: Page, web_ui: WebUI) -> None:
+    """Saved compaction markers start collapsed in the web UI and expand their summary on click."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[CompactionPart(content='Summary of earlier auth work.'), UserPromptPart('continue')]),
+        ModelResponse(
+            parts=[
+                CompactionPart(encrypted_content='opaque-blob', provider_name='openai'),
+                TextPart('Continuing now.'),
+            ]
+        ),
+    ]
+    summary = ConversationSummary(workspace=str(web_ui.fleet.folder('gamma')), title='Browser Compaction')
+    web_ui.fleet.portal.call(lambda: web_ui.fleet.launch.process.conversations.save(summary=summary, messages=history))
+    await list_gamma_folder_as_openable(page, web_ui)
+    await page.locator('.sidebar').get_by_text('Browser Compaction', exact=True).click()
+    await expect(page.locator('.session.current .session-title')).to_have_text('Browser Compaction')
+
+    toggle = page.locator('.compaction button.row-toggle')
+    await expect(toggle).to_have_count(1)
+    await expect(toggle).to_contain_text('Compacted history (summary)')
+    await expect(toggle).to_have_attribute('aria-expanded', 'false')
+    await expect(page.locator('.compaction-body')).to_have_count(0)
+
+    await toggle.click()
+    await expect(toggle).to_have_attribute('aria-expanded', 'true')
+    await expect(page.locator('.compaction-body')).to_contain_text('Summary of earlier auth work.')
+
+    await expect(page.locator('.compaction-row')).to_contain_text('Compacted history (native, openai)')
+
+    # Live compaction events: a running placeholder has no toggle, updates in place on `CompactionDone`,
+    # and is removed on `CompactionSkipped`.
+    session_id = summary.id
+    publish = web_ui.fleet.service.hub.publish_session
+    web_ui.fleet.portal.call(
+        lambda: publish(
+            ItemAdded(
+                item=Item(
+                    id='live-compaction-done',
+                    kind='compaction',
+                    name='Compacting history (threshold)...',
+                    text='',
+                    state='running',
+                )
+            ),
+            session=session_id,
+        )
+    )
+    shimmer = page.locator('.compaction-row .shimmer')
+    await expect(shimmer).to_have_count(1)
+    await expect(shimmer).to_contain_text('Compacting history (threshold)...')
+    await expect(page.locator('.compaction button.row-toggle')).to_have_count(1)
+
+    web_ui.fleet.portal.call(
+        lambda: publish(
+            CompactionDone(
+                id='live-compaction-done',
+                name='Compacted 10 messages down to 3 (summary, threshold)',
+                text='Live compaction summary details.',
+            ),
+            session=session_id,
+        )
+    )
+    await expect(shimmer).to_have_count(0)
+    live_toggle = page.locator('.compaction button.row-toggle').filter(
+        has_text='Compacted 10 messages down to 3 (summary, threshold)'
+    )
+    await expect(live_toggle).to_have_count(1)
+    await live_toggle.click()
+    await expect(page.locator('.compaction-body').filter(has_text='Live compaction summary details.')).to_have_count(1)
+
+    web_ui.fleet.portal.call(
+        lambda: publish(
+            ItemAdded(
+                item=Item(
+                    id='live-compaction-skip',
+                    kind='compaction',
+                    name='Compacting history (threshold)...',
+                    text='',
+                    state='running',
+                )
+            ),
+            session=session_id,
+        )
+    )
+    await expect(shimmer).to_have_count(1)
+    web_ui.fleet.portal.call(lambda: publish(CompactionSkipped(id='live-compaction-skip'), session=session_id))
+    await expect(shimmer).to_have_count(0)
+
+    web_ui.fleet.portal.call(
+        lambda: publish(
+            ItemAdded(
+                item=Item(
+                    id='live-compaction-cancel',
+                    kind='compaction',
+                    name='Compacting history (threshold)...',
+                    text='',
+                    state='running',
+                )
+            ),
+            session=session_id,
+        )
+    )
+    await expect(shimmer).to_have_count(1)
+    web_ui.fleet.portal.call(lambda: publish(TurnEnded(outcome='cancelled'), session=session_id))
+    await expect(shimmer).to_have_count(0)

@@ -60,6 +60,7 @@ from ..messages import (
     ToolAvailabilityDeltaPart,
     ToolReturnPart,
     ToolSearchReturnPart,
+    _names_client_tools,  # pyright: ignore[reportPrivateUsage]
     post_compaction_window,
 )
 from ..native_tools._tool_search import (
@@ -235,6 +236,40 @@ def parse_discovered_tools(messages: Sequence[ModelMessage]) -> set[str]:
     return set(discovered_tool_names_in_order(messages))
 
 
+def removed_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
+    """The tool names the post-compaction window's [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s withdraw and nothing has revealed again.
+
+    Kept apart from `parse_discovered_tools`, which is what the model was *shown*. A call to a removed tool is
+    refused, whether its definition is still declared to the model (an unloaded capability's tool) or not. A reveal
+    in a message [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] marked as the client's doesn't bring a
+    tool back: a client can write one for any name, and the server's withdrawal stands.
+    """
+    removed: set[str] = set()
+    for message in post_compaction_window(messages):
+        trusted = not _names_client_tools(message)
+        for part in message.parts:
+            if isinstance(part, ToolAvailabilityDeltaPart):
+                removed.update(part.tools_removed)
+                if trusted:
+                    removed.difference_update(part.tools_added)
+    return removed
+
+
+def withdrawn_tool_names(messages: Sequence[ModelMessage]) -> set[str]:
+    """The tool names the post-compaction window's [`ToolAvailabilityDeltaPart`][pydantic_ai.messages.ToolAvailabilityDeltaPart]s withdraw, including those revealed again since.
+
+    A tool that comes back after it was withdrawn arrives mid-conversation like any newcomer, so it keeps the
+    tool-addition channel for as long as its withdrawal is in the window, rather than moving back into `tools`.
+    """
+    return {
+        name
+        for message in post_compaction_window(messages)
+        for part in message.parts
+        if isinstance(part, ToolAvailabilityDeltaPart)
+        for name in part.tools_removed
+    }
+
+
 def discovered_tool_names_in_order(messages: Sequence[ModelMessage]) -> tuple[str, ...]:
     """Return discovered names in first-appearance order for byte-stable provider tool segments.
 
@@ -366,20 +401,22 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
         deferred: dict[str, ToolsetTool[AgentDepsT]] = {}
         visible: dict[str, ToolsetTool[AgentDepsT]] = {}
         for name, tool in all_tools.items():
-            if tool.tool_def.defer_loading:
-                deferred[name] = tool
-            elif (
-                self.tools is not None
-                and tool.tool_def.kind != 'output'
-                and tool.tool_def.tool_kind not in _FRAMEWORK_TOOL_KINDS
-                and await matches_tool_selector(self.tools, ctx, tool.tool_def)
+            if tool.tool_def.description_authority != 'operator' and not is_gated_by_deferred_capability(
+                ctx, tool.tool_def
             ):
+                # The gate's catalog lists a tool below `'operator'` whether or not it's deferred, and its definition
+                # never reaches the native search corpus, so only the local `search_tools`, which steps aside for
+                # native search, could reveal it. It's offered from the start instead, through its gate tool.
+                visible[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=False))
+            elif tool.tool_def.defer_loading:
+                deferred[name] = tool
+            elif await self._selects(ctx, tool.tool_def):
                 deferred[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=True))
             else:
                 visible[name] = tool
 
         if not deferred:
-            return all_tools
+            return visible
 
         if _SEARCH_TOOLS_NAME in all_tools:
             raise UserError(
@@ -423,6 +460,15 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
             result[_SEARCH_TOOLS_NAME] = self._build_search_tool(ctx, searchable)
 
         return result
+
+    async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
+        """Whether `tools` defers this tool, which isn't marked `defer_loading` itself."""
+        return (
+            self.tools is not None
+            and tool_def.kind != 'output'
+            and tool_def.tool_kind not in _FRAMEWORK_TOOL_KINDS
+            and await matches_tool_selector(self.tools, ctx, tool_def)
+        )
 
     def _build_search_tool(
         self,

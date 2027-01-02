@@ -34,6 +34,7 @@ from pydantic_ai_pax.runtime import stock_agent
 from pydantic_ai_pax.runtime.stock_agent import open_configured_stock_agent
 from tests.harness.sub_agents._sent import sent_texts
 from tests.pax.function_models import EnteredModel
+from tests.pax.home import fake_home
 
 
 def _answered(messages: list[ModelMessage]) -> str | None:
@@ -368,7 +369,7 @@ async def test_approval_gated_host_configuration(tmp_path: Path, monkeypatch: py
 
 async def test_stock_agent_and_self_delegate_load_user_global_instructions(tmp_path: Path) -> None:
     """`open_stock_agent` defaults host user-global files off; opting in loads them on the agent and `self` once."""
-    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude = fake_home() / '.claude' / 'CLAUDE.md'
     claude.parent.mkdir(parents=True, exist_ok=True)
     claude.write_text('Global rule: skip heavy local runs.\n')
 
@@ -450,7 +451,7 @@ async def test_instructions_say_where_the_project_is_and_that_its_instruction_fi
     assert 'Project rules.' in instructions
     assert instructions.count(_FILES_SENTENCE) == 1
     assert instructions.count(_NESTED_SENTENCE) == 1
-    assert instructions.count(f'The working directory is `{tmp_path}`.') == 1
+    assert instructions.count(f'The working directory is "{tmp_path}".') == 1
 
 
 async def test_instruction_file_sentences_follow_the_repo_context_plugin(tmp_path: Path) -> None:

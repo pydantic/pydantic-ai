@@ -4,10 +4,20 @@ import dataclasses
 import inspect
 from dataclasses import dataclass
 from datetime import date
-from typing import Annotated, cast
+from typing import Annotated
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, SecretStr, computed_field, with_config
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    Json,
+    SecretStr,
+    ValidationError,
+    computed_field,
+    with_config,
+)
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 from render.workflows import TaskContext, Workflows
 from typing_extensions import TypedDict
@@ -38,6 +48,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_ai_harness import RenderWorkflows
 
+from ...durable_exec.revalidation_errors import assert_holds_no_input, upper_once
 from .conftest import RecordingTaskContext, run_agent_in_task
 
 
@@ -173,6 +184,28 @@ async def test_function_arguments_are_revalidated_after_the_json_boundary() -> N
         )
     ]
     assert 'typed-arguments__function_toolset__<agent>.call_tool' in context.task_names
+
+
+async def test_function_argument_revalidation_error_holds_no_input() -> None:
+    """Not a VCR test: no model request is involved, only the transport's validation of a call's arguments."""
+    from pydantic_ai.durable_exec import ToolsetCallToolParams
+
+    def note(text: Annotated[str, AfterValidator(upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    agent = Agent(TestModel(), name='revalidation-error', capabilities=[RenderWorkflows(Workflows())])
+    runtime = RenderWorkflows.from_agent(agent)
+    assert runtime is not None
+    transports = runtime.get_durable_operation_backend().parameter_transports
+    toolset = FunctionToolset[None]([note], id='tools')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['note']
+
+    with pytest.raises(ValidationError) as exc_info:
+        await transports.prepare_function_call(
+            toolset, ToolsetCallToolParams('note', tool_args={'text': 'SECRET'}, ctx=ctx, tool=tool)
+        )
+    assert_holds_no_input(exc_info.value)
 
 
 def aliased_argument_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -964,10 +997,11 @@ async def test_only_dynamic_tool_call_payloads_carry_the_discovered_fingerprint(
     assert dynamic_transport.load(dynamic_payload, runtime=None).discovered_fingerprint is None
 
 
-async def test_only_capability_operation_payloads_after_processed_history_carry_the_flag() -> None:
-    """A capability operation's payload carries the history processed flag only when it's set.
+async def test_capability_operation_payload_from_2_82_decodes_without_the_history_processed_flag() -> None:
+    """A 2.82.0 payload carries a `_history_processed` flag beside the run context codec's keys, which it ignores.
 
-    Any other payload is what it was before the flag was carried, and a payload without it decodes as unset.
+    Not a VCR test: the claim is about decoding a payload, which only a 2.82.0 worker or a hand-built one carries, and
+    no provider request is involved.
     """
     from pydantic_ai.capabilities import durable_operation
     from pydantic_ai.durable_exec import CapabilityOperationParams
@@ -993,13 +1027,14 @@ async def test_only_capability_operation_payloads_after_processed_history_carry_
     transport = runtime.get_durable_operation_backend().parameter_transports.capability_operation(declaration)
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
 
-    unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
-    unset_context = cast(dict[str, object], unset['run_context'])
-    assert '_history_processed' not in unset_context
-    assert not transport.load(unset, runtime=None).history_processed
+    payload = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
+    run_context = payload['run_context']
+    assert isinstance(run_context, dict)
+    assert '_history_processed' not in run_context
+    run_context['_history_processed'] = True
 
-    processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
-    processed_context = cast(dict[str, object], processed['run_context'])
-    assert processed_context['_history_processed'] is True
-    assert {k: v for k, v in processed_context.items() if k != '_history_processed'} == unset_context
-    assert transport.load(processed, runtime=None).history_processed
+    params = transport.load(payload, runtime=None)
+
+    assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
+    assert not hasattr(params.run_context, '_history_processed')
+    assert not params.history_processed

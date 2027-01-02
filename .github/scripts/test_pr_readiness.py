@@ -167,7 +167,7 @@ def test_a_queued_pull_request_is_terminal():
         ({'verified_runs': []}, 'douwebot'),
         ({'pull': {'labels': {'nodes': []}}}, 'size'),
         ({'pull': {'labels': {'nodes': [{'name': 'size: S'}, {'name': 'size: M'}]}}}, 'size'),
-        ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'needs-durable-exec-review'}]}}}, 'labels'),
+        ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'needs-douwe-review'}]}}}, 'labels'),
         ({'pull': {'labels': {'nodes': [{'name': 'size: M'}, {'name': 'douwebot'}]}}}, 'douwebot'),
         ({'reviews': []}, 'douwebot'),
         ({'contexts': [check('check', 'CANCELLED'), *CONTEXTS[1:]]}, 'required_checks'),
@@ -320,6 +320,35 @@ def test_a_bot_request_for_changes_blocks_until_dismissed_or_superseded():
     earlier = review(5, bot('github-actions'), 'CHANGES_REQUESTED', f'High: y\n\n{MARKER}', when='2026-12-08T10:00:00Z')
     superseded = snap(reviews=[earlier, *snap()['reviews']])
     assert pr_readiness.evaluate(superseded, acks(superseded, 1, 5))['verdict'] == 'READY'
+
+
+def test_a_douwebot_request_for_changes_points_at_the_maintainer_rule():
+    douwebot_asks = review(
+        8, bot('github-actions'), 'CHANGES_REQUESTED', f'High: y\n\n{MARKER}', when='2026-12-08T12:00:00Z'
+    )
+    with_douwebot = snap(reviews=[*snap()['reviews'], douwebot_asks])
+    result = pr_readiness.evaluate(with_douwebot, acks(with_douwebot, 8))
+    assert 'bot_changes' in checks(result)
+    detail = next(item['detail'] for item in result['blocking'] if item['check'] == 'bot_changes')
+    assert detail.startswith('douwebot requests changes')
+    assert 'leave it for a maintainer to dismiss' in detail
+    assert '--decision-url <url>' in detail
+
+
+def test_a_dismissed_douwebot_review_does_not_override_the_clean_approval():
+    marker8 = f'<!-- douwebot:review run=8 head={HEAD} engine=claude -->'
+    dismissed_asks = review(8, bot('github-actions'), 'DISMISSED', f'High: y\n\n{marker8}', when='2026-12-08T12:00:00Z')
+    with_dismissed = snap(reviews=[*snap()['reviews'], dismissed_asks], verified_runs=['7', '8'])
+    result = pr_readiness.evaluate(with_dismissed, acks(with_dismissed, 1, 8))
+    assert result['verdict'] == 'READY'
+    assert 'douwebot' not in checks(result)
+    # A dismissed approval alone still leaves no live douwebot approval of this head.
+    only_dismissed = snap(
+        reviews=[review(1, bot('github-actions'), 'DISMISSED', f'No blocking findings.\n\nReviewer: x\n\n{MARKER}')],
+    )
+    result = pr_readiness.evaluate(only_dismissed, acks(only_dismissed, 1))
+    assert result['verdict'] == 'NOT_READY'
+    assert 'douwebot' in checks(result)
 
 
 def test_review_bodies_and_comments_must_be_acknowledged_once_read():
@@ -512,13 +541,13 @@ def test_a_cached_ready_is_confirmed_by_a_fresh_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     data = snap()
-    data['pull']['labels'] = {'nodes': [{'name': 'size: M'}, {'name': 'needs-durable-exec-review'}]}
+    data['pull']['labels'] = {'nodes': [{'name': 'size: M'}, {'name': 'needs-douwe-review'}]}
     fake = FakeGh(data)
     monkeypatch.setattr(pr_readiness, 'gh', fake)
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     directory = cached(tmp_path, verdict='READY', blocking=[], to_read=[])
     assert pr_readiness.main(['-R', 'o/r', '--cache', str(directory), '7']) == 1
-    assert "label 'needs-durable-exec-review' is on" in capsys.readouterr().out
+    assert "label 'needs-douwe-review' is on" in capsys.readouterr().out
 
 
 def test_body_parsing_is_linear_and_output_escapes_control_characters():

@@ -67,7 +67,7 @@ class GitHub(AbstractCapability[AgentDepsT]):
     It cannot be combined with `auth`, `url`, `toolsets`, or `lockdown`.
     """
     url: str = GITHUB_MCP_URL
-    """The `https://` MCP server URL, for example a GitHub Enterprise Cloud endpoint. `http://` is deprecated.
+    """The `https://` MCP server URL, for example a GitHub Enterprise Cloud endpoint.
 
     The token is sent to it, including `GITHUB_TOKEN` when `auth` is unset.
     """

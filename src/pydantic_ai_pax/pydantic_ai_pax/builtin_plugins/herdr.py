@@ -231,6 +231,8 @@ class _Reporting(AbstractCapability[None]):
 class HerdrPlugin(Plugin):
     """Report only inside a herdr pane. No IO or tasks outside herdr, on Windows, or without a terminal."""
 
+    shapes_context = False
+
     def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
         super().__init__(host, settings)
         socket_path = os.environ.get('HERDR_SOCKET_PATH')

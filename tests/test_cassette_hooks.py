@@ -131,6 +131,45 @@ def test_elevenlabs_credentials_and_owner_identity_are_scrubbed():
     )
 
 
+def test_fishaudio_livekit_join_token_and_workspace_id_are_scrubbed():
+    session = before_record_response(
+        _response(
+            body=json.dumps(
+                {
+                    'session_id': 'sess_1',
+                    'transport': 'livekit',
+                    'livekit_url': 'wss://livekit.fish.audio',
+                    'token': 'eyJhbGciOiJIUzI1NiJ9.secret',
+                }
+            ).encode(),
+            **{'Content-Type': 'application/json'},
+        )
+    )
+    assert json.loads(session.body or b'') == {
+        'session_id': 'sess_1',
+        'transport': 'livekit',
+        'livekit_url': 'wss://livekit.example',
+        'token': 'scrubbed',
+    }
+    listing = before_record_response(
+        _response(
+            body=json.dumps(
+                {
+                    'agent_id': 'agent_1',
+                    'workspace_id': 'ws_secret_top',
+                    'tools': [{'tool_id': 't1', 'workspace_id': 'ws_secret_nested'}],
+                }
+            ).encode(),
+            **{'Content-Type': 'application/json'},
+        )
+    )
+    assert json.loads(listing.body or b'') == {
+        'agent_id': 'agent_1',
+        'workspace_id': 'scrubbed',
+        'tools': [{'tool_id': 't1', 'workspace_id': 'scrubbed'}],
+    }
+
+
 @pytest.mark.parametrize('content_type', ['application/json', 'text/event-stream', None])
 def test_safety_identifier_is_scrubbed(content_type: str | None):
     body = '{"safety_identifier":"synthetic-user-id","output":[]}'

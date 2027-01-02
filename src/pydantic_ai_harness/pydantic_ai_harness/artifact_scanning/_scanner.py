@@ -6,11 +6,12 @@ import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal, TypeAlias, get_args
+from typing import Any, Literal, TypeAlias, get_args
 
-from opentelemetry.trace import Tracer
-
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import UserError
+from pydantic_ai.tools import RunContext
+from pydantic_ai_harness._run_capability import recording_ctx
 from pydantic_ai_harness._unicode_fold import HIDDEN, MAX_ADDED_CHARS, adds_past, check_max_added_chars, fold
 
 ArtifactThreat: TypeAlias = Literal[
@@ -252,29 +253,28 @@ def _excerpt(text: str) -> str:
 
 
 def record_flagged(
-    tracer: Tracer,
+    ctx: RunContext[Any],
+    capability: AbstractCapability[Any],
     result: ArtifactScanResult,
     *,
-    artifact: Literal['memory', 'skill'],
     action: Literal['rejected_write', 'withheld', 'skipped'],
-    include_content: bool,
 ) -> None:
-    """Mark the decision taken on a flagged artifact with a zero-duration span.
+    """Record the decision `capability` took on a flagged artifact, under its `telemetry_namespace`.
 
-    The artifact's name and the matched text are only recorded with `include_content`: a memory filename is
-    chosen by the model, and the matches are the artifact's content.
+    The artifact's name and the matched text are only recorded with content: a memory filename is chosen by the
+    model, and the matches are the artifact's content.
     """
-    span = tracer.start_span('artifact_scan flagged')
-    if span.is_recording():
-        attributes: dict[str, str | int | list[str]] = {
-            'artifact_scan.artifact': artifact,
-            'artifact_scan.action': action,
-            'artifact_scan.threats': list(result.threats),
-            'artifact_scan.patterns': sorted({finding.pattern for finding in result.findings}),
-            'artifact_scan.findings': len(result.findings),
-        }
-        if include_content:
-            attributes['artifact_scan.source'] = result.source
-            attributes['artifact_scan.excerpts'] = [finding.excerpt for finding in result.findings]
-        span.set_attributes(attributes)
-    span.end()
+    prefix = f'pydantic_ai.{capability.telemetry_namespace}.artifact_scan'
+    recording_ctx(ctx, capability).instrumentation.record_decision(
+        'artifact_scan flagged',
+        attributes={
+            f'{prefix}.action': action,
+            f'{prefix}.threats': list(result.threats),
+            f'{prefix}.patterns': sorted({finding.pattern for finding in result.findings}),
+            f'{prefix}.findings': len(result.findings),
+        },
+        content={
+            f'{prefix}.source': result.source,
+            f'{prefix}.excerpts': [finding.excerpt for finding in result.findings],
+        },
+    )

@@ -55,17 +55,13 @@ class only in a signature does not depend on it at runtime, so an entry whose on
 
 `--touched` prints the gating entries a pull request touches, in the manifest's shape, reading the
 pull request through `gh api` and only parsing what it reads (`touched_entries` has the rules).
-`.github/workflows/bots.yml` labels a pull request that touches any of them
-`needs-durable-exec-review`, running this file and the manifest as the base branch has them, never
-the pull request's copies.
 
 A durable-exec reviewer signs off by commenting on the pull request with the line `--signoff-marker`
-prints, `<!-- durable-exec-signoff fingerprint=<sha256> head=<commit> -->`, and removing the label.
-The fingerprint (`fingerprint` has the rules) covers the pull request's own added and removed lines
-in the core files whose gating entries it touches, and not the hunk headers and context lines that
-merging the base branch in shifts. While the label is off, the label job runs `--signed-off`, and
-leaves the label off when the newest marker comment by a user with write access to the repository
-carries the current fingerprint.
+prints, `<!-- durable-exec-signoff fingerprint=<sha256> head=<commit> -->`. The fingerprint
+(`fingerprint` has the rules) covers the pull request's own added and removed lines in the core
+files whose gating entries it touches, and not the hunk headers and context lines that merging the
+base branch in shifts. `--signed-off` exits 0 when the newest marker comment by a user with write
+access to the repository carries the current fingerprint.
 
 Usage:
     uv run python scripts/durable_exec_contract.py          # exit 1 if the manifest is stale

@@ -1,5 +1,6 @@
 from typing import Any, TypeAlias
 
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateScope, CapabilityStateToolAccess
 from pydantic_ai._history_processor import HistoryProcessor
 from pydantic_ai._instructions import AgentInstructions, SourcedInstruction
 from pydantic_ai._run_context import AgentDepsT
@@ -48,13 +49,14 @@ from .compaction_threshold import CompactionThreshold
 from .content_filter import RaiseContentFilterError
 from .deferred_tool_handler import HandleDeferredToolCalls
 from .durable_operation import durable_operation
+from .egress import Egress, EgressProxy
 from .file_understanding import FileUnderstanding
 from .hooks import Hooks, HookTimeoutError
 from .image_generation import ImageGeneration
 from .include_return_schemas import IncludeToolReturnSchemas
 from .instrumentation import Instrumentation
 from .local_workspace import LocalWorkspace
-from .mcp import MCP, MCPAuthorizationTokenFunc
+from .mcp import MCP, MCPAuthorizationTokenFunc, MCPSkillsOptions
 from .model_fallback import ModelFallback
 from .model_from_credentials import ModelFromCredentials
 from .model_instructions import ModelInstructions, ModelInstructionsFunc
@@ -97,6 +99,7 @@ CAPABILITY_TYPES: dict[str, type[AbstractCapability[Any]]] = {
         Citations,
         CompactionThreshold,
         RaiseContentFilterError,
+        Egress,
         FileUnderstanding,
         ImageGeneration,
         IncludeToolReturnSchemas,
@@ -139,6 +142,9 @@ __all__ = [
     'CapabilityOrdering',
     'CapabilityPosition',
     'CapabilityRef',
+    'CapabilityState',
+    'CapabilityStateScope',
+    'CapabilityStateToolAccess',
     'ModelSelection',
     'ModelSelector',
     'ModelIdResolver',
@@ -170,6 +176,7 @@ __all__ = [
     'LocalWorkspace',
     'MCP',
     'MCPAuthorizationTokenFunc',
+    'MCPSkillsOptions',
     'PrefixTools',
     'PrepareOutputTools',
     'PrepareTools',
@@ -208,6 +215,8 @@ __all__ = [
     'NativeCompaction',
     'DynamicCapability',
     'durable_operation',
+    'Egress',
+    'EgressProxy',
     'RequestInput',
     'HandleDeferredToolCalls',
     'HistoryProcessor',

@@ -466,6 +466,8 @@ class _Reporting(AbstractCapability[None]):
 class AoePlugin(Plugin[AoeSettings]):
     """Report to Agent of Empires only inside its tmux sessions. Nothing happens anywhere else."""
 
+    shapes_context = False
+
     requires = {'titles': [TITLES_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: AoeSettings) -> None:

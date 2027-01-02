@@ -36,7 +36,7 @@ RESERVED_EVENT_TAGS = frozenset({_UNKNOWN_TAG})
 _registry_version = 0
 
 _host_modules: weakref.WeakValueDictionary[str, ModuleType] = weakref.WeakValueDictionary()
-"""The modules that classes registered on the host, and their bases, were defined in: see `_canonicalizing_schema`.
+"""The modules that classes registered on the host, and their bases, were defined in: see `_schema_with_host_modules`.
 
 Held weakly, so a module whose classes are registered and then dropped, as capability creation does, isn't kept alive.
 """
@@ -137,18 +137,31 @@ def keeps_canonical_registration() -> bool:
     return _replay_isolation_guard is not None and _replay_isolation_guard()
 
 
+def _earlier_definition_with_other_fields(event_cls: type, value: object) -> type[object] | None:
+    """`value`'s class, when it's an earlier definition of `event_cls` that declared other fields, else `None`.
+
+    Such as one made before an edited class was defined again by `importlib.reload`. Compares the field names, which
+    is what `_canonicalize` reads off the instance.
+    """
+    value_type: type = type(value)
+    if value_type is event_cls or not is_redefinition(event_cls, value_type):
+        return None
+    names = {f.name for f in dataclasses.fields(event_cls)}
+    return value_type if names != {f.name for f in dataclasses.fields(value_type)} else None
+
+
 def _canonicalize(value: object, event_cls: type) -> Any:
     """Rebuild a re-executed copy of `event_cls` as `event_cls` itself, so serialization stays exact.
 
-    Only a class the registry considers the same one (see `is_redefinition`) is converted. Such a
-    copy comes from re-executing the same module source, so it carries the same fields by
-    construction, and reading them off it by name is exact.
+    Only a class the registry considers the same one (see `is_redefinition`) is converted. Such a copy usually comes
+    from re-executing the same module source, and reading its fields off it by name is exact. A copy whose fields
+    differ (see `_earlier_definition_with_other_fields`), from an edited class defined again, is never passed here: it's
+    serialized with its own class's schema instead.
 
     This is the exception to the "no `fields()` + `getattr` copying" rule in `agent_docs/index.md`:
     that rule protects *our own* statically-known types, where Pyright can check field existence and
     a rename would silently break the copy. `event_cls` is an application-defined subclass resolved
-    at runtime, so there is no static field set to check against, and a rename lands on both copies
-    at once — they are the same source, executed twice.
+    at runtime, so there is no static field set to check against, and the field names are checked to match first.
     """
     value_type = type(value)
     if value_type is event_cls or not is_redefinition(event_cls, value_type):
@@ -294,7 +307,12 @@ def event_family_schema(
                 f'Event class {event_cls.__qualname__} (registered as {tag!r}) must be a dataclass.'
             )
         try:
-            choices[tag] = _canonicalizing_schema(handler, event_cls)
+            choices[tag] = _canonicalizing_schema(
+                handler,
+                event_cls,
+                late_registration if late_registration is not None else pydantic.ConfigDict(),
+                current_class=functools.partial(registry.get, tag),
+            )
         except (pydantic.PydanticUndefinedAnnotation, pydantic.PydanticUserError) as e:
             if not skip_unbuildable:
                 raise
@@ -374,10 +392,7 @@ def _with_late_registration(
             return validate_unknown(value)
         if isinstance(value, cls):
             return value
-        adapter = _late_adapter(cls, frozen)
-        if info.mode == 'json':
-            return adapter.validate_json(pydantic_core.to_json([value]))[0]
-        return adapter.validate_python([value])[0]
+        return _validate_as(cls, frozen, value, info)
 
     def serialize(
         value: Any,
@@ -387,24 +402,46 @@ def _with_late_registration(
         if isinstance(value, unknown_type) or (cls := late_class(value)) is None:
             # The wrapped schema's own serializer flattens the unknown envelope.
             return serialize_unknown(value)
-        # The adapter dumps a one-item list, so the field selection applies to its only item.
-        return _late_adapter(cls, frozen).dump_python(
-            [value],
-            mode='json' if info.mode == 'json' else 'python',
-            include=_in_list(info.include),
-            exclude=_in_list(info.exclude),
-            by_alias=info.by_alias,
-            exclude_unset=info.exclude_unset,
-            exclude_defaults=info.exclude_defaults,
-            exclude_none=info.exclude_none,
-            round_trip=info.round_trip,
-        )[0]
+        if (own_cls := _earlier_definition_with_other_fields(cls, value)) is not None:
+            return _dump_as(own_cls, frozen, value, info)
+        return _dump_as(cls, frozen, _canonicalize(value, cls), info)
 
     return pydantic_core.core_schema.with_info_wrap_validator_function(
         validate,
         unknown_schema,
         serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize, info_arg=True),
     )
+
+
+def _validate_as(
+    cls: type[Any], config: tuple[tuple[str, Any], ...], value: Any, info: pydantic_core.core_schema.ValidationInfo
+) -> Any:
+    """`value` validated with `cls`'s own schema and the family schema's `config`, in the mode `info` validates in."""
+    adapter = _late_adapter(cls, config)
+    # Passed on, so a validator in the class that reads the caller's context still sees it.
+    if info.mode == 'json':
+        return adapter.validate_json(pydantic_core.to_json([value]), context=info.context)[0]
+    return adapter.validate_python([value], context=info.context)[0]
+
+
+def _dump_as(
+    cls: type[Any], config: tuple[tuple[str, Any], ...], value: Any, info: pydantic_core.core_schema.SerializationInfo
+) -> Any:
+    """`value` serialized with `cls`'s own schema and the family schema's `config`, as `info` asks."""
+    # The adapter dumps a one-item list, so the field selection applies to its only item.
+    return _late_adapter(cls, config).dump_python(
+        [value],
+        mode='json' if info.mode == 'json' else 'python',
+        include=_in_list(info.include),
+        exclude=_in_list(info.exclude),
+        by_alias=info.by_alias,
+        exclude_unset=info.exclude_unset,
+        exclude_defaults=info.exclude_defaults,
+        exclude_none=info.exclude_none,
+        round_trip=info.round_trip,
+        # Passed on, so a field serializer that redacts on `context={'redact': True}` still does.
+        context=info.context,
+    )[0]
 
 
 def _in_list(selection: Any) -> Any:
@@ -427,24 +464,16 @@ def _late_adapter(cls: type[Any], config: tuple[tuple[str, Any], ...]) -> pydant
     return pydantic.TypeAdapter(items, config=cast(pydantic.ConfigDict, dict(config)))
 
 
-def _canonicalizing_schema(handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any]) -> Any:
-    """The event class's own schema, serializing a re-executed copy of it as the registered class.
+def _schema_with_host_modules(handler: pydantic.GetCoreSchemaHandler, event_cls: type[Any]) -> Any:
+    """The event class's own schema, built again with the host's modules when its annotations don't resolve.
 
-    Under a `set_replay_isolation_guard`, code on the isolated side holds its own copy of the class
-    while the registry keeps the host's. The copy is the same class by every meaning that matters
-    here — same module, same qualname, same fields — so serializing it as the registered one is
-    exact, and it's what lets both sides use the class they imported.
-
-    That side may not have imported the class's module at all. Pydantic resolves postponed annotations against
-    `sys.modules`, so when they don't resolve there, the schema is built again with the host's module put there.
-    A class that builds without it is left alone: its module can bind a name differently, such as a shadowed builtin.
+    Under a `set_replay_isolation_guard`, the isolated side may not have imported the class's module at all. Pydantic
+    resolves postponed annotations against `sys.modules`, so when they don't resolve there, the schema is built again
+    with the host's module put there. A class that builds without it is left alone: its module can bind a name
+    differently, such as a shadowed builtin.
     """
-
-    def serialize(value: Any, serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler) -> Any:
-        return serializer(_canonicalize(value, event_cls))
-
     try:
-        schema = handler.generate_schema(event_cls)
+        return handler.generate_schema(event_cls)
     except pydantic.PydanticUndefinedAnnotation:
         if not keeps_canonical_registration():
             raise
@@ -457,16 +486,74 @@ def _canonicalizing_schema(handler: pydantic.GetCoreSchemaHandler, event_cls: ty
             raise
         sys.modules.update(missing)
         try:
-            schema = handler.generate_schema(event_cls)
+            return handler.generate_schema(event_cls)
         finally:
             for name, module in missing.items():
                 # Defensive: leave an entry something else put there during the build.
                 if sys.modules.get(name) is module:  # pragma: no branch
                     del sys.modules[name]
-    return pydantic_core.core_schema.no_info_before_validator_function(
-        lambda value: value,
-        schema,
-        serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize),
+
+
+def _loading_as_current(
+    event_cls: type[Any], config: tuple[tuple[str, Any], ...], current_class: Callable[[], type[Any] | None]
+) -> pydantic_core.core_schema.WithInfoWrapValidatorFunction:
+    """A validator that loads a payload as `current_class()` when that's a later definition of `event_cls`.
+
+    A schema keeps the class registered when it was built. After that class is defined again under its name, such as
+    by `importlib.reload`, a payload of its kind loads as the class registered now, as it would through a schema built
+    after the redefinition. A live instance is left as it is.
+    """
+
+    def validate(
+        value: Any,
+        validate_built: pydantic_core.core_schema.ValidatorFunctionWrapHandler,
+        info: pydantic_core.core_schema.ValidationInfo,
+    ) -> Any:
+        current = current_class()
+        if current is None or current is event_cls or not is_redefinition(event_cls, current):
+            return validate_built(value)
+        if isinstance(value, current):
+            return value
+        if not is_str_dict(value):
+            return validate_built(value)
+        return _validate_as(current, config, value, info)
+
+    return validate
+
+
+def _canonicalizing_schema(
+    handler: pydantic.GetCoreSchemaHandler,
+    event_cls: type[Any],
+    config: pydantic.ConfigDict,
+    *,
+    current_class: Callable[[], type[Any] | None],
+) -> Any:
+    """The event class's own schema, serializing a re-executed copy of it as the registered class.
+
+    Under a `set_replay_isolation_guard`, code on the isolated side holds its own copy of the class
+    while the registry keeps the host's. The copy is the same class by every meaning that matters
+    here — same module, same qualname, same fields — so serializing it as the registered one is
+    exact, and it's what lets both sides use the class they imported.
+
+    A copy whose fields differ, made before an edited class was defined again, such as by `importlib.reload`, is
+    serialized with its own class's schema and `config` instead, so what's saved is exactly the fields it has. A
+    payload loads as the class registered under the tag now, `current_class()` (see `_loading_as_current`).
+    """
+    frozen = tuple(sorted(config.items()))
+
+    def serialize(
+        value: Any,
+        serializer: pydantic_core.core_schema.SerializerFunctionWrapHandler,
+        info: pydantic_core.core_schema.SerializationInfo,
+    ) -> Any:
+        if (own_cls := _earlier_definition_with_other_fields(event_cls, value)) is not None:
+            return _dump_as(own_cls, frozen, value, info)
+        return serializer(_canonicalize(value, event_cls))
+
+    return pydantic_core.core_schema.with_info_wrap_validator_function(
+        _loading_as_current(event_cls, frozen, current_class),
+        _schema_with_host_modules(handler, event_cls),
+        serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(serialize, info_arg=True),
     )
 
 
@@ -522,7 +609,9 @@ def _flatten_unknown(
         if not is_str_dict(dumped):  # pragma: no cover
             return dumped
         if is_str_dict(data := dumped.pop('data', None)):
-            return {**data, **dumped}
+            # The envelope's fields come first, then the payload's, as the class that defines the event writes them, so
+            # the event dumps the same bytes in a process that imported that class and in one that didn't.
+            return {**dumped, **{key: field for key, field in data.items() if key not in dumped}}
         if not live_instance:
             dumped['data'] = data
         return dumped

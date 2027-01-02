@@ -8,9 +8,11 @@ from typing import Any
 
 from pydantic_ai import Agent, Tool
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow, WorkflowCall
+from tests._timeouts import READINESS_WAIT_TIMEOUT
+from tests.harness.sub_agents._sent import sent_texts
 
 SCRIPT = "import asyncio\nawait asyncio.gather(summarize(task='alpha'), summarize(task='beta'))"
 EXPECTED = "done: ['summary of alpha', 'summary of beta']"
@@ -39,18 +41,18 @@ class DeferredStarts:
 
 
 def summarize_model(
-    calls: list[str], on_call: Callable[[str], None] | None = None, *, alpha_waits_for_beta: bool = True
+    calls: list[str], on_call: Callable[[str], None] | None = None, *, must_overlap: bool = True
 ) -> FunctionModel:
     """A sub-agent model that records its requests in `calls` as `'<task> <message count>'`, then calls `on_call`.
 
-    With `alpha_waits_for_beta`, alpha's first request waits until beta has finished, so the two must
-    run concurrently, and alpha, dispatched first, finishes last. A dispatch that runs them one at a
-    time fails on the timeout rather than hanging.
+    With `must_overlap`, beta's first request waits until alpha has started, and alpha's until beta has
+    finished, so the two must run concurrently, and alpha, dispatched first, finishes last. A dispatch that
+    runs them one at a time, in either order, fails on the timeout rather than hanging.
     """
-    beta_done = asyncio.Event()
+    alpha_started, beta_done = asyncio.Event(), asyncio.Event()
 
     async def summarize(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        (task,) = [part.content for part in messages[0].parts if isinstance(part, UserPromptPart)]
+        (task,) = sent_texts(messages[:1])
         calls.append(f'{task} {len(messages)}')
         if on_call is not None:
             on_call(calls[-1])
@@ -58,8 +60,11 @@ def summarize_model(
             if task == 'beta':
                 beta_done.set()
             return ModelResponse(parts=[TextPart(f'summary of {task}')])
-        if alpha_waits_for_beta and task == 'alpha':
-            await asyncio.wait_for(beta_done.wait(), timeout=5)
+        if task == 'alpha':
+            alpha_started.set()
+        if must_overlap:
+            other = beta_done if task == 'alpha' else alpha_started
+            await asyncio.wait_for(other.wait(), timeout=READINESS_WAIT_TIMEOUT)
         return ModelResponse(parts=[ToolCallPart('noop')])
 
     return FunctionModel(summarize)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
@@ -13,6 +13,7 @@ from pydantic_ai import AbstractToolset
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    CapabilityState,
     DurableTraits,
     ToolSearch as _ToolSearch,
     durable_operation,
@@ -36,7 +37,6 @@ from pydantic_ai_harness._combine import one_per_id
 # From `_monty_exec`, whose guarded import names the `code-mode` extra when `pydantic-monty` is missing.
 from pydantic_ai_harness._monty_exec import ExternalModule, build_remote_pool, session_os_policy
 from pydantic_ai_harness._monty_turns import MontyTurn, TurnRequest, redacted_error_type, run_monty_turn
-from pydantic_ai_harness._warn import positional_args_deprecated, renamed_duration_limit
 from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
 from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
 from pydantic_ai_harness.code_mode._speculation import (
@@ -50,10 +50,8 @@ from pydantic_ai_harness.code_mode._toolset import (
     CodeModeOSPolicy,
     CodeModeResourceLimits,
     CodeModeToolset,
-    as_os_handler,
     check_external_modules,
     downgrade_read_write_mounts,
-    monty_sandbox_from_url,
 )
 from pydantic_ai_harness.tool_bridge import ToolBridge
 
@@ -86,7 +84,6 @@ class DiscoveryAnnouncementPart(InstructionCapabilityPart, namespace='code_mode'
     """The names of the tools it announces, as the search found them. Never sent to the model."""
 
 
-@positional_args_deprecated('tools', 'max_retries')
 @dataclass
 class CodeMode(AbstractCapability[AgentDepsT]):
     """Capability that exposes selected tools as callables inside a `run_code` sandbox.
@@ -190,7 +187,6 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     handler is awaited on an event loop instead. Inside a Temporal workflow, clock, environment, and
     randomness calls run on the workflow's own thread, so the handler can use `workflow.now()`. Under
     Azure Durable Task, `CodeMode` refuses to run with a handler; see the Code Mode guide.
-    The positional `(name, args, kwargs)` form is deprecated.
     """
 
     mount: CodeModeMount | None = None
@@ -283,9 +279,6 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     reads them. Under Azure Durable Task, every turn runs as an activity.
     """
 
-    monty_sandbox_url: str | None = field(default=None, repr=False)
-    """Deprecated: pass `monty_sandbox=url` instead."""
-
     repl_store: CodeModeReplStore[AgentDepsT] | None = None
     """Keep the `run_code` REPL across agent runs in this store.
 
@@ -306,8 +299,8 @@ class CodeMode(AbstractCapability[AgentDepsT]):
       the tool-definitions block stays byte-stable across discoveries;
     - the "available functions" catalog (TypedDict definitions + signatures) goes into the agent's
       instructions as an [`InstructionPart`][pydantic_ai.messages.InstructionPart] with the id
-      `toolset:code_mode:catalog` and `on_change='append'`, so a discovery appends the updated catalog to the
-      message history instead of rewriting the instructions. Like other appending blocks, it's sent right after
+      `toolset:code_mode:catalog` (`toolset:<id>:catalog` with another `id`) and `on_change='append'`, so a
+      discovery appends the updated catalog to the message history instead of rewriting the instructions. Like other appending blocks, it's sent right after
       the static instructions, ahead of dynamic instructions that rewrite the prefix, and on Anthropic, Bedrock
       and OpenRouter's Anthropic routes it gets a cache point of its own, so new conversations reuse it;
     - deferred tools that `run_code` will take over stay off the wire until they're found through the local
@@ -342,7 +335,12 @@ class CodeMode(AbstractCapability[AgentDepsT]):
 
     _speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, init=False, repr=False, compare=False)
 
-    _in_flight_announcements: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    # Only hooks read and change it (`after_tool_execute`, `after_model_request` and `before_model_request`), in the
+    # run's own code, which a durable engine replays, so the default `tool_access='refuse'` keeps it out of every
+    # durable unit's payload.
+    _in_flight_announcements: ClassVar[CapabilityState[set[str]]] = CapabilityState(set[str])
+    """The tools announced since the last model request, held by the run, so a second search in the same step doesn't
+    announce them again before the first announcement reaches history."""
 
     @classmethod
     def combine(cls, capabilities: Sequence[AbstractCapability[AgentDepsT]]) -> AbstractCapability[AgentDepsT]:
@@ -350,11 +348,6 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         return one_per_id(capabilities)
 
     def __post_init__(self) -> None:
-        # Converted once here, so the per-run copies and the toolsets built from this do not warn again.
-        self.os_access = as_os_handler(self.os_access)
-        self.monty_sandbox = monty_sandbox_from_url(self.monty_sandbox, self.monty_sandbox_url, 'CodeMode')
-        self.monty_sandbox_url = None
-        self.resource_limits = renamed_duration_limit(self.resource_limits, 'CodeMode')
         check_external_modules(self.external_modules or {})
         if isinstance(self.speculate, str) and self.speculate != 'declared':
             raise UserError(
@@ -411,21 +404,23 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         return CapabilityOrdering(position='outermost', wraps=[_ToolSearch, ToolBridge])
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CodeMode[AgentDepsT]:
-        """Return a fresh instance so concurrent runs don't share announcement or speculation state."""
-        if not self.dynamic_catalog and self.speculate is None:
+        """Return a fresh instance with its own speculation coordinator, so concurrent runs don't share one.
+
+        The coordinator holds the run's live speculative calls, and the toolset `get_wrapper_toolset` builds takes it,
+        so it stays on the per-run copy. The in-flight announcements are per-run capability state.
+        """
+        if self.speculate is None:
             return self
         clone = replace(self)
-        # `replace` re-runs `__init__`, resetting `init=False` fields: in-flight announcements start
-        # fresh (intended), and the stats object is rebound so callers holding this instance
-        # observe counters accumulated by its per-run clones.
+        # `replace` re-runs `__init__`, resetting `init=False` fields, so the stats object is rebound for callers
+        # holding this instance to observe counters accumulated by its per-run clones.
         clone.speculation_stats = self.speculation_stats
-        if self.speculate is not None:
-            allowlist = 'declared' if isinstance(self.speculate, str) else frozenset(self.speculate)
-            clone._speculation = SpeculationCoordinator(
-                allowlist=allowlist,
-                stats=self.speculation_stats,
-                launch_cap=min(MAX_SPECULATIONS_PER_PART, self.max_tool_calls),
-            )
+        allowlist = 'declared' if isinstance(self.speculate, str) else frozenset(self.speculate)
+        clone._speculation = SpeculationCoordinator(
+            allowlist=allowlist,
+            stats=self.speculation_stats,
+            launch_cap=min(MAX_SPECULATIONS_PER_PART, self.max_tool_calls),
+        )
         return clone
 
     async def before_model_request(
@@ -434,8 +429,21 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
         """Clear announcements that the next model step has incorporated or discarded."""
-        self._in_flight_announcements.clear()
+        if self.dynamic_catalog:
+            self._in_flight_announcements(ctx).clear()
         return request_context
+
+    @property
+    def _moves_tools_behind_its_own(self) -> bool:
+        # A tool it takes off the list stays callable through `run_code`, so leaving the list isn't a withdrawal.
+        return True
+
+    @property
+    def _wrapper_toolset_only_relocates_tools(self) -> bool:
+        # Its wrapper restricts nothing: every tool it takes off the list stays callable through `run_code`. So until a
+        # deferred instance loads, core skips it and the agent's tools are offered as they are without it. A subclass
+        # that overrides `get_wrapper_toolset` may restrict tools, so its wrapper applies before the load.
+        return type(self).get_wrapper_toolset is CodeMode.get_wrapper_toolset
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """Wrap the agent's assembled toolset, splitting it into native + sandboxed subsets if needed."""
@@ -585,12 +593,13 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         if toolset is None:
             # Only a hook called outside a run, with no tools installed, gets here.
             return
-        announced = _visible_announced_tools(ctx.messages) | self._in_flight_announcements
+        in_flight = self._in_flight_announcements(ctx)
+        announced = _visible_announced_tools(ctx.messages) | in_flight
         fresh = [name for name in names if name not in announced]
         functions = await toolset._functions_revealed_by(ctx, fresh)  # pyright: ignore[reportPrivateUsage]
         if not functions:
             return
-        self._in_flight_announcements.update(functions)
+        in_flight.update(functions)
         # A name can come from a remote MCP server, so the text names each function only by the Python
         # identifier `run_code` calls it by, which can't carry markup or prose. The tool names as found are
         # kept in the metadata, which the model never sees.

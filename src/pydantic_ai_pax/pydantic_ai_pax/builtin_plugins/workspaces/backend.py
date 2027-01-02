@@ -22,11 +22,12 @@ from pydantic_ai_pax.runtime.worktrees import (
     clone_or_fetch,
     commit_of,
     holds_work,
+    is_linked_worktree,
     remove_worktree,
     repository_root,
 )
 
-_SCP_URL = re.compile(r'[\w.-]+@[\w.-]+:')
+_SCP_URL = re.compile(r'\A[\w.-]+@[\w.-]+:')
 """Git's scp-like syntax, `git@github.com:owner/repo.git`."""
 
 
@@ -104,6 +105,11 @@ class LocalWorktrees:
 
         def remove() -> None:
             if path.exists():
+                # `git worktree remove` already refuses an unlisted folder and the repository's own checkout. Checking
+                # first keeps the refusal to this one message, before `remove_worktree` runs `_common_directory`, which
+                # fails with a different Git error depending on where the folder is.
+                if not is_linked_worktree(path=path):
+                    raise ValueError(f'Refusing to remove {path}: Git does not list it as a worktree.')
                 remove_worktree(path=path, branch=workspace.branch if branch else None)
             if clone is not None:
                 with suppress(ValueError):  # Another Pax is using the clone, so it stays.
@@ -117,7 +123,7 @@ class LocalWorktrees:
 
 def _prune(clone: Path) -> None:
     """Delete `clone` if it holds no work: moved aside first, so a deletion cut short never leaves a broken clone."""
-    with _clone_lock(clone):
+    with _clone_lock(clone, timeout=0):
         if not clone.exists() or holds_work(clone):
             return
         doomed = clone.with_name(f'{clone.name}.deleting-{secrets.token_hex(4)}')
@@ -130,11 +136,11 @@ def _prune(clone: Path) -> None:
 
 
 @contextmanager
-def _clone_lock(clone: Path) -> Generator[None]:
+def _clone_lock(clone: Path, *, timeout: float = 20) -> Generator[None]:
     """Keep other Pax processes from adding a worktree to `clone` or deleting it; `ValueError` when it stays busy."""
     try:
         # Beside the clones, not among them, and kept: a process may be waiting on it when the clone goes.
-        with file_lock(clone.parent / '.locks' / f'{clone.name}.lock'):
+        with file_lock(clone.parent / '.locks' / f'{clone.name}.lock', timeout=timeout):
             yield
     except sqlite3.OperationalError:
         raise ValueError(f'Another Pax is using {clone}. Try again.') from None

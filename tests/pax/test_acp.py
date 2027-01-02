@@ -29,7 +29,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import UsageLimits
-from pydantic_ai_harness.experimental.acp import ACPRouter
+from pydantic_ai_harness.experimental.acp import ACPRouter, ACPv2Session
 from pydantic_ai_pax.cli import acp as pax_acp, login as pax_login
 from pydantic_ai_pax.cli.acp import TERMINAL_AUTH_ID, open_acp_router
 from pydantic_ai_pax.config import PluginSettings, Settings
@@ -46,6 +46,7 @@ from tests.harness.experimental.acp._acp_clients import RecordingClientBase
 from tests.harness.experimental.acp._wire import V2WireClient, wire_router_v1, wire_router_v2
 from tests.pax.cli_runner import CliRunner
 from tests.pax.function_models import EnteredModel
+from tests.pax.home import fake_home
 
 
 class ApprovingClient(RecordingClientBase):
@@ -183,7 +184,7 @@ async def test_terminal_auth_is_offered_to_clients_that_run_it(
             'id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
             'description': (
-                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'Runs pax --login to sign in to openai-codex, github-copilot, or claude-agent, then exits. For an API key '
                 'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
             'args': ['--login'],
@@ -538,7 +539,7 @@ async def test_pax_acp_passes_the_registry_auth_check_over_stdio(tmp_path: Path)
             'id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
             'description': (
-                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'Runs pax --login to sign in to openai-codex, github-copilot, or claude-agent, then exits. For an API key '
                 'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
             'args': ['--login'],
@@ -1169,18 +1170,15 @@ async def test_v2_resume_during_a_turn_keeps_its_resources_until_the_next_turn(
             await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='two')])
             assert (await client.wait_for_idle(count=2)).stop_reason == 'end_turn'
             assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 1)]
-            # Resources whose turns have all ended close as soon as a resume replaces them.
-            await conn.resume_session(session_id=session.session_id, cwd=str(workspace))
-            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
     assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
 
 
-async def test_v2_a_prompt_queued_before_a_resume_runs_on_open_resources(
+async def test_v2_a_prompt_queued_before_a_resume_runs_on_the_resumed_resources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A prompt queued behind a running turn keeps the resources it was sent on, even across a resume.
+    """A prompt still queued when a resume replaces its session's resources runs on the new ones.
 
-    They close as soon as that turn ends, with no further request.
+    The replaced ones close as soon as the turn running on them ends, with no further request.
 
     Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
     """
@@ -1201,7 +1199,7 @@ async def test_v2_a_prompt_queued_before_a_resume_runs_on_open_resources(
         if not in_flight.is_set():
             in_flight.set()
             await release.wait()
-        open_when_streaming.append(built[0].open)
+        open_when_streaming.append(built[-1].open)
         yield 'ok'
 
     async def resolve(self: object, name: str) -> EnteredModel:
@@ -1221,7 +1219,7 @@ async def test_v2_a_prompt_queued_before_a_resume_runs_on_open_resources(
             session = await conn.new_session(cwd=str(workspace))
             await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='one')])
             await asyncio.wait_for(in_flight.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            # The second, a replay of the first, starts no turn, so it holds nothing.
+            # The second, a replay of the first, starts no turn.
             for _ in range(2):
                 await conn.prompt(
                     session_id=session.session_id,
@@ -1232,64 +1230,65 @@ async def test_v2_a_prompt_queued_before_a_resume_runs_on_open_resources(
             release.set()
             await client.wait_for_idle(count=2)
             await asyncio.wait_for(retired_closed.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            assert [(model.entered, model.open) for model in built] == [(1, 0)]
+            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 1)]
     assert open_when_streaming == [1, 1]
 
 
-async def test_v2_each_replaced_generation_closes_when_its_own_turns_end(
+async def test_v2_resumes_behind_a_blocked_turn_keep_only_its_resources_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two resumes behind running turns retire two generations; each closes as its turns end, the last at close.
+    """However often a client resumes and prompts behind a running turn, only its resources and the latest stay open.
 
-    Not a VCR test: a cassette records the requests sent, not whether the model was entered and closed.
+    Not a VCR test: what is pinned is when resources close, with no provider request to record.
     """
-    built: list[EnteredModel] = []
-    gates = [asyncio.Event(), asyncio.Event()]
-    started = [asyncio.Event(), asyncio.Event()]
-    calls = 0
-    first_closed = asyncio.Event()
-    close = SessionPlugins.close
+    in_flight = asyncio.Event()
+    release = asyncio.Event()
+    loaded: list[SessionPlugins[None]] = []
+    closed = asyncio.Queue[SessionPlugins[None]]()
+    load_all, close = SessionPlugins.load_all, SessionPlugins.close
 
-    async def signalling_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
+    async def recording_load(self: SessionPlugins[None], *, exclude: tuple[str, ...] = ()) -> None:
+        loaded.append(self)
+        await load_all(self, exclude=exclude)
+
+    async def recording_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
         await close(self, reason)
-        first_closed.set()
+        closed.put_nowait(self)
 
-    monkeypatch.setattr(SessionPlugins, 'close', signalling_close)
+    async def next_closed() -> SessionPlugins[None]:
+        return await asyncio.wait_for(closed.get(), timeout=READINESS_WAIT_TIMEOUT)
+
+    monkeypatch.setattr(SessionPlugins, 'load_all', recording_load)
+    monkeypatch.setattr(SessionPlugins, 'close', recording_close)
 
     async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
-        nonlocal calls
-        turn, calls = calls, calls + 1
-        started[turn].set()
-        await gates[turn].wait()
+        if not in_flight.is_set():
+            in_flight.set()
+            await release.wait()
         yield 'ok'
 
     async def resolve(self: object, name: str) -> EnteredModel:
-        built.append(EnteredModel(stream_function=stream, model_name=name))
-        return built[-1]
+        return EnteredModel(stream_function=stream, model_name=name)
 
     monkeypatch.setattr(ModelResolver, 'resolve', resolve)
-    workspace = tmp_path / 'work'
-    workspace.mkdir()
     store = SettingsStore(tmp_path / 'config.db')
-    store.set_workspace_trust(workspace, trusted=True)
     async with open_acp_router(
-        workspace=workspace, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
+        workspace=tmp_path, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
     ) as router:
-        async with wire_router_v2(router) as (conn, _client):
+        async with wire_router_v2(router) as (conn, client):
             await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
-            session = await conn.new_session(cwd=str(workspace))
-            await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='one')])
-            await asyncio.wait_for(started[0].wait(), timeout=READINESS_WAIT_TIMEOUT)
-            await conn.resume_session(session_id=session.session_id, cwd=str(workspace))
-            await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='two')])
-            await conn.resume_session(session_id=session.session_id, cwd=str(workspace))
-            gates[0].set()
-            await asyncio.wait_for(started[1].wait(), timeout=READINESS_WAIT_TIMEOUT)
-            # The first generation closes once its own turn ends, while the second turn still runs.
-            await asyncio.wait_for(first_closed.wait(), timeout=READINESS_WAIT_TIMEOUT)
-            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 1)]
-            await conn.close_session(session_id=session.session_id)
-            assert [(model.entered, model.open) for model in built] == [(1, 0), (1, 0)]
+            session = await conn.new_session(cwd=str(tmp_path))
+            await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='blocking')])
+            await asyncio.wait_for(in_flight.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            for _ in range(4):
+                await conn.resume_session(session_id=session.session_id, cwd=str(tmp_path))
+                await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='queued')])
+            assert [await next_closed() for _ in range(3)] == loaded[1:4]
+            release.set()
+            await client.wait_for_idle(count=5)
+            assert await next_closed() is loaded[0]
+            assert closed.empty()
+    assert closed.get_nowait() is loaded[4]
 
 
 async def test_v2_a_failed_resume_keeps_the_session_and_its_running_turn(
@@ -1337,30 +1336,149 @@ async def test_v2_a_failed_resume_keeps_the_session_and_its_running_turn(
     assert [(model.entered, model.open) for model in built] == [(1, 0)]
 
 
-async def test_v2_resumes_without_a_prompt_close_the_resources_they_replace(
+def _signal_resumes(monkeypatch: pytest.MonkeyPatch) -> asyncio.Semaphore:
+    """A semaphore released each time the server starts handling a `session/resume`."""
+    received = asyncio.Semaphore(0)
+    resume_session = pax_acp.PaxACPv2Agent.resume_session
+
+    async def signalling_resume(self: pax_acp.PaxACPv2Agent, session_id: str, cwd: str, **kwargs: object) -> object:
+        received.release()
+        return await resume_session(self, session_id, cwd, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(pax_acp.PaxACPv2Agent, 'resume_session', signalling_resume)
+    return received
+
+
+async def test_v2_a_resume_commits_before_the_resources_it_replaces_have_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Resources no prompt ran on close at the next resume, so repeated resumes hold none back.
+    """A resume doesn't wait for the resources it replaces to close, so no turn starts between the swap and its commit.
+
+    The next resume does wait, so repeated resumes hold none back.
 
     Not a VCR test: no model request is made.
     """
-    closed: list[SessionEndReason] = []
-    close = SessionPlugins.close
+    events: list[str] = []
+    release = asyncio.Event()
+    load_all, close = SessionPlugins.load_all, SessionPlugins.close
 
-    async def counting_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
-        closed.append(reason)
+    async def recording_load(self: SessionPlugins[None], *, exclude: tuple[str, ...] = ()) -> None:
+        events.append('load')
+        await load_all(self, exclude=exclude)
+
+    async def gated_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
+        await release.wait()
         await close(self, reason)
+        events.append(f'close:{reason}')
 
-    monkeypatch.setattr(SessionPlugins, 'close', counting_close)
+    monkeypatch.setattr(SessionPlugins, 'load_all', recording_load)
+    monkeypatch.setattr(SessionPlugins, 'close', gated_close)
     store = SettingsStore(tmp_path / 'config.db')
     async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
         async with wire_router_v2(router) as (conn, _client):
             await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
             session = await conn.new_session(cwd=str(tmp_path))
-            for _ in range(3):
+            try:
+                await asyncio.wait_for(
+                    conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)),
+                    timeout=READINESS_WAIT_TIMEOUT,
+                )
+                assert events == ['load', 'load']
+                received = _signal_resumes(monkeypatch)
+                resume = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(tmp_path)))
+                await asyncio.wait_for(received.acquire(), timeout=READINESS_WAIT_TIMEOUT)
+                assert events == ['load', 'load']
+            finally:
+                # Closing waits for this with cancellation shielded, so a failure above would hang.
+                release.set()
+            await resume
+            assert events[:4] == ['load', 'load', 'close:exit', 'load']
+            await conn.close_session(session_id=session.session_id)
+            assert events == ['load', 'load', 'close:exit', 'load', 'close:exit', 'close:exit']
+
+
+async def test_v2_a_failure_closing_replaced_resources_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Replaced resources that fail to close are reported on stderr, and the session goes on.
+
+    Not a VCR test: no model request is made.
+    """
+    close = SessionPlugins.close
+    failures = ['boom']
+
+    async def failing_close(self: SessionPlugins[None], reason: SessionEndReason) -> None:
+        await close(self, reason)
+        if failures:
+            raise RuntimeError(failures.pop())
+
+    monkeypatch.setattr(SessionPlugins, 'close', failing_close)
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_router(workspace=tmp_path, model='test', store=store, usage_limits=UsageLimits()) as router:
+        async with wire_router_v2(router) as (conn, _client):
+            await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
+            session = await conn.new_session(cwd=str(tmp_path))
+            for _ in range(2):
                 await conn.resume_session(session_id=session.session_id, cwd=str(tmp_path))
-            assert closed == ['exit'] * 3
-    assert closed == ['exit'] * 4
+            await conn.close_session(session_id=session.session_id)
+    assert "Closing a resumed session's replaced resources failed: RuntimeError('boom')" in capsys.readouterr().err
+
+
+async def test_v2_overlapping_resumes_use_the_last_ones_folder_and_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of two overlapping resumes, the last to finish supplies both the session's folder and its resources.
+
+    Not a VCR test: what is pinned is which resources a turn runs on, with no provider request to record.
+    """
+    opened: dict[str, pax_acp._SessionResources] = {}  # pyright: ignore[reportPrivateUsage]
+    ran_on: list[str] = []
+    building = asyncio.Event()
+    release = asyncio.Event()
+    open_session_agent = pax_acp._open_session_agent  # pyright: ignore[reportPrivateUsage]
+
+    async def gated_open(session: ACPv2Session, **kwargs: object) -> object:
+        building.set()
+        await release.wait()
+        result = await open_session_agent(session, **kwargs)  # pyright: ignore[reportArgumentType]
+        opened[Path(session.cwd).name] = result[1]
+        return result
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        ran_on.extend(name for name, resources in opened.items() if resources.in_use)
+        yield 'ok'
+
+    async def resolve(self: object, name: str) -> EnteredModel:
+        return EnteredModel(stream_function=stream, model_name=name)
+
+    monkeypatch.setattr(ModelResolver, 'resolve', resolve)
+    for name in ('first', 'second'):
+        (tmp_path / name).mkdir()
+    store = SettingsStore(tmp_path / 'config.db')
+    async with open_acp_router(
+        workspace=tmp_path, model='acme:gpt-5.6', store=store, usage_limits=UsageLimits()
+    ) as router:
+        async with wire_router_v2(router) as (conn, client):
+            await conn.initialize(protocol_version=2, info=v2_schema.Implementation(name='zed', version='1.0.0'))
+            session = await conn.new_session(cwd=str(tmp_path))
+            monkeypatch.setattr(pax_acp, '_open_session_agent', gated_open)
+            first = asyncio.create_task(conn.resume_session(session_id=session.session_id, cwd=str(tmp_path / 'first')))
+            await asyncio.wait_for(building.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            received = _signal_resumes(monkeypatch)
+            second = asyncio.create_task(
+                conn.resume_session(session_id=session.session_id, cwd=str(tmp_path / 'second'))
+            )
+            await asyncio.wait_for(received.acquire(), timeout=READINESS_WAIT_TIMEOUT)
+            release.set()
+            await first
+            await second
+            assert list(opened) == ['first', 'second']
+            [info] = (await conn.list_sessions()).sessions
+            assert info.cwd == str(tmp_path / 'second')
+            await conn.prompt(session_id=session.session_id, prompt=[v2_schema.TextContentBlock(text='hi')])
+            # Each resume reported an idle session too.
+            await client.wait_for_idle(count=3)
+            assert ran_on == ['second']
 
 
 async def test_v2_a_close_during_a_resume_closes_the_rebuilt_resources(
@@ -2431,7 +2549,7 @@ async def test_coding_tools_present_as_execute_and_search_cards(tmp_path: Path) 
 @pytest.mark.parametrize('stock', [False, True])
 async def test_acp_session_authorizes_the_codex_override_it_loads(tmp_path: Path, stock: bool) -> None:
     """`pax acp` loads Codex's `AGENTS.override.md` in place of its `AGENTS.md`, as operator instructions."""
-    codex = Path.home() / '.codex'
+    codex = fake_home() / '.codex'
     codex.mkdir(parents=True, exist_ok=True)
     (codex / 'AGENTS.md').write_text('Codex rule.\n')
     (codex / 'AGENTS.override.md').write_text('Codex override rule.\n')
@@ -2504,10 +2622,10 @@ async def test_a_session_reads_skills_from_its_own_repository(tmp_path: Path, mo
 @pytest.mark.parametrize('stock', [False, True])
 async def test_untrusted_acp_session_still_loads_user_global_instructions(tmp_path: Path, stock: bool) -> None:
     """An untrusted ACP folder loads saved `repo_context.global_file_paths` as operator instructions, not repo `AGENTS.md`."""
-    claude = Path.home() / '.claude' / 'CLAUDE.md'
+    claude = fake_home() / '.claude' / 'CLAUDE.md'
     claude.parent.mkdir(parents=True, exist_ok=True)
     claude.write_text('Global ACP rule.\n')
-    custom = Path.home() / 'dotfiles' / 'AGENTS.md'
+    custom = fake_home() / 'dotfiles' / 'AGENTS.md'
     custom.parent.mkdir(parents=True, exist_ok=True)
     custom.write_text('Custom ACP rule.\n')
     opened = tmp_path / 'untrusted-repo'
@@ -2687,7 +2805,7 @@ async def test_v2_terminal_auth_is_offered_through_open_acp_router(
             'method_id': TERMINAL_AUTH_ID,
             'name': 'Sign in with pax',
             'description': (
-                'Runs pax --login to sign in to openai-codex or github-copilot, then exits. For an API key '
+                'Runs pax --login to sign in to openai-codex, github-copilot, or claude-agent, then exits. For an API key '
                 'used as PROVIDER@PROFILE:MODEL, run pax --login PROVIDER@PROFILE in a terminal.'
             ),
             'args': ['--login'],

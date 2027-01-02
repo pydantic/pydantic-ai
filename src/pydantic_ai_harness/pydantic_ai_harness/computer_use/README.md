@@ -6,8 +6,6 @@ the result.
 
 [Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/computer_use/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 ```mermaid
 flowchart TB
     accTitle: Computer Use: control a workspace desktop through the computer tool
@@ -163,7 +161,7 @@ before it was recorded can run again. On Temporal, set these on `TemporalDurabil
   default retries without limit).
 - `model_activity_config=ActivityConfig(retry_policy=RetryPolicy())`, and `toolset_activity_config` for other tools:
   this gives them back the retries the line above takes away.
-- [External storage](https://pydantic.dev/docs/ai/capabilities/durable_execution/temporal/#large-payloads): after a few steps, the screenshots pass
+- [External storage](https://pydantic.dev/docs/ai/harness/temporal/#large-payloads): after a few steps, the screenshots pass
   Temporal's 2 MB payload limit.
 
 ## Your own display
@@ -194,14 +192,23 @@ For the `zoom` and `cursor_position` actions, also implement
 - If the screen changes size, a call that gives positions is refused until the model takes a new screenshot.
 - When one `computer` call in a model response fails, the response's later `computer` calls don't run, and the model
   is told so.
-- A drag must finish within one run, approvals included: when a run ends, held mouse buttons are released.
+- A drag must finish within one run, approvals included: when a run ends, or `ComputerUse` is unloaded, held mouse buttons are released.
+- A run that has a shell tool is told how to start programs from it, in an append-mode instruction block, so a
+  shell that joins mid-run arrives as a change and the instructions the conversation started with stay the same.
+  Every `ComputerUse` run's history therefore holds an
+  [`InstructionBaselinePart`](https://pydantic.dev/docs/ai/api/pydantic-ai/messages/#pydantic_ai.messages.InstructionBaselinePart),
+  as a [`LabelCrossModelHistory`](https://pydantic.dev/docs/ai/harness/label-cross-model-history/) run's does: code
+  that calls [`Model.compact_messages`](https://pydantic.dev/docs/ai/api/pydantic-ai/models/#pydantic_ai.models.Model.compact_messages)
+  directly should pass it
+  [`model.prepare_messages(...)`](https://pydantic.dev/docs/ai/api/pydantic-ai/models/#pydantic_ai.models.Model.prepare_messages)
+  first.
 
 ## Telemetry
 
-`ComputerUse` emits no spans of its own. Core's tool-call spans record each `computer` call.
+Core's tool-call spans record each `computer` call. `ComputerUse` adds one span of its own, for starting the display.
 
 - **Events.** `ActionsPerformedEvent` and `DisplayRestartedEvent`, in the `computer_use` namespace, as listed under [Events](#events). They are sent from workflow code, so a retried durable step doesn't send them twice.
-- **Display setup.** The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes. It happens while the tool is prepared, outside any tool call, and is not traced.
+- **`computer_use display start`** (span). The first use starts the display (Xvfb) and installs missing packages with `apt-get`, which can take minutes, usually while the tool is prepared, outside any tool call. The span covers that start, and a restart after the display was lost, on a sandbox backend's display. `pydantic_ai.computer_use.display_restarted` is `true` when the start replaced a display that ran before, so the windows open on it are gone. A failed start marks the span as an error, with `error.type` set to the exception's class. It records no content. A backend object checks for the display on its first use, so a durable run, whose steps each get their own backend, opens one span per durable step that uses the screen; when the display already runs, that check is quick and `display_restarted` is `false`. A start that a shell command causes is inside that command's span instead, and a display of your own that doesn't build on the harness's display starter records nothing.
 - **Logging.** If releasing a pressed mouse button at the end of a run fails, a warning is logged through `logging`.
 
 ## API reference

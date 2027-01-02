@@ -16,7 +16,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
 
 import anyio
-from httpx2 import URL as HTTPX2URL, HTTPStatusError, Timeout as HTTPX2Timeout
+from httpx2 import URL as HTTPX2URL, Timeout as HTTPX2Timeout
 from openai import (
     NOT_GIVEN,
     APIConnectionError,
@@ -192,6 +192,7 @@ from ._computer import (
     stored_computer_call,
 )
 from ._errors import (
+    TRANSPORT_STATUS_ERRORS,
     check_azure_content_filter,
     is_azure,
     map_api_errors,
@@ -217,11 +218,14 @@ from ._native_tools import (
     map_web_search_call_for_replay,
     map_web_search_tool_call,
     map_web_search_tool_param,
+    native_tool_return_part,
+    recorded_native_status,
     web_search_results_for_replay,
 )
 from ._persistent import add_clock, persistent_reasoning, timing_input, timing_part
 from ._reasoning import (
     drop_sampling_params_for_reasoning,
+    is_empty_reasoning_part,
     map_reasoning_item,
     reasoning_active,
     resolve_openai_thinking_effort,
@@ -266,6 +270,16 @@ if TYPE_CHECKING:
 
 
 _OPENAI_BACKGROUND_POLL_INTERVAL = 2.0
+
+# The statuses the SDK accepts for a web search; a test pins this tuple equal to the SDK's
+# Literal so an SDK change fails CI until this is updated.
+_WEB_SEARCH_STATUSES: tuple[Literal['in_progress', 'searching', 'completed', 'failed', 'incomplete'], ...] = (
+    'in_progress',
+    'searching',
+    'completed',
+    'failed',
+    'incomplete',
+)
 
 
 _RESPONSES_TRANSPORT_ATTRIBUTE = 'pydantic_ai.transport'
@@ -658,7 +672,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if (
                 # The socket can't run a background response, or retrieve a suspended one.
                 settings.get('openai_background')
-                or (_is_str_dict(extra_body) and extra_body.get('background'))
+                or (_utils.is_body_mapping(extra_body) and extra_body.get('background'))
                 or self._get_continuation_info(messages, settings) is not None
             ):
                 yield None
@@ -778,9 +792,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """Turn off defaults that haven't been checked live on this provider.
 
         Azure clients and the gateway lose the Batch API and Responses WebSockets, and the gateway loses on-demand
-        compaction. Azure clients lose the text form of a cut-off reasoning item. Azure clients and every provider
-        class except `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the
-        provider class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
+        compaction. Azure clients lose the text form of a cut-off reasoning item, the resend after a refused
+        cut-off response, and the background-item expiry replay. Azure clients and every provider class except
+        `OpenAIProvider` and `BedrockMantleProvider` lose the native `ComputerTool`. The check is on the provider
+        class, so the gateway's OpenAI route and `OpenAIProvider(base_url=...)` keep the tool.
 
         `deprecation` is dropped for an Azure OpenAI client, as Azure retires models on its own schedule.
 
@@ -811,6 +826,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if is_azure_client:
             # Whether Azure rejects an unfinished reasoning item is unverified.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
+            # Whether Azure refuses to continue from a cut-off response is unverified.
+            profile = merge_profile(
+                profile, OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)
+            )
+            # Background retention is unverified on Azure.
+            profile = merge_profile(profile, OpenAIModelProfile(openai_responses_background_items_expire=False))
         if is_azure_client or not isinstance(self._provider, OpenAIProvider | BedrockMantleProvider):
             # Checked live only on OpenAI's API and Bedrock Mantle. Other providers get `ComputerUse`'s function
             # tool, even when the model's profile lists `ComputerTool` for its own provider's API (Claude's does).
@@ -961,6 +982,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # after the run stopped using it. The SDK's `compact` method has no `tools` argument.
         has_computer_call_output = any(item.get('type') == 'computer_call_output' for item in openai_messages)
         computer_tool_body = {'tools': [{'type': 'computer'}]} if has_computer_call_output else None
+        # The run's `extra_body` is left out: it's written for `/responses`, and this endpoint takes fewer parameters.
+        extra_headers, timeout = self._build_request_options(model_settings)
 
         try:
             with map_decode_errors(self.model_name):
@@ -969,7 +992,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     model=self.model_name,
                     instructions=instructions,
                     previous_response_id=previous_response_id or OMIT,
+                    extra_headers=extra_headers,
                     extra_body=computer_tool_body,
+                    timeout=timeout,
                 )
         except APIStatusError as e:  # pragma: lax no cover
             if model_response := check_azure_content_filter(e, self.client, self.system, self.model_name):
@@ -979,8 +1004,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             raise
         except APIConnectionError as e:  # pragma: lax no cover
             raise map_connection_error(e, self.model_name) from e
-        except HTTPStatusError as e:
-            # A status a retrying transport gave up on arrives as `httpx2.HTTPStatusError` instead. As on
+        except TRANSPORT_STATUS_ERRORS as e:
+            # A status a retrying transport gave up on arrives as the client's `HTTPStatusError` instead. As on
             # `responses.create`, it isn't checked for an Azure content filter: it stays a `ModelHTTPError`, so
             # fallback moves on to the next model, see https://github.com/pydantic/pydantic-ai/pull/11934.
             raise map_transport_status_error(e, self.model_name, self._provider.model_id_namespace) from e
@@ -1293,6 +1318,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             # Mark the response as a cancellable server-side background job (see
             # `cancel_suspended_response`), independent of the `continuation_delay` poll interval.
             provider_details['background'] = True
+            if response.completed_at:
+                # When the job completed, so replay can tell a stored response from one OpenAI
+                # has dropped (background responses are kept only briefly unless `store=true`).
+                provider_details['completed_at'] = number_to_datetime(response.completed_at)
 
         if response.moderation:
             provider_details['moderation'] = response.moderation.model_dump()
@@ -1367,7 +1396,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 case _ if timing := timing_part(item, self.system):
                     items.append(timing)
                 case responses.ResponseReasoningItem():
-                    items.extend(map_reasoning_item(item, self.system))
+                    items.extend(
+                        map_reasoning_item(
+                            item,
+                            self.system,
+                            keep_empty=bool(response.background)
+                            and self.profile.get('openai_responses_background_items_expire', False),
+                        )
+                    )
                 case responses.ResponseOutputMessage():
                     items.extend(self._map_output_message(item, model_settings))
                 case responses.ResponseFunctionToolCall():
@@ -1394,23 +1430,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     )
                     if call := map_computer_call(item, model_request_parameters, call_id, self.system):
                         items.append(call)
-                case responses.ResponseCustomToolCall():  # pragma: lax no cover
-                    # Support is being implemented in https://github.com/pydantic/pydantic-ai/pull/2572
-                    pass
-                case responses.response_output_item.LocalShellCall():  # pragma: lax no cover
-                    # Pydantic AI doesn't yet support the `codex-mini-latest` LocalShell built-in tool
-                    pass
                 case responses.ResponseFileSearchToolCall():
                     items.extend(map_file_search_tool_call(item, self.system))
                 case responses.response_output_item.McpCall():
                     items.extend(map_mcp_call(item, self.system))
                 case responses.response_output_item.McpListTools():
                     items.extend(map_mcp_list_tools(item, self.system))
-                case responses.response_output_item.McpApprovalRequest():  # pragma: no cover
-                    # Pydantic AI doesn't yet support McpApprovalRequest (explicit tool usage approval)
-                    pass
-                case _:  # pragma: lax no cover
-                    pass
+                case _:
+                    warnings.warn(
+                        f'Handling of this item type is not yet implemented. Please report on our GitHub: {item.type}',
+                        UserWarning,
+                    )
         return items
 
     def _map_output_message(
@@ -1592,6 +1622,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             streamed_response.provider_details = {**(streamed_response.provider_details or {}), 'background': True}
         return streamed_response
 
+    @staticmethod
+    def _has_response_compaction(messages: Sequence[ModelMessage]) -> bool:
+        """Whether the history holds a provider's compaction, which can retain leading items.
+
+        A request-side `CompactionPart` is a local summary, sent as user text.
+        """
+        return any(
+            isinstance(part, CompactionPart)
+            for message in messages
+            if isinstance(message, ModelResponse)
+            for part in message.parts
+        )
+
     def _effort_delta_request(
         self,
         messages: list[ModelRequest | ModelResponse],
@@ -1621,12 +1664,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 self._overrides_unified_effort(model_settings)
                 or model_settings.get('openai_truncation') == 'auto'
                 or model_settings.get('openai_context_management')
-                or any(
-                    isinstance(part, CompactionPart)
-                    for message in messages
-                    if isinstance(message, ModelResponse)
-                    for part in message.parts
-                )
+                or self._has_response_compaction(messages)
             )
         ):
             if baseline is not None and isinstance(model_request_parameters.thinking, str):
@@ -1640,6 +1678,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         model_settings: OpenAIResponsesModelSettings,
         model_request_parameters: ModelRequestParameters,
         profile: OpenAIModelProfile,
+        *,
+        skip_cut_off: bool = False,
     ) -> _ResponsesRequestParams:
         """Build typed request parameters shared by Responses API calls."""
         sends_effort_changes, effort_request_parameters = self._effort_delta_request(
@@ -1683,7 +1723,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             tool_choice = None
 
         previous_response_id, conversation_id, new_messages = await self._resolve_server_side_state(
-            model_settings, messages, chained_instructions=chained_instructions
+            model_settings, messages, chained_instructions=chained_instructions, skip_cut_off=skip_cut_off
         )
         server_computer_calls = self._server_stored_computer_calls(
             messages,
@@ -1878,7 +1918,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         On a model whose profile sends the instructions that keep the prefix stable as leading input messages, a request
         that starts the chain or resends the history sends them there, and a request that continues it leaves them out.
         Each response's history digest records them, so a request only continues while it would send the same ones.
-        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a compacted history,
+        Empty where they stay in the top-level field: see `_instructions_stay_top_level`, and a provider's compaction,
         whose compaction item keeps the window's leading system items.
         """
         profile = self.profile
@@ -1886,7 +1926,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_settings.get('openai_previous_response_id') != 'auto'
             or not profile.get('openai_responses_stable_instructions_as_input', False)
             or self._instructions_stay_top_level(profile.get('openai_system_prompt_role', None) or 'system', messages)
-            or any(isinstance(part, CompactionPart) for message in messages for part in message.parts)
+            or self._has_response_compaction(messages)
         ):
             return []
         stable, _ = split_stable_instructions(self._get_instruction_parts(messages, model_request_parameters) or [])
@@ -2063,9 +2103,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         create_params, model_settings = await self._prepare_responses_create(
             messages, model_settings, model_request_parameters
         )
-        extra_headers, timeout = self._build_request_options(model_settings)
-
         if (websocket_stream := self._websocket_stream) is not None:
+            _, timeout = self._build_request_options(model_settings)
             return await self._create_on_websocket(
                 websocket_stream,
                 create_params,
@@ -2079,7 +2118,50 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
         if model_settings.get('openai_transport') == 'websocket' and (span := current_model_request_span()) is not None:
             span.set_attribute(_RESPONSES_TRANSPORT_ATTRIBUTE, 'http')
-        with map_api_errors(self.model_name, self._provider.model_id_namespace), map_decode_errors(self.model_name):
+        try:
+            return await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
+        except ModelHTTPError as error:
+            # A 400 is the only status observed for a response the API won't continue from, see
+            # https://github.com/pydantic/pydantic-ai/issues/15816.
+            if (
+                error.status_code != 400
+                or not self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
+                or not self._continued_from_cut_off_response(messages, given_settings, create_params)
+            ):
+                raise
+            refusal = error
+        # One more request, continuing from no response the run was cut off from.
+        try:
+            create_params, model_settings = await self._prepare_responses_create(
+                messages, given_settings, model_request_parameters, skip_cut_off=True
+            )
+            resent = await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
+        except Exception:
+            # Broad, because the resend can fail where the refused request didn't, such as downloading an earlier file.
+            # The caller gets the refusal of the request they made, not the failure of this attempt to recover.
+            raise refusal
+        # An Azure content filter refusal comes back as a response rather than an exception.
+        if isinstance(resent, ModelResponse):
+            raise refusal
+        return resent
+
+    async def _create_over_http(
+        self,
+        create_params: _ResponsesCreateParams,
+        stream: bool,
+        model_settings: OpenAIResponsesModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent] | ModelResponse:
+        extra_headers, timeout = self._build_request_options(model_settings)
+        with (
+            map_api_errors(
+                self.model_name,
+                self._provider.model_id_namespace,
+                tool_defs=model_request_parameters.tool_defs,
+                url_derived_toolset_ids=model_request_parameters._telemetry_mcp_url_toolset_ids,  # pyright: ignore[reportPrivateUsage]
+            ),
+            map_decode_errors(self.model_name),
+        ):
             try:
                 return await with_max_retries(self.client, model_settings).responses.create(
                     **create_params,
@@ -2096,6 +2178,41 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 if model_response := check_azure_content_filter(e, self.client, self.system, self.model_name):
                     return model_response
                 raise
+
+    def _continued_from_cut_off_response(
+        self,
+        messages: Sequence[ModelMessage],
+        given_settings: OpenAIResponsesModelSettings,
+        create_params: _ResponsesCreateParams,
+    ) -> bool:
+        """Whether an `'auto'` request continued from a response the run was cut off from.
+
+        OpenAI may never have stored such a response, or have finished it with tool calls the history lacks, and
+        either way it rejects the request that continues from it
+        (https://github.com/pydantic/pydantic-ai/issues/15816). Whether it did can only be told from its answer, so
+        the request goes out as usual, and a rejected one is sent once more, continuing from no cut-off response. If
+        the resend is rejected too, the first rejection is raised. The guard is the request's shape, not the error's
+        wording, as for Anthropic's rejected container (`models/anthropic/_containers.py`).
+
+        The repeat applies only when the setting is `'auto'`: with a concrete ID, the rejection is raised, even when
+        the request continued from a response in the history.
+        """
+        previous_response_id = create_params.get('previous_response_id')
+        if given_settings.get('openai_previous_response_id') != 'auto' or not isinstance(previous_response_id, str):
+            return False
+        # An ID in `extra_body` replaces the chain's, so a resend would continue from it all the same.
+        extra_body = given_settings.get('extra_body')
+        if _utils.is_body_mapping(extra_body) and 'previous_response_id' in extra_body:
+            return False
+        # An `'auto'` request only names a response that's in the history.
+        response = next(
+            message
+            for message in reversed(messages)
+            if isinstance(message, ModelResponse)
+            and self.accepts_server_state(message)
+            and message.provider_response_id == previous_response_id
+        )
+        return self._run_was_cut_off(response)
 
     async def _create_on_websocket(
         self,
@@ -2140,7 +2257,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     ) -> dict[str, object]:
         body: dict[str, object] = dict(create_params)
         if (extra_body := model_settings.get('extra_body')) is not None:
-            if not _is_str_dict(extra_body):
+            if not _utils.is_body_mapping(extra_body):
                 raise UserError('Responses WebSocket `extra_body` must have string keys.')
             body.update(extra_body)
         if any(key in body for key in ('stream', 'stream_id', 'type')):
@@ -2231,8 +2348,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         messages: list[ModelRequest | ModelResponse],
         model_settings: OpenAIResponsesModelSettings,
         model_request_parameters: ModelRequestParameters,
+        *,
+        skip_cut_off: bool = False,
     ) -> tuple[_ResponsesCreateParams, OpenAIResponsesModelSettings]:
-        """Build the body arguments of a create call, and the settings that carry its request options."""
+        """Build the body arguments of a create call, and the settings that carry its request options.
+
+        `skip_cut_off` is set after the API refused to continue from a cut-off response: this request then names none.
+        """
         profile = self.profile
 
         include = self._build_include(model_settings)
@@ -2242,6 +2364,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_settings,
             model_request_parameters,
             profile,
+            skip_cut_off=skip_cut_off,
         )
         # These helpers mutate the settings they receive.
         model_settings = self._prepare_responses_settings(messages, OpenAIResponsesModelSettings(**model_settings))
@@ -2253,7 +2376,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # The SDK's Responses `PromptCacheOptions` has keys ours doesn't expose, so the TypedDicts aren't assignable.
         prompt_cache_options: ResponsesPromptCacheOptions | Omit = OMIT
         cache_options = model_settings.get('openai_prompt_cache_options')
-        comparison_response_id = self._prompt_cache_comparison_response_id(messages, model_settings)
+        comparison_response_id = self._prompt_cache_comparison_response_id(
+            messages, model_settings, skip_cut_off=skip_cut_off
+        )
         if cache_options is not None or comparison_response_id is not None:
             prompt_cache_options = (
                 # The SDK's `ttl` type only lists `'30m'`, but the Responses API also accepts `'12h'`.
@@ -2339,9 +2464,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         include: list[responses.ResponseIncludable] = []
         if profile.get('openai_supports_encrypted_reasoning_content', False) and not is_retrieve:
             # OpenAI rejects `reasoning.encrypted_content` on any retrieve of a background
-            # response ('Encrypted content cannot be requested for persisted responses'),
-            # so only request it on create. Nothing is lost: a retrieved background response
-            # never carries encrypted content, and continuation works via `previous_response_id`.
+            # response ('Encrypted content cannot be requested for persisted responses'), so
+            # only request it on create. A polled (non-streamed) retrieve never carries
+            # encrypted content, so its reasoning item is kept with its ID and sent back by ID
+            # (see `map_reasoning_item`) while the stored response is young; replay drops item
+            # IDs once it may be gone. A streamed retrieve does carry it, even when the stream
+            # was dropped and resumed (checked live, 2026-12-21).
             include.append('reasoning.encrypted_content')
         if model_settings.get('openai_include_code_execution_outputs'):
             include.append('code_interpreter_call.outputs')
@@ -2684,6 +2812,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         allow_no_new_messages: bool = False,
         websocket_mode: bool = False,
         chained_instructions: Sequence[str] = (),
+        skip_cut_off: bool = False,
     ) -> tuple[str | None, list[ModelMessage]]:
         # Resolve the effective `previous_response_id` and trim already-stored messages.
         #
@@ -2704,6 +2833,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             allow_no_new_messages=allow_no_new_messages,
             websocket_mode=websocket_mode,
             chained_instructions=chained_instructions,
+            skip_cut_off=skip_cut_off,
         )
         if auto_id is not None:
             return auto_id, trimmed
@@ -2712,7 +2842,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         return setting, messages
 
     def _prompt_cache_comparison_response_id(
-        self, messages: list[ModelRequest | ModelResponse], model_settings: OpenAIResponsesModelSettings
+        self,
+        messages: list[ModelRequest | ModelResponse],
+        model_settings: OpenAIResponsesModelSettings,
+        *,
+        skip_cut_off: bool = False,
     ) -> str | None:
         """The response to compare this request against for prompt cache diagnostics, if they should be requested.
 
@@ -2728,7 +2862,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         for message in reversed(messages):
             if isinstance(message, ModelResponse) and self._is_compaction_boundary(message):
                 return None
-            if isinstance(message, ModelResponse) and self.accepts_server_state(message):
+            if (
+                isinstance(message, ModelResponse)
+                and self.accepts_server_state(message)
+                and not (skip_cut_off and self._run_was_cut_off(message))
+            ):
                 return self._comparable_response_id(message, model_settings)
         return None
 
@@ -2796,6 +2934,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         allow_no_new_messages: bool = False,
         websocket_mode: bool = False,
         chained_instructions: Sequence[str] = (),
+        skip_cut_off: bool = False,
     ) -> tuple[str | None, list[ModelMessage], bool]:
         # Find the most recent `provider_response_id` from messages produced by this
         # provider, and return it along with the messages that came after it (which
@@ -2810,7 +2949,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if isinstance(m, ModelResponse) and self._is_compaction_boundary(m):
                 # Continue from the compaction item instead of restoring the older server-side context.
                 return None, messages, True
-            if isinstance(m, ModelResponse) and self.accepts_server_state(m):
+            if (
+                isinstance(m, ModelResponse)
+                and self.accepts_server_state(m)
+                # After a refusal, a cut-off response is sent as input, after an earlier response if there is one.
+                and not (skip_cut_off and self._run_was_cut_off(m))
+            ):
                 at_boundary = self._chain_break(
                     m, messages[:index], store, websocket_mode=websocket_mode, chained_instructions=chained_instructions
                 )
@@ -2823,6 +2967,21 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if previous_response_id and (allow_no_new_messages or trimmed_messages):
             return previous_response_id, list(reversed(trimmed_messages)), False
         return None, messages, False
+
+    @staticmethod
+    def _run_was_cut_off(response: ModelResponse) -> bool:
+        """Whether the run was cut off from `response`, by cancelling its stream or by an error in it.
+
+        Unlike `_stream_cut_off`, this leaves out an `'incomplete'` response, whose stream ended early without an
+        error. It also leaves out WebSocket and background responses, where a refusal is unverified.
+        """
+        details = response.provider_details or {}
+        return (
+            response.state == 'interrupted'
+            and response.finish_reason is None
+            and not details.get('background')
+            and details.get('transport') != 'websocket'
+        )
 
     def _chain_break(
         self,
@@ -2840,6 +2999,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # continuing would silently drop the change: resend everything instead.
         if not self._history_known_unchanged(response, prior_messages, chained_instructions):
             return True
+        # An expired background response's stored items may be gone, so chaining to it would fail
+        # the request the same way replaying its item IDs would; replay the history instead.
+        if self._is_expired_background_response(response):
+            return False
         # A response cached only on another socket, or one that's gone, means replaying the history.
         if not self._is_response_id_reachable(response, store, websocket_mode=websocket_mode):
             return False
@@ -2920,6 +3083,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         messages: list[ModelMessage],
         *,
         chained_instructions: Sequence[str],
+        skip_cut_off: bool = False,
     ) -> tuple[str | None, str | None, list[ModelMessage]]:
         previous_response_id_setting = model_settings.get('openai_previous_response_id')
         conversation_id_setting = model_settings.get('openai_conversation_id')
@@ -2941,6 +3105,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             store=self._resolve_store(model_settings),
             websocket_mode=model_settings.get('openai_transport') == 'websocket',
             chained_instructions=chained_instructions,
+            skip_cut_off=skip_cut_off,
         )
         return previous_response_id, None, messages
 
@@ -3064,6 +3229,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # across a second compaction in probing, so each freshly built window plants it explicitly.
         messages = self._trim_before_compaction(messages, standing_prompt_retained=standing_prompt_retained)
         messages = self._restore_response_scoped_tool_call_ids(messages, previous_response_id=previous_response_id)
+        # Already done by `Model.prepare_messages`, unless the request skipped it, as a resumed one does.
+        messages = self._without_carried_thinking(messages)
         profile = self.profile
         context = _ResponsesMapMessagesContext(
             messages=messages,
@@ -3235,6 +3402,43 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 if additional_tools['tools']:
                     context.openai_messages.append(additional_tools)
 
+    def _is_expired_background_response(self, message: ModelResponse) -> bool:
+        """Whether a background response's stored items may be gone, so it must replay without item IDs.
+
+        Only where `openai_responses_background_items_expire` is on, for this provider's
+        own background responses holding an empty reasoning item. OpenAI
+        [documents](https://developers.openai.com/api/docs/guides/your-data) roughly
+        10 minutes of storage for background responses unless `store=true` was set explicitly,
+        which the adapter leaves out by default and a saved history does not record, so the
+        cutoff is 5 minutes from `completed_at` either way. A response with a summary and no
+        empty item is untouched; its own after-expiry 404 is
+        https://github.com/pydantic/pydantic-ai/issues/19243.
+        """
+        if (
+            not self.profile.get('openai_responses_background_items_expire', False)
+            or message.provider_name != self.system
+        ):
+            return False
+        provider_details = message.provider_details or {}
+        if not provider_details.get('background'):
+            return False
+        if not any(is_empty_reasoning_part(part) for part in message.parts if isinstance(part, ThinkingPart)):
+            return False
+        completed: datetime | None = None
+        raw_completed_at = provider_details.get('completed_at')
+        if isinstance(raw_completed_at, datetime):
+            completed = raw_completed_at
+        elif isinstance(raw_completed_at, str):
+            try:
+                completed = datetime.fromisoformat(raw_completed_at)
+            except ValueError:
+                pass
+        if completed is not None and completed.tzinfo is None:
+            # A naive value (from a store that drops timezones) counts as missing, so the response is
+            # treated as past the limit rather than crashing the request.
+            completed = None
+        return completed is None or _now_utc() - completed >= timedelta(minutes=5)
+
     def _map_model_response(
         self, message_index: int, message: ModelResponse, context: _ResponsesMapMessagesContext
     ) -> None:
@@ -3257,11 +3461,17 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 for part in thinking_parts
                 if part.id and (part.signature or (part.provider_details or {}).get('raw_content'))
             }
+        same_endpoint = self._same_endpoint(message)
         response_context = _ResponsesMapModelResponseContext(
             message=message,
-            same_endpoint=self._same_endpoint(message),
+            same_endpoint=same_endpoint,
             response_start=len(context.openai_messages),
             unresolvable_reasoning_ids=unresolvable_reasoning_ids,
+            expired_background_reasoning=self._is_expired_background_response(message) and same_endpoint,
+            background_reasoning_by_id=bool(
+                self.profile.get('openai_responses_background_items_expire', False)
+                and provider_details.get('background')
+            ),
         )
         response_parts: Sequence[ModelResponsePart] = message.parts
         if not self.profile.get('openai_responses_supports_interleaved_function_calls', True):
@@ -3328,6 +3538,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return break_special_tokens(text)
         return text
 
+    def _owns_native_tool_part(self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart) -> bool:
+        # A part whose server-side items this endpoint can look up, which `_map_response_part` sends back by their IDs
+        # or leaves out on purpose, as it does without item IDs or for an image generated in an unstored response.
+        return self._from_same_provider(response, part, same_endpoint=self._same_endpoint(response))
+
+    def _replays_native_tool_part(
+        self, response: ModelResponse, part: NativeToolCallPart | NativeToolReturnPart
+    ) -> bool:
+        # Asked only for a part this model doesn't own, whose server-side items this endpoint can't look up: it goes
+        # back where its state travels inline, as a web search with its results or a call a subclass replays itself,
+        # and a result goes back with its call. A subclass's replay that sends nothing for the call doesn't count.
+        if isinstance(part, NativeToolReturnPart):
+            return any(
+                isinstance(call, NativeToolCallPart)
+                and call.tool_call_id == part.tool_call_id
+                and self._replays_native_tool_part(response, call)
+                for call in response.parts
+            )
+        return bool(self._map_native_tool_call_replay(part, response)) or bool(
+            self._web_search_results_sent_back(part, response, from_same_provider=False)
+        )
+
     def _map_response_part(
         self,
         item: ModelResponsePart,
@@ -3351,7 +3583,9 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # are sent at all. Hosted tool-search items carry their state inline, so
         # they replay on `from_same_provider` alone and this flag only strips their
         # IDs (see the `openai_send_reasoning_ids` docstring).
-        should_send_item_id = context.send_item_ids and from_same_provider
+        should_send_item_id = (
+            context.send_item_ids and from_same_provider and not response_context.expired_background_reasoning
+        )
 
         match item:
             case TextPart():
@@ -3594,8 +3828,30 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         elif results := self._web_search_results_sent_back(
             item, response_context.message, from_same_provider=from_same_provider
         ):
+            # Recorded results win over every other replay form, expired or not: they go back
+            # as a function call and its output whenever they were recorded.
             self._map_web_search_with_results(item, results, response_context, context)
-        elif should_send_item_id:  # pragma: no branch
+        elif (
+            context.send_item_ids
+            and response_context.expired_background_reasoning
+            and item.tool_name == WebSearchTool.kind
+            and item.tool_call_id
+            and (args := item.args_as_dict())
+        ):
+            self._map_expired_web_search_call(item, args, response_context, context)
+        elif (
+            context.send_item_ids
+            and response_context.expired_background_reasoning
+            and item.tool_name == CodeExecutionTool.kind
+            and item.tool_call_id
+            and (args := item.args_as_dict())
+            and (code := args.get('code'))
+        ):
+            # An expired background response: a `code_interpreter_call` refuses to replay without
+            # its ID, so send it as a function call and its output instead (live, 2026-12-21,
+            # gpt-5.6-luna and gpt-6.2-sol).
+            self._map_code_execution_as_function_call(item, code, response_context, context)
+        elif should_send_item_id:
             self._map_stateful_native_tool_call(item, response_context, context)
 
     def _map_web_search_with_results(
@@ -3618,6 +3874,53 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         ]
         # The return part's status doesn't belong to an earlier call replayed by its ID.
         response_context.web_search_item = None
+
+    def _map_expired_web_search_call(
+        self,
+        item: NativeToolCallPart,
+        args: dict[str, Any],
+        response_context: _ResponsesMapModelResponseContext,
+        context: _ResponsesMapMessagesContext,
+    ) -> None:
+        """Replay an expired background web search as a bare `web_search_call`, without its ID.
+
+        A `web_search_call` without its ID is accepted and the model still sees the call,
+        where an ID OpenAI no longer knows would 404 (live, 2026-12-21, gpt-5.6-luna and
+        gpt-6.2-sol). A recorded status outside the web search statuses is not sent, so the
+        replay keeps the mapped default.
+        """
+        web_search_item = map_web_search_call_for_replay(item, args)
+        web_search_item.pop('id', None)
+        if (
+            recorded_status := recorded_native_status(native_tool_return_part(item, response_context.message))
+        ) in _WEB_SEARCH_STATUSES:
+            web_search_item['status'] = recorded_status
+        context.openai_messages.append(web_search_item)
+
+    def _map_code_execution_as_function_call(
+        self,
+        item: NativeToolCallPart,
+        code: object,
+        response_context: _ResponsesMapModelResponseContext,
+        context: _ResponsesMapMessagesContext,
+    ) -> None:
+        """Replay a code interpreter call as a function call and its output, without its item ID.
+
+        The pattern `_map_web_search_with_results` uses for web search: an expired background
+        response's `code_interpreter_call` cannot replay by ID once OpenAI has dropped it, and
+        the API refuses one sent without an ID (live, 2026-12-21, gpt-5.6-luna and
+        gpt-6.2-sol), so the code travels as function arguments and the call's status as its
+        result. The recorded output is not sent: OpenAI sends `outputs: None` for the call
+        itself, and sending the output would be new behavior needing its own handling.
+        """
+        call = ToolCallPart(tool_name=item.tool_name, args={'code': code}, tool_call_id=item.tool_call_id)
+        return_part = native_tool_return_part(item, response_context.message)
+        status = recorded_native_status(return_part) or 'completed'
+        output = to_json({'status': status}).decode()
+        context.openai_messages += [
+            self._map_function_call(call, item.tool_call_id, None, context, should_send_item_id=False),
+            FunctionCallOutput(type='function_call_output', call_id=item.tool_call_id, output=output),
+        ]
 
     def _map_stateful_native_tool_call(
         self,
@@ -3729,7 +4032,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             if should_send_item_id and isinstance(output_id, str):
                 tool_search_output['id'] = output_id
             context.openai_messages.append(tool_search_output)
-        elif should_send_item_id:  # pragma: no branch
+        elif should_send_item_id:
             status = item.content.get('status') if _is_str_dict(item.content) else None
             kind_to_item = {
                 CodeExecutionTool.kind: response_context.code_interpreter_item,
@@ -3806,7 +4109,16 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     ) -> None:
         reasoning_item = response_context.reasoning_item
         if (reasoning_item is None or response_context.reasoning_item_id != item_id) and (
-            signature or item.content or raw_content
+            signature
+            or item.content
+            or raw_content
+            # An empty reasoning item from a background response has no summary or encrypted
+            # content to send, but OpenAI requires it by ID before the items that followed it
+            # while the stored response exists
+            # (https://github.com/pydantic/pydantic-ai/issues/15815). The caller only reaches
+            # here for such a part when item IDs are being sent, which an expired background
+            # response (see `_is_expired_background_response`) turns off.
+            or (response_context.background_reasoning_by_id and is_empty_reasoning_part(item))
         ):  # pragma: no branch
             # The SDK types `id` as required, but the API accepts a reasoning item without one: it's left out below
             # for a part from another provider or endpoint.
@@ -4098,6 +4410,12 @@ class _ResponsesMapModelResponseContext:
     file_search_item: responses.ResponseFileSearchToolCallParam | None = None
     code_interpreter_item: responses.ResponseCodeInterpreterToolCallParam | None = None
     carried_thinkings: list[str] = field(default_factory=list[str])
+    expired_background_reasoning: bool = False
+    """Whether this is an old OpenAI background response whose stored items may be gone, so it
+    replays without item IDs and without its empty reasoning item (see `_is_expired_background_response`)."""
+    background_reasoning_by_id: bool = False
+    """Whether this is a background response under the expire flag, so its empty reasoning item goes
+    back by ID while the stored response exists."""
 
 
 def group_settled_portable_function_calls(

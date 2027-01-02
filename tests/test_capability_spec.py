@@ -45,6 +45,7 @@ from pydantic_ai.capabilities import (
     Capability,
     Citations,
     CompactionThreshold,
+    Egress,
     FileUnderstanding,
     ImageGeneration,
     IncludeToolReturnSchemas,
@@ -159,6 +160,7 @@ def test_capability_types() -> None:
             'Citations': Citations,
             'CompactionThreshold': CompactionThreshold,
             'RaiseContentFilterError': RaiseContentFilterError,
+            'Egress': Egress,
             'FileUnderstanding': FileUnderstanding,
             'ImageGeneration': ImageGeneration,
             'IncludeToolReturnSchemas': IncludeToolReturnSchemas,
@@ -405,6 +407,16 @@ def test_agent_from_spec_direct_image_generation():
     assert cap.get_toolset() is not None
 
 
+def test_image_generation_from_spec_takes_dimensions_as_a_list():
+    """Called directly rather than through a spec, which validates `dimensions` into a tuple, it takes a list too."""
+    cap = ImageGeneration[None].from_spec(
+        native=False,
+        fallback_image_model='openai:gpt-image-1.5',
+        dimensions=[1280, 720],  # pyright: ignore[reportArgumentType]
+    )
+    assert cap.dimensions == (1280, 720)
+
+
 def test_agent_from_spec_rejects_invalid_image_dimensions_length():
     with pytest.raises(ValueError, match='`dimensions` must contain exactly two integers'):
         Agent.from_spec(
@@ -507,6 +519,13 @@ def test_agent_from_spec_mcp():
     assert cap.description == 'Search MCP server.'
     assert cap.include_instructions is False
     assert cap.defer_loading is True
+
+
+@pytest.mark.parametrize('url', ['./server.py', 'server.js', '/opt/mcp/server', 'server'])
+def test_agent_from_spec_mcp_url_must_be_http_url(url: str):
+    """A spec's `MCP` `url` that isn't an `http(s)://` URL is refused, as a string `local=` is, so it can't start a local server."""
+    with pytest.raises(ValueError, match=rf"MCP\(url='{re.escape(url)}'\) must be an `http\(s\)://` URL"):
+        Agent.from_spec({'model': 'test', 'capabilities': [{'MCP': {'url': url}}]})
 
 
 def test_agent_from_spec_unknown_capability():
@@ -1255,7 +1274,7 @@ def test_spec_provider_names() -> None:
     all_classes: set[type[Provider[Any]]] = set()
     # The embedding and voice providers are left out on purpose, since a spec's model is a chat model; their modules
     # aren't imported, as their SDKs take seconds to import.
-    non_chat_modules = {'elevenlabs', 'sentence_transformers', 'voyageai'}
+    non_chat_modules = {'deepgram', 'elevenlabs', 'fishaudio', 'sentence_transformers', 'voyageai'}
     for module_info in pkgutil.iter_modules(pydantic_ai.providers.__path__):
         if module_info.name.startswith('_') or module_info.name in non_chat_modules:
             continue
@@ -1270,10 +1289,12 @@ def test_spec_provider_names() -> None:
         all_classes.update(
             cls for cls in provider_classes if cls.__module__ == module.__name__ and not inspect.isabstract(cls)
         )
-    # Left out on purpose: a provider a spec can't configure and a deprecated one.
+    # Left out on purpose: a provider a spec can't configure, a deprecated one, and the one that runs the user's own
+    # Claude Code login, which is for the user's own code rather than a shareable spec.
     # Those whose optional dependencies aren't installed aren't found at all.
     left_out = {cls.__name__ for cls in all_classes - resolved}
-    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider'}
+    claude_agent = {'ClaudeAgentProvider'} if _package_installed('claude_agent_sdk') else set[str]()
+    assert left_out == {'GitHubProvider', 'OpenAIChatGPTProvider', 'OpenAIDecisionsProvider', *claude_agent}
 
 
 @pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
@@ -1515,8 +1536,8 @@ def test_model_json_schema_with_capabilities():
                                 {
                                     'enum': [
                                         'claude-fable-5-2',
-                                        'claude-opus-5-5',
-                                        'claude-sonnet-5-5',
+                                        'claude-opus-5-6',
+                                        'claude-sonnet-5-6',
                                         'claude-haiku-5-5',
                                         'claude-opus-4-8',
                                         'claude-sonnet-4-6',
@@ -1794,8 +1815,10 @@ def test_model_json_schema_with_capabilities():
                         'anthropic:claude-haiku-5-5',
                         'anthropic:claude-opus-4-8',
                         'anthropic:claude-opus-5-5',
+                        'anthropic:claude-opus-5-6',
                         'anthropic:claude-sonnet-4-6',
                         'anthropic:claude-sonnet-5-5',
+                        'anthropic:claude-sonnet-5-6',
                         'bedrock-mantle:openai.gpt-5.6-luna',
                         'bedrock-mantle:openai.gpt-5.6-sol',
                         'bedrock-mantle:openai.gpt-5.6-terra',
@@ -1813,8 +1836,10 @@ def test_model_json_schema_with_capabilities():
                         'bedrock:global.anthropic.claude-haiku-5-5',
                         'bedrock:global.anthropic.claude-opus-4-8',
                         'bedrock:global.anthropic.claude-opus-5-5',
+                        'bedrock:global.anthropic.claude-opus-5-6',
                         'bedrock:global.anthropic.claude-sonnet-4-6',
                         'bedrock:global.anthropic.claude-sonnet-5-5',
+                        'bedrock:global.anthropic.claude-sonnet-5-6',
                         'bedrock:global.moonshotai.kimi-k3',
                         'bedrock:global.moonshotai.kimi-k3.1',
                         'bedrock:global.openai.gpt-5.6-luna',
@@ -1826,6 +1851,7 @@ def test_model_json_schema_with_capabilities():
                         'bedrock:global.openai.gpt-6.1-terra',
                         'bedrock:global.openai.gpt-6.2-astra',
                         'bedrock:global.openai.gpt-6.2-sol',
+                        'bedrock:global.openai.gpt-6.3-astra',
                         'bedrock:global.xai.grok-4.7',
                         'bedrock:global.zai.glm-5.3',
                         'bedrock:google.gemma-3-27b-it',
@@ -1882,8 +1908,10 @@ def test_model_json_schema_with_capabilities():
                         'gateway/anthropic:claude-haiku-5-5',
                         'gateway/anthropic:claude-opus-4-8',
                         'gateway/anthropic:claude-opus-5-5',
+                        'gateway/anthropic:claude-opus-5-6',
                         'gateway/anthropic:claude-sonnet-4-6',
                         'gateway/anthropic:claude-sonnet-5-5',
+                        'gateway/anthropic:claude-sonnet-5-6',
                         'gateway/bedrock:deepseek.v3.2',
                         'gateway/bedrock:global.amazon.ergo-1.0',
                         'gateway/bedrock:global.amazon.nova-2-lite-v1:0',
@@ -1892,8 +1920,10 @@ def test_model_json_schema_with_capabilities():
                         'gateway/bedrock:global.anthropic.claude-haiku-5-5',
                         'gateway/bedrock:global.anthropic.claude-opus-4-8',
                         'gateway/bedrock:global.anthropic.claude-opus-5-5',
+                        'gateway/bedrock:global.anthropic.claude-opus-5-6',
                         'gateway/bedrock:global.anthropic.claude-sonnet-4-6',
                         'gateway/bedrock:global.anthropic.claude-sonnet-5-5',
+                        'gateway/bedrock:global.anthropic.claude-sonnet-5-6',
                         'gateway/bedrock:global.moonshotai.kimi-k3',
                         'gateway/bedrock:global.moonshotai.kimi-k3.1',
                         'gateway/bedrock:global.openai.gpt-5.6-luna',
@@ -1905,6 +1935,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/bedrock:global.openai.gpt-6.1-terra',
                         'gateway/bedrock:global.openai.gpt-6.2-astra',
                         'gateway/bedrock:global.openai.gpt-6.2-sol',
+                        'gateway/bedrock:global.openai.gpt-6.3-astra',
                         'gateway/bedrock:global.xai.grok-4.7',
                         'gateway/bedrock:google.gemma-3-27b-it',
                         'gateway/bedrock:minimax.minimax-m2.5',
@@ -1937,6 +1968,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google-cloud:gemini-4-carbon',
                         'gateway/google-cloud:gemini-4-hydrogen',
                         'gateway/google-cloud:gemini-4-neon',
+                        'gateway/google-cloud:gemini-helium',
                         'gateway/google-cloud:gemini-nano-banana-2.1',
                         'gateway/google-cloud:gemini-nano-banana-3',
                         'gateway/google:gemini-3-pro-image',
@@ -1950,6 +1982,7 @@ def test_model_json_schema_with_capabilities():
                         'gateway/google:gemini-4-carbon',
                         'gateway/google:gemini-4-hydrogen',
                         'gateway/google:gemini-4-neon',
+                        'gateway/google:gemini-helium',
                         'gateway/google:gemini-nano-banana-2.1',
                         'gateway/google:gemini-nano-banana-3',
                         'gateway/groq:openai/gpt-oss-120b',
@@ -1976,9 +2009,11 @@ def test_model_json_schema_with_capabilities():
                         'google-cloud:gemini-4-carbon',
                         'google-cloud:gemini-4-hydrogen',
                         'google-cloud:gemini-4-neon',
+                        'google-cloud:gemini-helium',
                         'google-cloud:gemini-nano-banana-2.1',
                         'google-cloud:gemini-nano-banana-3',
                         'google-decisions:gemini-decision-1',
+                        'google-decisions:gemini-decision-2',
                         'google-interactions:gemini-3-pro-image',
                         'google-interactions:gemini-3.1-flash-image',
                         'google-interactions:gemini-3.1-flash-lite',
@@ -1990,6 +2025,7 @@ def test_model_json_schema_with_capabilities():
                         'google-interactions:gemini-4-carbon',
                         'google-interactions:gemini-4-hydrogen',
                         'google-interactions:gemini-4-neon',
+                        'google-interactions:gemini-helium',
                         'google-interactions:gemini-nano-banana-2.1',
                         'google-interactions:gemini-nano-banana-3',
                         'google:gemini-3-pro-image',
@@ -2003,6 +2039,7 @@ def test_model_json_schema_with_capabilities():
                         'google:gemini-4-carbon',
                         'google:gemini-4-hydrogen',
                         'google:gemini-4-neon',
+                        'google:gemini-helium',
                         'google:gemini-nano-banana-2.1',
                         'google:gemini-nano-banana-3',
                         'groq:openai/gpt-oss-120b',
@@ -2067,6 +2104,15 @@ def test_model_json_schema_with_capabilities():
                         'openai:gpt-6.2-astra',
                         'openai:gpt-6.2-sol',
                         'openai:gpt-6.3-astra',
+                        'sarvam:deepseekv4.1-flash-1017',
+                        'sarvam:deepseekv4.1-flash-1017-interactive',
+                        'sarvam:deepseekv4.1-flash-1214',
+                        'sarvam:gemma4',
+                        'sarvam:glm5.3',
+                        'sarvam:glm5.3-flash',
+                        'sarvam:qwen38-27b',
+                        'sarvam:sarvam-105b',
+                        'sarvam:sarvam-105b-conversations',
                         'snowflake:claude-haiku-4-5',
                         'snowflake:claude-opus-4-8',
                         'snowflake:claude-opus-5-5',
@@ -2135,6 +2181,12 @@ def test_model_json_schema_with_capabilities():
                     },
                     'required': ['id', 'url'],
                     'title': 'MCPServerTool',
+                    'type': 'object',
+                },
+                'MCPSkillsOptions': {
+                    'additionalProperties': False,
+                    'properties': {'allow_dynamic': {'title': 'Allow Dynamic', 'type': 'boolean'}},
+                    'title': 'MCPSkillsOptions',
                     'type': 'object',
                 },
                 'MemoryTool': {
@@ -2529,6 +2581,13 @@ def test_model_json_schema_with_capabilities():
                     'title': 'XaiFileSearchToolSettings',
                     'type': 'object',
                 },
+                'short_spec_Egress': {
+                    'additionalProperties': False,
+                    'properties': {'Egress': {'title': 'Egress', 'type': 'string'}},
+                    'required': ['Egress'],
+                    'title': 'short_spec_Egress',
+                    'type': 'object',
+                },
                 'short_spec_FileUnderstanding': {
                     'additionalProperties': False,
                     'properties': {
@@ -2744,6 +2803,13 @@ def test_model_json_schema_with_capabilities():
                     'properties': {'CompactionThreshold': {'$ref': '#/$defs/spec_params_CompactionThreshold'}},
                     'required': ['CompactionThreshold'],
                     'title': 'spec_CompactionThreshold',
+                    'type': 'object',
+                },
+                'spec_Egress': {
+                    'additionalProperties': False,
+                    'properties': {'Egress': {'$ref': '#/$defs/spec_params_Egress'}},
+                    'required': ['Egress'],
+                    'title': 'spec_Egress',
                     'type': 'object',
                 },
                 'spec_Citations': {
@@ -3059,6 +3125,21 @@ def test_model_json_schema_with_capabilities():
                     'title': 'spec_params_CompactionThreshold',
                     'type': 'object',
                 },
+                'spec_params_Egress': {
+                    'additionalProperties': False,
+                    'properties': {
+                        'proxy': {'title': 'Proxy', 'type': 'string'},
+                        'headers': {
+                            'anyOf': [{'additionalProperties': {'type': 'string'}, 'type': 'object'}, {'type': 'null'}],
+                            'title': 'Headers',
+                        },
+                        'verify': {'anyOf': [{'type': 'string'}, {'type': 'boolean'}], 'title': 'Verify'},
+                        'id': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Id'},
+                    },
+                    'required': ['proxy'],
+                    'title': 'spec_params_Egress',
+                    'type': 'object',
+                },
                 'spec_params_Citations': {
                     'additionalProperties': False,
                     'properties': {
@@ -3083,6 +3164,7 @@ def test_model_json_schema_with_capabilities():
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'replace_existing': {'title': 'Replace Existing', 'type': 'boolean'},
+                        'forward_foreign_prompts': {'title': 'Forward Foreign Prompts', 'type': 'boolean'},
                     },
                     'title': 'spec_params_ReinjectSystemPrompt',
                     'type': 'object',
@@ -3122,7 +3204,16 @@ def test_model_json_schema_with_capabilities():
                             'title': 'Working Dir',
                         },
                         'read_only': {'title': 'Read Only', 'type': 'boolean'},
-                        'authority': {'enum': ['operator', 'user', 'none'], 'title': 'Authority', 'type': 'string'},
+                        'authority': {
+                            'anyOf': [
+                                {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                {
+                                    'additionalProperties': {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                    'type': 'object',
+                                },
+                            ],
+                            'title': 'Authority',
+                        },
                         'path_authority': {
                             'anyOf': [
                                 {
@@ -3453,6 +3544,10 @@ def test_model_json_schema_with_capabilities():
                         },
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'include_instructions': {'title': 'Include Instructions', 'type': 'boolean'},
+                        'include_skills': {
+                            'anyOf': [{'type': 'boolean'}, {'$ref': '#/$defs/MCPSkillsOptions'}],
+                            'title': 'Include Skills',
+                        },
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                     },
                     'required': ['url'],
@@ -3545,6 +3640,8 @@ def test_model_json_schema_with_capabilities():
                                 {'$ref': '#/$defs/spec_CompactionThreshold'},
                                 {'const': 'RaiseContentFilterError', 'type': 'string'},
                                 {'$ref': '#/$defs/spec_RaiseContentFilterError'},
+                                {'$ref': '#/$defs/short_spec_Egress'},
+                                {'$ref': '#/$defs/spec_Egress'},
                                 {'$ref': '#/$defs/short_spec_FileUnderstanding'},
                                 {'$ref': '#/$defs/spec_FileUnderstanding'},
                                 {'const': 'ImageGeneration', 'type': 'string'},
@@ -3706,7 +3803,16 @@ def test_model_json_schema_with_capabilities():
                         'description': {'anyOf': [{'type': 'string'}, {'type': 'null'}], 'title': 'Description'},
                         'defer_loading': {'title': 'Defer Loading', 'type': 'boolean'},
                         'read_only': {'title': 'Read Only', 'type': 'boolean'},
-                        'authority': {'enum': ['operator', 'user', 'none'], 'title': 'Authority', 'type': 'string'},
+                        'authority': {
+                            'anyOf': [
+                                {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                {
+                                    'additionalProperties': {'enum': ['operator', 'user', 'none'], 'type': 'string'},
+                                    'type': 'object',
+                                },
+                            ],
+                            'title': 'Authority',
+                        },
                         'path_authority': {
                             'anyOf': [
                                 {
@@ -3838,6 +3944,8 @@ def test_model_json_schema_with_capabilities():
                             {'$ref': '#/$defs/spec_CompactionThreshold'},
                             {'const': 'RaiseContentFilterError', 'type': 'string'},
                             {'$ref': '#/$defs/spec_RaiseContentFilterError'},
+                            {'$ref': '#/$defs/short_spec_Egress'},
+                            {'$ref': '#/$defs/spec_Egress'},
                             {'$ref': '#/$defs/short_spec_FileUnderstanding'},
                             {'$ref': '#/$defs/spec_FileUnderstanding'},
                             {'const': 'ImageGeneration', 'type': 'string'},
@@ -4614,7 +4722,8 @@ def test_web_search_duckduckgo_raises_without_extra(monkeypatch: pytest.MonkeyPa
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.common_tools.duckduckgo':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[duckduckgo\]'):
@@ -4630,7 +4739,8 @@ def test_web_fetch_local_true_raises_without_extra(monkeypatch: pytest.MonkeyPat
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.common_tools.web_fetch':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[web-fetch\]'):
@@ -4670,7 +4780,8 @@ def test_mcp_default_raises_user_error_when_mcp_extra_missing(monkeypatch: pytes
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.mcp':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[mcp\]'):
@@ -4695,7 +4806,8 @@ def test_mcp_local_true_raises_user_error_when_mcp_extra_missing(monkeypatch: py
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.mcp':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[mcp\]'):
@@ -4711,7 +4823,8 @@ def test_mcp_local_string_raises_user_error_when_mcp_extra_missing(monkeypatch: 
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.mcp':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[mcp\]'):
@@ -4732,7 +4845,8 @@ def test_mcp_native_default_raises_user_error_when_mcp_extra_missing(monkeypatch
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.mcp':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[mcp\]'):
@@ -4959,7 +5073,8 @@ def test_websearch_duckduckgo_missing_install_hint(monkeypatch: pytest.MonkeyPat
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.common_tools.duckduckgo':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[duckduckgo\]'):
@@ -4981,7 +5096,8 @@ def test_webfetch_local_true_install_hint(monkeypatch: pytest.MonkeyPatch):
     def mock_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if name == 'pydantic_ai.common_tools.web_fetch':
             raise ImportError('mocked')
-        return original_import(name, *args, **kwargs)
+        else:  # pragma: lax no cover
+            return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, '__import__', mock_import)
     with pytest.raises(UserError, match=r'pydantic-ai-slim\[web-fetch\]'):

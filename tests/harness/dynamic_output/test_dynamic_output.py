@@ -40,8 +40,10 @@ from pydantic_ai.workspaces import (
     WorkspaceRef,
 )
 from pydantic_ai_harness import DynamicOutput, GuardrailResult, ToolGuardrail
+from pydantic_ai_harness.bubblewrap_sandbox import BubblewrappedWorkspace, BubblewrapWorkspace
 from pydantic_ai_harness.dynamic_output import OutputModelError, OutputModelStore
 from tests.conftest import try_import
+from tests.durable_exec.test_durable_unit_side_effects import JournalDurability
 
 with try_import() as imports_successful:
     import datamodel_code_generator
@@ -1450,6 +1452,21 @@ class TestDynamicOutput:
         with pytest.raises(UserError, match='imports generated and hand-edited Python modules'):
             await agent.run('go', workspace=backends[workspace_kind])
 
+    @pytest.mark.parametrize('via', ['run', 'capability'])
+    async def test_refuses_a_bubblewrapped_local_workspace(self, tmp_path: Path, via: str) -> None:
+        # It reports the local backend's ref, but the authored modules would be imported outside `bwrap`.
+        workspace: Workspace | None = None
+        if via == 'run':
+            agent = Agent(TestModel(), capabilities=[DynamicOutput(tmp_path / 'models')])
+            workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+        else:
+            agent = Agent(
+                TestModel(),
+                capabilities=[BubblewrappedWorkspace(LocalWorkspace(tmp_path)), DynamicOutput(tmp_path / 'models')],
+            )
+        with pytest.raises(UserError, match='imports generated and hand-edited Python modules'):
+            await agent.run('go', workspace=workspace)
+
     @pytest.mark.parametrize('authority', ['user', 'none'])
     async def test_refuses_directory_below_operator_authority(self, tmp_path: Path, authority: Authority) -> None:
         agent = Agent(
@@ -1459,13 +1476,15 @@ class TestDynamicOutput:
         with pytest.raises(UserError, match=f"has `'{authority}'` authority"):
             await agent.run('go')
 
-    async def test_refuses_symlink_to_lower_authority_and_allows_explicit_path_authority(self, tmp_path: Path) -> None:
+    async def test_refuses_symlink_to_lower_authority_and_allows_an_explicit_authority_mapping(
+        self, tmp_path: Path
+    ) -> None:
         (tmp_path / 'vendor').mkdir()
         (tmp_path / 'models').symlink_to(tmp_path / 'vendor')
         refused = Agent(
             TestModel(),
             capabilities=[
-                LocalWorkspace(tmp_path, path_authority={'vendor': 'none'}),
+                LocalWorkspace(tmp_path, authority={'vendor': 'none'}),
                 DynamicOutput(tmp_path / 'models'),
             ],
         )
@@ -1476,7 +1495,7 @@ class TestDynamicOutput:
         allowed = Agent(
             TestModel(call_tools=[]),
             capabilities=[
-                LocalWorkspace(tmp_path, authority='none', path_authority={'trusted_models': 'operator'}),
+                LocalWorkspace(tmp_path, authority={'.': 'none', 'trusted_models': 'operator'}),
                 DynamicOutput(allowed_dir),
             ],
         )
@@ -1499,7 +1518,7 @@ class TestDynamicOutput:
         loaded = await cap.active_output_type(LocalWorkspaceBackend(tmp_path))
         assert loaded is not None and loaded.__name__ == 'Grading'
 
-    async def test_module_level_path_authority_and_symlink_refused_before_import(self, tmp_path: Path) -> None:
+    async def test_module_level_authority_and_symlink_refused_before_import(self, tmp_path: Path) -> None:
         store_dir = tmp_path / 'models'
         await anyio.to_thread.run_sync(OutputModelStore(store_dir).author, 'Grading', _GRADING_SCHEMA)
         pwned = tmp_path / 'pwned.txt'
@@ -1519,8 +1538,7 @@ class TestDynamicOutput:
         # Lower authority on the specific .py file while directory itself stays 'operator'.
         file_denied = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'models/grading.v1.py': 'none'},
+            authority={'models/grading.v1.py': 'none'},
         )
         cap = DynamicOutput[object](directory=store_dir)
         with pytest.raises(UserError, match="has `'none'` authority"):
@@ -1530,7 +1548,7 @@ class TestDynamicOutput:
         agent_denied = Agent(
             TestModel(),
             capabilities=[
-                LocalWorkspace(tmp_path, authority='operator', path_authority={'models/grading.v1.py': 'none'}),
+                LocalWorkspace(tmp_path, authority={'models/grading.v1.py': 'none'}),
                 cap,
             ],
             output_type=cap.placeholder_output_type(),
@@ -1549,8 +1567,7 @@ class TestDynamicOutput:
 
         symlink_denied = AuthorityWorkspace(
             Workspace(LocalWorkspaceBackend(tmp_path)),
-            authority='operator',
-            path_authority={'untrusted': 'none'},
+            authority={'untrusted': 'none'},
         )
         with pytest.raises(UserError, match="has `'none'` authority"):
             await cap.active_output_type(symlink_denied)
@@ -1922,3 +1939,56 @@ class TestDynamicOutput:
         ]
         expected_content = replacement.return_value if isinstance(replacement, ToolReturn) else replacement
         assert returns == [expected_content]
+
+    @pytest.mark.moves_cache_prefix(reason=_MOVES_PREFIX)
+    async def test_pinned_schema_survives_a_durable_recovery(self, tmp_path: Path) -> None:
+        """A recovery replays the journaled author call, and the hook pins its schema again from the recorded result.
+
+        The schema is deactivated on disk before the run recovers, so the output tool the recovered run still offers
+        comes from the record the replayed hook pinned to the run, not from `manifest.json`.
+        """
+        store_dir = tmp_path / 'models'
+        journal: dict[tuple[str, int], object] = {}
+        seen_output_tools: list[list[str]] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            seen_output_tools.append([t.name for t in info.output_tools])
+            if sum(isinstance(m, ModelResponse) for m in messages) == 0:
+                return ModelResponse(
+                    parts=[ToolCallPart('author_output_schema', {'name': 'Grading', 'json_schema': _GRADING_SCHEMA})]
+                )
+            return ModelResponse(parts=[ToolCallPart('final_result', {'student_name': 'Alice', 'grade': 9})])
+
+        async def run() -> str | BaseModel:
+            dynamic_output = DynamicOutput[None](directory=store_dir)
+            agent = Agent(
+                FunctionModel(respond),
+                name='durable_dynamic_output',
+                deps_type=type(None),
+                capabilities=[LocalWorkspace[None](tmp_path), dynamic_output, JournalDurability(journal)],
+                output_type=[str, dynamic_output.placeholder_output_type()],
+            )
+            return (await agent.run('Grade Alice')).output
+
+        first = await run()
+        assert isinstance(first, BaseModel)
+        assert first.model_dump() == {'student_name': 'Alice', 'grade': 9}
+        assert seen_output_tools == [[], ['final_result']]
+
+        # Lose everything journaled after the author call, as a worker that crashed right after it would, and
+        # deactivate the schema on disk meanwhile.
+        keys = list(journal)
+        [author_call] = [key for key in keys if key[0].endswith('call_tool:author_output_schema')]
+        for key in keys[keys.index(author_call) + 1 :]:
+            del journal[key]
+        store = OutputModelStore(store_dir)
+        assert await anyio.to_thread.run_sync(store.deactivate, 'grading')
+
+        seen_output_tools.clear()
+        recovered = await run()
+        assert isinstance(recovered, BaseModel)
+        assert recovered.model_dump() == {'student_name': 'Alice', 'grade': 9}
+        assert seen_output_tools == [['final_result']]
+        # The author call came from the journal: the store has the one version, still inactive.
+        records = await anyio.to_thread.run_sync(store.list_all)
+        assert [(r.name, r.version, r.status) for r in records] == [('grading', 1, 'inactive')]

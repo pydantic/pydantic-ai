@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from pydantic_ai_pax.config.settings_store import SettingsStore
-from pydantic_ai_pax.runtime.git_command import git_options
+from pydantic_ai_pax.runtime.git_command import git_options, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.menus.worktree_cleanup import ask_removal
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
@@ -193,6 +193,24 @@ def remove_worktree(*, path: Path, branch: str | None = None) -> None:
         raise ValueError(f'Cannot remove worktree {path}: {exc.stderr.strip()}') from exc
     except OSError as exc:
         raise ValueError(f'Cannot remove worktree {path}: {exc}') from exc
+
+
+def is_linked_worktree(*, path: Path) -> bool:
+    """Whether `git worktree list` shows `path` as a linked worktree, on any branch or none."""
+    try:
+        common = _common_directory(path=path)
+        listing = _git('-C', str(common), 'worktree', 'list', '--porcelain')
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    target = os.path.realpath(path)
+    # The first entry is the repository's own checkout, which is not a linked worktree. A NUL-delimited listing
+    # would need Git 2.36 or newer, so a folder name with a newline never matches.
+    return any(
+        os.path.realpath(line.removeprefix('worktree ')) == target
+        for entry in listing.split('\n\n')[1:]
+        for line in entry.splitlines()
+        if line.startswith('worktree ')
+    )
 
 
 def holds_work(repo: Path) -> bool:
@@ -440,6 +458,7 @@ def _git(*args: str) -> str:
         [git_executable(), *args],
         check=True,
         capture_output=True,
+        env=without_api_keys(os.environ),
         text=True,
         # Git for Windows emits UTF-8; POSIX Git preserves path/ref bytes for Python's locale decoder.
         encoding='utf-8' if sys.platform == 'win32' else None,

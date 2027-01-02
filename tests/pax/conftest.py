@@ -1,8 +1,10 @@
 """Isolate settings and provider access for every Pax test."""
 
+import logging
 import os
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -17,6 +19,7 @@ from pydantic_ai import models
 from pydantic_ai_pax import warm_imports
 from pydantic_ai_pax.config import Settings, credential_store
 from pydantic_ai_pax.config.settings_store import SettingsStore
+from tests.pax import home
 from tests.pax.cli_runner import CliRunner
 
 # Keep browser-only fixtures out of ordinary test collection.
@@ -141,6 +144,8 @@ def isolated_environment(
     """Redirect default databases, including subprocesses, away from user data."""
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    # Lets `fake_home()` tell this temporary home from a real one, so a test run without this fixture fails instead.
+    monkeypatch.setattr(home, 'isolated_root', tmp_path_factory.getbasetemp())
     # State such as the web UI's orchestrator chat, which `XDG_STATE_HOME` would otherwise keep outside `HOME`.
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
     # Away from this repository's own files, such as the Agent Skills the `coder` plugin would load.
@@ -185,28 +190,60 @@ def isolated_environment(
     credential_store._NO_OLDER_ENTRY.clear()  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.fixture(autouse=True)
-def native_tools() -> Iterator[None]:
+_SHIPPED_CODE_MODE_DEFAULT: bool = bool(Settings.model_fields['code_mode'].default)
+
+
+def set_code_mode_default(value: bool) -> None:
+    """Update `Settings.code_mode`'s default only when it changes, avoiding per-test schema rebuilds."""
+    setting = Settings.model_fields['code_mode']
+    if setting.default != value:
+        setting.default = value
+        Settings.model_rebuild(force=True)
+
+
+@pytest.fixture(scope='module', autouse=True)
+def _restore_code_mode_default_per_module() -> Iterator[None]:
+    """Restore the shipped `code_mode` default between modules so module-scoped fixtures see it."""
+    set_code_mode_default(_SHIPPED_CODE_MODE_DEFAULT)
+    yield
+    set_code_mode_default(_SHIPPED_CODE_MODE_DEFAULT)
+
+
+@pytest.fixture
+def native_tools() -> bool:
     """Default code mode to off, so shells run native tools unless a test turns it on.
 
     Pax turns code mode on by default, folding tools into `run_code`, but most shell tests script
     native tool calls with `TestModel`. Override this fixture to test the real default.
     """
-    setting = Settings.model_fields['code_mode']
-    shipped = setting.default
-    setting.default = False
-    Settings.model_rebuild(force=True)
-    try:
-        yield
-    finally:
-        setting.default = shipped
-        Settings.model_rebuild(force=True)
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _apply_code_mode_default(native_tools: bool | None) -> None:
+    set_code_mode_default(False if native_tools else _SHIPPED_CODE_MODE_DEFAULT)
 
 
 def stored_accounts() -> set[str]:
     """Accounts with a saved credential: each is an encrypted file, while the keyring only holds their key."""
     directory = credential_store.credentials_path().parent
     return {path.stem.removeprefix('credentials-') for path in directory.glob('credentials-*.enc')}
+
+
+@contextmanager
+def unconfigured_logging() -> Generator[None]:
+    """Logging as the CLI leaves it, with no handler, inside the test body.
+
+    pytest's own root handlers would hide `logging.lastResort`, and it adds them again for the call phase, so a
+    fixture cannot remove them; restoring the same list before the call phase ends lets pytest remove its own.
+    """
+    root = logging.getLogger()
+    handlers = root.handlers
+    root.handlers = []
+    try:
+        yield
+    finally:
+        root.handlers = handlers
 
 
 @pytest.fixture

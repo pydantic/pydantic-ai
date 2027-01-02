@@ -10,6 +10,7 @@ from pydantic_ai.exceptions import UserError
 from ..conftest import TestEnv
 
 pytestmark = [
+    pytest.mark.xdist_group(name='torch'),
     pytest.mark.skipif(find_spec('voyageai') is None, reason='voyageai not installed'),
     pytest.mark.usefixtures('voyageai_imported'),
 ]

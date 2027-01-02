@@ -14,12 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass
-from typing import TYPE_CHECKING
 
+from pydantic import ConfigDict, with_config
+
+from pydantic_ai.models import KnownModelName, Model
 from pydantic_ai_harness.tool_output_limits._payload import TruncationStrategy
-
-if TYPE_CHECKING:
-    from pydantic_ai.models import KnownModelName, Model
 
 _DEFAULT_TRUNCATE_CHARS = 4_000
 _DEFAULT_PREVIEW_CHARS = 1_000
@@ -73,6 +72,7 @@ class Spill:
     then: Action | None = None
 
 
+@with_config(ConfigDict(arbitrary_types_allowed=True))
 @dataclass(frozen=True)
 class Summarize:
     """Replace the return with a size-gated LLM summary. The expensive band.

@@ -47,6 +47,7 @@ from ._warnings import PydanticAIDeprecationWarning
 from .exceptions import EnumDocstringsUnavailableWarning, UserError
 from .function_signature import FunctionSignature
 from .messages import (
+    Authority,
     ToolPartKind,
     ToolReturn,
     ToolUIVisibility as ToolUIVisibility,
@@ -104,12 +105,12 @@ Usage `SystemPromptFunc[AgentDepsT]`.
 ToolFuncContext: TypeAlias = Callable[Concatenate[RunContext[AgentDepsT], ToolParams], Any]
 """A tool function that takes `RunContext` as the first argument.
 
-Usage `ToolContextFunc[AgentDepsT, ToolParams]`.
+Usage `ToolFuncContext[AgentDepsT, ToolParams]`.
 """
 ToolFuncPlain: TypeAlias = Callable[ToolParams, Any]
 """A tool function that does not take `RunContext` as the first argument.
 
-Usage `ToolPlainFunc[ToolParams]`.
+Usage `ToolFuncPlain[ToolParams]`.
 """
 ToolFuncEither: TypeAlias = ToolFuncContext[AgentDepsT, ToolParams] | ToolFuncPlain[ToolParams]
 """Either kind of tool function.
@@ -617,6 +618,19 @@ class Tool(Generic[ToolAgentDepsT]):
         takes_ctx: bool = False,
         sequential: bool = False,
         args_validator: ArgsValidatorFunc[Any, ...] | None = None,
+        *,
+        strict: bool | None = None,
+        max_retries: int | None = None,
+        prepare: ToolPrepareFunc[Any] | None = None,
+        requires_approval: bool = False,
+        metadata: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        defer_loading: bool = False,
+        tool_kind: _messages.ToolKindLike | None = None,
+        annotations: ToolAnnotations | None = None,
+        durable: bool | None = None,
+        ui_visibility: ToolUIVisibility | None = None,
+        include_return_schema: bool | None = None,
     ) -> Self:
         """Creates a Pydantic tool from a function and a JSON schema.
 
@@ -640,6 +654,33 @@ class Tool(Generic[ToolAgentDepsT]):
                 arguments and try again, or [`ToolFailed`][pydantic_ai.exceptions.ToolFailed] to report a
                 terminal failure the model should adapt to instead of retrying. Return `None` on success.
                 See [`ArgsValidatorFunc`][pydantic_ai.tools.ArgsValidatorFunc].
+            strict: Whether to enforce (vendor-specific) strict schema adherence for tool calls (supported by OpenAI, Anthropic, Google, Mistral, and Bedrock).
+                See [`ToolDefinition`][pydantic_ai.tools.ToolDefinition] for more info.
+            max_retries: Maximum number of retries allowed for this tool, set to the agent default if `None`.
+            prepare: custom method to prepare the tool definition for each step, return `None` to omit this
+                tool from a given step. This is useful if you want to customise a tool at call time,
+                or omit it completely from a step. See [`ToolPrepareFunc`][pydantic_ai.tools.ToolPrepareFunc].
+            requires_approval: Whether this tool requires human-in-the-loop approval. Defaults to False.
+                See the [tools documentation](../deferred-tools.md#human-in-the-loop-tool-approval) for more info.
+            metadata: Optional metadata for the tool. This is not sent to the model but can be used for filtering and tool behavior customization.
+            timeout: Timeout in seconds for tool execution. If the tool takes longer, a retry prompt is returned to the model.
+                Defaults to None (no timeout).
+            defer_loading: Whether to hide this tool until it's revealed by tool search, `load_capability`,
+                or another tool's `ToolReturn.tools`. Defaults to False.
+                See [Tool Search](../tools-advanced.md#tool-search) for more info.
+            tool_kind: What the tool is, independent of its name: a [`ToolKind`][pydantic_ai.messages.ToolKind], or the id of one.
+                Its call and return parts are then promoted to the typed parts registered for the kind.
+                See [Typed Tool Parts](../tools-advanced.md#typed-tool-parts) for more info.
+            annotations: Optional [behavior hints][pydantic_ai.tools.ToolAnnotations] (read-only, destructive, idempotent, open-world, long-running, model-facing) describing
+                how the tool behaves. They are not sent to the model.
+            durable: Where a [durable execution](../durable_execution/overview.md#running-a-tool-outside-the-durable-unit) engine runs this tool: `False` runs it
+                outside its durable unit, in workflow code, and `True` keeps the engine's default placement.
+                Defaults to `None`, the engine's default placement.
+            ui_visibility: What a [UI adapter](../ui/overview.md#tool-visibility) sends a client for this tool's calls
+                and returns: `'public'`, `'redacted'` or `'private'`.
+                Defaults to `None`, the adapter's `default_ui_visibility`.
+            include_return_schema: Whether to include the return schema in the tool definition sent to the model.
+                If `None`, defaults to `False` unless the [`IncludeToolReturnSchemas`][pydantic_ai.capabilities.IncludeToolReturnSchemas] capability is used.
 
         Returns:
             A Pydantic tool that calls the function
@@ -662,6 +703,18 @@ class Tool(Generic[ToolAgentDepsT]):
             function_schema=function_schema,
             sequential=sequential,
             args_validator=args_validator,
+            strict=strict,
+            max_retries=max_retries,
+            prepare=prepare,
+            requires_approval=requires_approval,
+            metadata=metadata,
+            timeout=timeout,
+            defer_loading=defer_loading,
+            tool_kind=tool_kind,
+            annotations=annotations,
+            durable=durable,
+            ui_visibility=ui_visibility,
+            include_return_schema=include_return_schema,
         )
         return tool
 
@@ -1101,6 +1154,24 @@ class ToolDefinition:
     for the rest of that run — it does not change or reset between steps. For a tool owned by a
     deferred capability it gates visibility: the tool is revealed once that capability's id appears
     in [`RunContext.loaded_capability_ids`][pydantic_ai.tools.RunContext.loaded_capability_ids].
+    """
+
+    description_authority: Annotated[Authority, Field(exclude_if=lambda authority: authority == 'operator')] = (
+        'operator'
+    )
+    """Who wrote this definition's text, and so how much authority it carries: the description, and every description,
+    title and example inside the parameter and return JSON schemas.
+
+    `'operator'`, the default, is right for a tool defined in code. A toolset that builds definitions from data it
+    doesn't control sets it from its source: an [`MCP`][pydantic_ai.capabilities.MCP] capability lowered below
+    `'operator'`, for one. Text from below `'operator'` never goes to the model as the application's own, in a native
+    tool slot or in a system or developer field: the tools of a toolset whose definitions are below it are offered
+    through one tool that calls them by name, with their catalog stated as framed data at this authority.
+
+    It only goes down. A wrapper that derives its definitions with `dataclasses.replace` keeps it, as the built-in
+    ones do, and a `prepare` function can't raise it: its result is clamped to the level the definition came in with.
+    A custom wrapper that builds a new `ToolDefinition` from a lowered one isn't clamped: it must copy
+    `description_authority` over, or the text goes out as the operator's. Not sent to the model.
     """
 
     @cached_property

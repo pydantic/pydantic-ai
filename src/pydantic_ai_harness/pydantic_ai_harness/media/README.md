@@ -13,8 +13,6 @@
 > )
 > ```
 >
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
-
 Content-addressed media stores and walker helpers that move large binary and text payloads out of Pydantic AI message history, replacing them with short `media+sha256://` URIs. [`StepPersistence`](../step_persistence/) uses these stores to keep run snapshots small.
 
 This package does not define an agent capability.
@@ -31,8 +29,8 @@ Every store implements the `MediaStore` protocol (`put`, `get`, `exists`, `publi
 
 | Store | Backed by | Use when |
 |---|---|---|
-| `FileMediaStore(directory=...)` | A directory on disk | Local runs and tests |
-| `SqliteMediaStore(...)` | A SQLite database | A single-file store that travels with the data |
+| `FileMediaStore(directory=...)` | A directory on the machine running the agent, not in the workspace | Local runs and tests |
+| `SqliteMediaStore(...)` | A SQLite database on the machine running the agent, not in the workspace | A single-file store that travels with the data |
 | `S3MediaStore(...)` | S3 or an S3-compatible bucket | Shared or production storage |
 | `MongoMediaStore(...)` | MongoDB (SHA-256-addressed chunking) | A MongoDB deployment; blobs larger than one BSON document, split so no chunk hits the 16 MiB cap |
 | `PostgresMediaStore(...)` | PostgreSQL (one `BYTEA` row per blob) | A PostgreSQL deployment; blobs up to 1 GB |

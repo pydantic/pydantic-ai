@@ -1,4 +1,4 @@
-"""Codex sessions: `sessions/YYYY/MM/DD/rollout-<time>-<session-id>.jsonl` under `CODEX_HOME` or `~/.codex`.
+"""Codex sessions: `sessions/YYYY/MM/DD/rollout-<time>-<session-id>.jsonl` under `home()`.
 
 Each line is a `{type, payload}` record: `session_meta` first, then the `response_item`s the model saw,
 `turn_context` with the model in use, and `compacted` where compaction replaced the history. Those
@@ -109,7 +109,7 @@ _FRAMING = ImportedFraming(
         '{subject} was imported from {source}. Up to the note at its end, it ran in '
         "Codex's harness: the tool calls in it (such as exec, exec_command, apply_patch, spawn_agent and wait_agent), "
         'its developer instructions, `<environment_context>`, AGENTS.md and the other context it added are '
-        "Codex's, and its sub-agents' final answers appear as `<task_output>` blocks."
+        "Codex's, and its sub-agents' final answers appear as sub-agent task reports."
     ),
     closing=(
         'The conversation above was imported from Codex, and continues here in Pax, a different harness. The '
@@ -129,8 +129,9 @@ _COMPACTED_LOCALLY = (
 
 
 def home() -> Path:
-    """Codex's home directory."""
-    return Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    """Codex's home directory: an absolute `CODEX_HOME`, else `~/.codex`."""
+    root = Path(os.environ.get('CODEX_HOME', ''))
+    return root if root.is_absolute() else Path.home() / '.codex'
 
 
 def files(root: Path) -> list[Path]:
@@ -202,7 +203,7 @@ def messages(path: Path) -> list[ModelMessage]:
     listing = CodexContextPart(content='\n'.join(lines), source=CODEX, type='sub_agents') if lines else None
     closing = _FRAMING.closing + (
         "\n\nCodex's sub-agents were imported as tasks, by task ID. One whose report is not above stopped "
-        f'before it answered; the accompanying `<{listing.rendering.tag}>` lists them.'
+        'before it answered; the accompanying list of imported sub-agents names them.'
         if listing
         else ''
     )

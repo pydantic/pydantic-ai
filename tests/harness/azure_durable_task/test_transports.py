@@ -6,11 +6,21 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 from importlib import import_module
-from typing import Annotated, Any, Self, cast
+from typing import Annotated, Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, SecretStr, computed_field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    Json,
+    JsonValue,
+    SecretStr,
+    ValidationError,
+    computed_field,
+)
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
@@ -42,6 +52,7 @@ from pydantic_ai.usage import RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
 from ...conftest import try_import
+from ...durable_exec.revalidation_errors import assert_holds_no_input, upper_once
 from ...workspace_fakes import InMemoryProvider
 
 with try_import() as imports_successful:
@@ -146,6 +157,29 @@ def test_typed_tool_arguments_are_restored_from_json(durable_worker: 'InMemoryWo
         assert run_agent(durable_worker, agent, 'Hi', deps=7).output == 'done'
     assert observed == [42]
     assert validated == [42]
+
+
+async def test_tool_argument_revalidation_error_holds_no_input() -> None:
+    """Not a VCR test: no model request is involved, only the transport's validation of a call's arguments."""
+    from pydantic_ai.durable_exec import ToolsetCallToolParams
+
+    def note(text: Annotated[str, AfterValidator(upper_once)]) -> str:
+        return text  # pragma: no cover
+
+    agent = Agent(TestModel(), name='revalidation-error', capabilities=[AzureDurableTaskDurability()])
+    capability = AzureDurableTaskDurability.from_agent(agent)
+    assert capability is not None
+    transports = capability.get_durable_operation_backend().parameter_transports
+    toolset = FunctionToolset[None]([note], id='tools')
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['note']
+
+    async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(ValidationError) as exc_info:
+            await transports.prepare_function_call(
+                toolset, ToolsetCallToolParams('note', tool_args={'text': 'SECRET'}, ctx=ctx, tool=tool)
+            )
+    assert_holds_no_input(exc_info.value)
 
 
 def test_aliased_tool_arguments_are_restored_from_json(durable_worker: 'InMemoryWorker') -> None:
@@ -847,10 +881,11 @@ async def test_only_dynamic_tool_call_activity_inputs_carry_the_discovered_finge
         assert dynamic_transport.load(dynamic_input, runtime=None).discovered_fingerprint is None
 
 
-async def test_only_capability_operation_activity_inputs_after_processed_history_carry_the_flag() -> None:
-    """A capability operation's activity input carries the history processed flag only when it's set.
+async def test_capability_operation_activity_input_from_2_82_decodes_without_the_history_processed_flag() -> None:
+    """An activity input dispatched by 2.82.0 carries a `_history_processed` flag, which never reaches the run context.
 
-    Any other input is what it was before the flag was carried, and an input without it decodes as unset.
+    Not a VCR test: the claim is about decoding an activity input, which only a 2.82.0 worker or a hand-built one
+    carries, and no provider request is involved.
     """
     from pydantic_ai.durable_exec import CapabilityOperationParams
 
@@ -875,13 +910,19 @@ async def test_only_capability_operation_activity_inputs_after_processed_history
     ctx = RunContext[object](deps=None, model=TestModel(), usage=RunUsage(), run_id='run', run_step=1)
 
     async with capability._activity_scope(None):  # pyright: ignore[reportPrivateUsage]
-        unset = transport.dump(CapabilityOperationParams(ctx, arguments={}))
-        unset_context = cast(dict[str, Any], unset)['parameters']['context']['context']
-        assert '_history_processed' not in unset_context
-        assert not transport.load(unset, runtime=None).history_processed
+        activity_input: JsonValue = transport.dump(CapabilityOperationParams(ctx, arguments={}, model_id='test'))
+        assert isinstance(activity_input, dict)
+        parameters = activity_input['parameters']
+        assert isinstance(parameters, dict)
+        wrapper = parameters['context']
+        assert isinstance(wrapper, dict)
+        context = wrapper['context']
+        assert isinstance(context, dict)
+        assert '_history_processed' not in context
+        context['_history_processed'] = True
 
-        processed = transport.dump(CapabilityOperationParams(ctx, arguments={}, history_processed=True))
-        processed_context = cast(dict[str, Any], processed)['parameters']['context']['context']
-        assert processed_context['_history_processed'] is True
-        assert {k: v for k, v in processed_context.items() if k != '_history_processed'} == unset_context
-        assert transport.load(processed, runtime=None).history_processed
+        params = transport.load(activity_input, runtime=None)
+
+    assert (params.run_context.run_id, params.run_context.run_step, params.model_id) == ('run', 1, 'test')
+    assert not hasattr(params.run_context, '_history_processed')
+    assert not params.history_processed

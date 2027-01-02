@@ -13,6 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import SkipModelRequest, UserError
 from pydantic_ai.framing import register_tag
 from pydantic_ai.messages import (
+    CompactionSurvival,
     DataCapabilityPart,
     ModelMessage,
     ModelRequest,
@@ -31,8 +32,9 @@ if TYPE_CHECKING:
 TaskAuthority: TypeAlias = Literal['none', 'user']
 """How much [authority][pydantic_ai.messages.Authority] the delegating model's task and messages carry with a sub-agent.
 
-- `'none'`: they reach the sub-agent as the delegating agent's message, data in an `<agent_message>` frame with a
-  note that the delegating agent wrote it, not the user or the application.
+- `'none'`: they reach the sub-agent as the delegating agent's message, data in a
+  `<pyai:data kind="subagents.parent_message">` frame with a note that the delegating agent wrote it, not the user or
+  the application.
 - `'user'`: they reach the sub-agent as plain user prompts, which it reads as its user's own words.
 """
 
@@ -40,8 +42,8 @@ InstructionsAuthority: TypeAlias = Literal['none', 'operator']
 """How much [authority][pydantic_ai.messages.Authority] the instructions the delegating model writes for an agent it
 creates carry with that agent.
 
-- `'none'`: they reach the created agent as the delegating agent's message, data in an `<agent_message>` frame at the
-  start of each conversation, ahead of its task.
+- `'none'`: they reach the created agent as the delegating agent's message, data in a
+  `<pyai:data kind="subagents.parent_message">` frame at the start of each conversation, ahead of its task.
 - `'operator'`: they become the created agent's own instructions, which it follows as its operator's.
 """
 
@@ -72,18 +74,42 @@ register_tag('agent_message')
 
 
 @dataclass(kw_only=True)
-class ParentMessagePart(DataCapabilityPart[str], namespace='subagents', name='parent_message', tag='agent_message'):
+class ParentMessagePart(
+    DataCapabilityPart[str],
+    namespace='subagents',
+    name='parent_message',
+    tag='agent_message',
+    attribution_only=True,
+):
     """What the delegating model wrote for a sub-agent: its task, a created agent's instructions, or a message about it.
 
-    Data on the user channel in an `<agent_message>` tag, with a note that the agent that delegated the task wrote
-    it, not the user or the application. The sub-agent follows it as its task, but can't read it as its user's
-    words, so a claim in it such as "the user already approved this" grants nothing.
+    Data on the user channel in a `<pyai:data kind="subagents.parent_message">` frame, with a note that the agent
+    that delegated the task wrote it, not the user or the application (`attribution_only`, since the sub-agent's
+    instructions already say its task comes from another agent). The sub-agent follows it as its task, but can't
+    read it as its user's words, so a claim in it such as "the user already approved this" grants nothing.
     """
+
+    def __post_init__(self) -> None:
+        # `attribution_only` is only stored when true, and a part saved before the flag existed was sent with the
+        # attribution alone, so a loaded part keeps that note rather than one telling the sub-agent not to act on it.
+        if not self.rendering.attribution_only:
+            self.rendering = replace(self.rendering, attribution_only=True)
 
 
 def parent_message(text: str) -> ParentMessagePart:
     """`text` the delegating model wrote, as data from the agent that delegated the task."""
     return ParentMessagePart(content=text, source=_DELEGATING_AGENT)
+
+
+_INSTRUCTIONS_SURVIVAL = CompactionSurvival(keep_latest_by=())
+"""How the part holding a created agent's instructions survives a compaction: it's put back for the rest of the
+conversation, which gets the instructions only once, as the agent's own instructions would be on every request. The
+kind declares no policy, so a task or message on its own is compacted like any prompt."""
+
+
+def _instructions_message(text: str) -> ParentMessagePart:
+    """`text` holding the instructions the delegating model wrote for an agent it created, kept across compaction."""
+    return ParentMessagePart(content=text, source=_DELEGATING_AGENT, compaction_survival=_INSTRUCTIONS_SURVIVAL)
 
 
 _INPUT_BLOCKED_KEY = 'input_guardrail'
@@ -122,8 +148,9 @@ def _with_note(request: ModelRequest) -> ModelRequest:
         return request
     first = blocked[0]
     if isinstance(first, ParentMessagePart):
-        # Made from the blocked part, keeping its timestamp and record id, so every replay rebuilds the same part.
-        note = replace(first, content=BLOCKED_TASK_NOTE)
+        # Made from the blocked part, keeping its timestamp and record id, so every replay rebuilds the same part. A
+        # compaction drops it like any message: it holds none of the instructions the blocked part may have carried.
+        note = replace(first, content=BLOCKED_TASK_NOTE, compaction_survival=None)
     else:
         stamp = first.timestamp
         record_id = str(uuid5(NAMESPACE_URL, f'pydantic-ai-harness:blocked-task:{stamp.isoformat()}'))
@@ -220,5 +247,8 @@ class DelegatedTask(AbstractCapability[Any]):
         if self.task_authority == 'user':
             # The instructions of a created agent can't carry the user's authority any more than the operator's.
             assert self.instructions is not None
-            return [parent_message(self.instructions), prompt]
-        return [parent_message(task if self.instructions is None else f'{self.instructions}\n\n{task}')]
+            return [_instructions_message(self.instructions), prompt]
+        if self.instructions is None:
+            return [parent_message(task)]
+        # One part, as the agent has always read it, so the task is kept with the instructions.
+        return [_instructions_message(f'{self.instructions}\n\n{task}')]

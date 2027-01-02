@@ -1,0 +1,73 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: https://api.z.ai/api/paas/v4/chat/completions
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br
+      connection:
+      - keep-alive
+      content-length:
+      - "200"
+      content-type:
+      - application/json
+      host:
+      - api.z.ai
+    body:
+      type: json
+      content:
+        model: glm-4.5-flash
+        stream: false
+        messages:
+        - role: user
+          content: Write a 150-word story about a lighthouse keeper.
+        max_tokens: 8
+        thinking:
+          type: disabled
+          clear_thinking: false
+  response:
+    status: 200
+    headers:
+      alt-svc:
+      - h3=":443"; ma=3600
+      connection:
+      - keep-alive
+      content-type:
+      - application/json; charset=UTF-8
+      ga-traceid:
+      - 4ed9dbeceab0755121d3c408d8cf9617
+      transfer-encoding:
+      - chunked
+      vary:
+      - Accept-Encoding
+      - Origin
+      - Access-Control-Request-Method
+      - Access-Control-Request-Headers
+      - Origin
+      - Access-Control-Request-Method
+      - Access-Control-Request-Headers
+      - Origin
+    body:
+      type: json
+      content:
+        choices:
+        - finish_reason: length
+          index: 0
+          message:
+            content: Elias's world was a circle of
+            role: assistant
+        created: 1797620816
+        id: 2026121903065545ebcc1e50f247c0
+        model: glm-4.5-flash
+        object: chat.completion
+        request_id: 2026121903065545ebcc1e50f247c0
+        usage:
+          completion_tokens: 8
+          prompt_tokens: 21
+          prompt_tokens_details:
+            cached_tokens: 4
+          total_tokens: 29
+  recorded_at: 2026-12-18T19:06:56.480617+00:00

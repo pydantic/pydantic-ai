@@ -91,8 +91,8 @@ dataset = Dataset(
         # Output should contain capital letters
         Contains(value='H', evaluation_name='has_capitals'),
 
-        # Should be fast (under 1ms)
-        MaxDuration(seconds=0.001),
+        # Should be fast (under 1 second)
+        MaxDuration(seconds=1),
     ],
 )
 
@@ -108,23 +108,23 @@ if __name__ == '__main__':
     ┏━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━┓
     ┃ Case ID          ┃ Inputs               ┃ Outputs              ┃ Assertions ┃ Duration ┃
     ┡━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━┩
-    │ basic_lowercase  │ hello world          │ Hello World          │ ✔✔✔✗       │     10ms │
+    │ basic_lowercase  │ hello world          │ Hello World          │ ✔✔✔✔       │     10ms │
     ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-    │ basic_uppercase  │ HELLO WORLD          │ Hello World          │ ✔✔✔✗       │     10ms │
+    │ basic_uppercase  │ HELLO WORLD          │ Hello World          │ ✔✔✔✔       │     10ms │
     ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-    │ mixed_case       │ HeLLo WoRLd          │ Hello World          │ ✔✔✔✗       │     10ms │
+    │ mixed_case       │ HeLLo WoRLd          │ Hello World          │ ✔✔✔✔       │     10ms │
     ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-    │ empty_string     │ -                    │ -                    │ ✔✔✗✗       │     10ms │
+    │ empty_string     │ -                    │ -                    │ ✔✔✗✔       │     10ms │
     ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-    │ single_word      │ hello                │ Hello                │ ✔✔✔✗       │     10ms │
+    │ single_word      │ hello                │ Hello                │ ✔✔✔✔       │     10ms │
     ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-    │ with_punctuation │ hello, world!        │ Hello, World!        │ ✔✔✔✗       │     10ms │
+    │ with_punctuation │ hello, world!        │ Hello, World!        │ ✔✔✔✔       │     10ms │
     ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-    │ with_numbers     │ hello 123 world      │ Hello 123 World      │ ✔✔✔✗       │     10ms │
+    │ with_numbers     │ hello 123 world      │ Hello 123 World      │ ✔✔✔✔       │     10ms │
     ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-    │ apostrophes      │ don't stop believin' │ Don'T Stop Believin' │ ✔✔✗✗       │     10ms │
+    │ apostrophes      │ don't stop believin' │ Don'T Stop Believin' │ ✔✔✗✔       │     10ms │
     ├──────────────────┼──────────────────────┼──────────────────────┼────────────┼──────────┤
-    │ Averages         │                      │                      │ 68.8% ✔    │     10ms │
+    │ Averages         │                      │                      │ 93.8% ✔    │     10ms │
     └──────────────────┴──────────────────────┴──────────────────────┴────────────┴──────────┘
     """
     # Check if all passed
@@ -135,7 +135,7 @@ if __name__ == '__main__':
     else:
         print(f'\n❌ Some tests failed (pass rate: {avg.assertions:.1%})')
         """
-        ❌ Some tests failed (pass rate: 68.8%)
+        ❌ Some tests failed (pass rate: 93.8%)
         """
 ```
 
@@ -160,15 +160,15 @@ if __name__ == '__main__':
 ├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
 │ with_numbers      │ hello 123 world      │ Hello 123 World       │ ✔✔✔✔       │      <1ms│
 ├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ apostrophes       │ don't stop believin' │ Don'T Stop Believin'  │ ✔✔✔✔       │      <1ms│
+│ apostrophes       │ don't stop believin' │ Don'T Stop Believin'  │ ✔✔✗✔       │      <1ms│
 ├───────────────────┼──────────────────────┼───────────────────────┼────────────┼──────────┤
-│ Averages          │                      │                       │ 96.9% ✔    │      <1ms│
+│ Averages          │                      │                       │ 93.8% ✔    │      <1ms│
 └───────────────────┴──────────────────────┴───────────────────────┴────────────┴──────────┘
 
-✅ All tests passed!
+❌ Some tests failed (pass rate: 93.8%)
 ```
 
-Note: The `empty_string` case has one failed assertion (`has_capitals`) because an empty string contains no capital letters.
+Note: The `empty_string` and `apostrophes` cases each fail one assertion (`has_capitals`) because their output contains no capital `H`.
 
 ## Saving and Loading
 
@@ -274,7 +274,7 @@ def test_title_case_performance(title_case_dataset):
 
     # All cases should complete quickly
     for case in report.cases:
-        assert case.task_duration < 0.001, f'{case.name} took {case.task_duration}s'
+        assert case.task_duration < 1, f'{case.name} took {case.task_duration}s'
 ```
 
 ## Next Steps

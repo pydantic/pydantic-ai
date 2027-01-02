@@ -156,6 +156,8 @@ agent = Agent('openai:gpt-5.2', name='support_agent')
 
 When omitted, the name is inferred from the variable the agent is assigned to and falls back to `'agent'` when it can't be (e.g. agents kept in a list or dict). A stable name pays off most when several agents run in one app and you need to tell their traces apart.
 
+To see which capabilities and toolsets a run used, read its run span's `pydantic_ai.capabilities` and `pydantic_ai.toolsets` attributes, keyed by class. A capability's `active` field says whether it was in force, so whether the model loaded a deferred one; a capability holding others, such as Harness `Coder` or `Skills`, lists them in `members`. Each model request span lists that step's active capability ids in `pydantic_ai.active_capabilities`. See [Capabilities and toolsets](https://pydantic.dev/docs/ai/integrations/logfire/#capabilities-and-toolsets).
+
 Good uses:
 
 - tracing tool calls

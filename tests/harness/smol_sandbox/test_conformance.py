@@ -16,6 +16,7 @@ from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 from pydantic_ai.workspaces.conformance import WorkspaceBackendSuite
 from pydantic_ai_harness.smol_sandbox import SmolSandbox, SmolSandboxBackend
 
+from .._startup_spans import StartupSpanCases
 from .fake_smol import FakeSmol
 
 
@@ -24,7 +25,7 @@ async def _destroy(backend: WorkspaceBackend) -> None:
     await SmolSandbox[None]().destroy(backend.ref)
 
 
-class TestFakeSmolSandboxBackend(WorkspaceBackendSuite):
+class TestFakeSmolSandboxBackend(WorkspaceBackendSuite, StartupSpanCases):
     @pytest.fixture
     def working_dir(self, fake_smol: FakeSmol, tmp_path: Path) -> str:
         # Resolved so the directory `pwd -P` reports matches it on hosts whose temp directory is a symlink.
