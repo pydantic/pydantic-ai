@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -686,6 +686,32 @@ def _example_ruff_config(example: CodeExample) -> ExamplesConfig:
     )
 
 
+# Windows rejects a command line longer than 32,767 characters, so each ruff spawn gets a
+# conservative share of that limit, leaving room for the interpreter path and quoted arguments.
+_RUFF_ARGV_CHAR_BUDGET = 24_000
+
+
+def _ruff_argv_cost(argv: Sequence[str]) -> int:
+    """Approximate the command-line length `argv` takes, counting separators and per-argument quoting."""
+    return sum(len(arg) + 3 for arg in argv)
+
+
+def _chunk_ruff_paths(base_argv: Sequence[str], paths: Sequence[str]) -> Iterator[list[str]]:
+    """Split `paths` into runs that keep each `base_argv` command line under `_RUFF_ARGV_CHAR_BUDGET`."""
+    chunk: list[str] = []
+    chunk_cost = _ruff_argv_cost(base_argv)
+    for path in paths:
+        path_cost = _ruff_argv_cost([path])
+        if chunk and chunk_cost + path_cost > _RUFF_ARGV_CHAR_BUDGET:
+            yield chunk
+            chunk = []
+            chunk_cost = _ruff_argv_cost(base_argv)
+        chunk.append(path)
+        chunk_cost += path_cost
+    if chunk:
+        yield chunk
+
+
 def _lint_examples(examples: Sequence[CodeExample], work_dir: Path) -> dict[str, list[str]]:
     """Lint all `examples` in batched ruff runs grouped by ruff config, returning errors by `_example_key`."""
     by_config: dict[tuple[str, ...], list[CodeExample]] = {}
@@ -705,25 +731,29 @@ def _lint_examples(examples: Sequence[CodeExample], work_dir: Path) -> dict[str,
             by_name[file_path.name] = example
             files.append(str(file_path))
 
-        completed = subprocess.run(
-            [ruff, 'check', '--output-format=json', *ruff_args, *files],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if completed.returncode not in (0, 1):  # pragma: no cover
-            raise RuntimeError(
-                f'Error running ruff, return code {completed.returncode}:\n{completed.stderr or completed.stdout}'
+        base_argv = [ruff, 'check', '--output-format=json', *ruff_args]
+        for chunk in _chunk_ruff_paths(base_argv, files):
+            completed = subprocess.run(
+                [*base_argv, *chunk],
+                capture_output=True,
+                text=True,
+                timeout=120,
             )
-        if completed.returncode == 1:
-            diagnostics: list[dict[str, Any]] = json.loads(completed.stdout)
-            for diag in diagnostics:
-                example = by_name[Path(diag['filename']).name]
-                line_no = int(diag['location']['row']) + example.start_line
-                col = int(diag['location']['column'])
-                code = diag.get('code') or ''
-                message = diag['message']
-                errors.setdefault(_example_key(example), []).append(f'{example.path}:{line_no}:{col}: {code} {message}')
+            if completed.returncode not in (0, 1):  # pragma: no cover
+                raise RuntimeError(
+                    f'Error running ruff, return code {completed.returncode}:\n{completed.stderr or completed.stdout}'
+                )
+            if completed.returncode == 1:
+                diagnostics: list[dict[str, Any]] = json.loads(completed.stdout)
+                for diag in diagnostics:
+                    example = by_name[Path(diag['filename']).name]
+                    line_no = int(diag['location']['row']) + example.start_line
+                    col = int(diag['location']['column'])
+                    code = diag.get('code') or ''
+                    message = diag['message']
+                    errors.setdefault(_example_key(example), []).append(
+                        f'{example.path}:{line_no}:{col}: {code} {message}'
+                    )
     return errors
 
 
@@ -792,6 +822,41 @@ def test_lint_examples_shares_worker_result(
     assert unwrap(examples_lint_errors)(fixture_request, tmp_path_factory) == errors
     assert unwrap(examples_lint_errors)(fixture_request, tmp_path_factory) == errors
     lint.assert_called_once_with([example], mocker.ANY)
+
+
+def test_lint_examples_bounds_ruff_argv(tmp_path: Path, mocker: MockerFixture):
+    """Every ruff spawn stays under a budget that itself leaves room below the Windows limit."""
+    assert _RUFF_ARGV_CHAR_BUDGET < 32_767
+    assert list(_chunk_ruff_paths(['ruff', 'check'], [])) == []
+    budget = 2_000
+    mocker.patch(f'{__name__}._RUFF_ARGV_CHAR_BUDGET', budget)
+    examples = [CodeExample.create('x = 1\n', path=Path(f'docs/example_{idx}.md')) for idx in range(80)]
+    run = mocker.patch.object(subprocess, 'run', wraps=subprocess.run)
+
+    assert _lint_examples(examples, tmp_path) == {}
+
+    assert run.call_count > 1
+    for call in run.call_args_list:
+        assert _ruff_argv_cost(call.args[0]) <= budget
+    linted = [arg for call in run.call_args_list for arg in call.args[0] if arg.startswith(str(tmp_path))]
+    assert sorted(linted) == [str(path) for path in sorted(tmp_path.rglob('*.py'))]
+
+
+def test_lint_examples_merges_chunks(tmp_path: Path, mocker: MockerFixture):
+    """Diagnostics from every ruff batch are merged, so a later batch still reports at its source."""
+    mocker.patch(f'{__name__}._RUFF_ARGV_CHAR_BUDGET', 1_500)
+    first = CodeExample.create('import os\n\nx = 1\n', path=Path('docs/first.md'), start_line=10)
+    clean = [CodeExample.create('x = 1\n', path=Path(f'docs/clean_{idx}.md')) for idx in range(40)]
+    last = CodeExample.create('import os\n\nx = 1\n', path=Path('docs/last.md'), start_line=30)
+    run = mocker.patch.object(subprocess, 'run', wraps=subprocess.run)
+
+    errors = _lint_examples([first, *clean, last], tmp_path)
+
+    assert run.call_count > 1
+    assert errors == {
+        'docs/first.md:10': [IsStr(regex=r'docs/first\.md:11:8: F401 .*')],
+        'docs/last.md:30': [IsStr(regex=r'docs/last\.md:31:8: F401 .*')],
+    }
 
 
 class _ElicitationResult(Protocol):
