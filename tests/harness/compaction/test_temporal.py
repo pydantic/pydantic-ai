@@ -42,6 +42,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.settings import ModelSettings
 
 pytest.importorskip('temporalio')
 
@@ -461,6 +462,8 @@ _IN_CONTEXT_SUMMARY = 'The user asked the assistant to explore the repository, w
 
 _record_requests: list[tuple[str, bool]] = []
 """The first prompt of each record request the model answered, and whether it answered in an activity."""
+_record_settings: list[ModelSettings | None] = []
+"""The settings each record request was handed."""
 _cancelled: list[bool] = []
 """Whether each suspended record the model cancelled was cancelled in an activity."""
 _in_context_results: list[str] = []
@@ -475,6 +478,7 @@ def _respond_with_record(messages: list[ModelMessage], info: AgentInfo) -> Model
     first = messages[0].parts[0]
     assert isinstance(first, UserPromptPart) and isinstance(first.content, str)
     _record_requests.append((first.content, activity.in_activity()))
+    _record_settings.append(info.model_settings)
     record = TextPart(f'<summary>{_IN_CONTEXT_SUMMARY}</summary>')
     return ModelResponse(parts=[record], state='suspended' if first.content == 'suspend' else 'complete')
 
@@ -484,13 +488,15 @@ class _CancellingModel(FunctionModel):
         _cancelled.append(activity.in_activity())
 
 
+_RECORD_SETTINGS: ModelSettings = {'timeout': 120, 'tool_choice': 'none', 'extra_headers': {'X-Record': '1'}}
+
 in_context_agent = Agent(
     _CancellingModel(_respond_with_record, model_name='in_context'),
     name='in_context_compaction',
     deps_type=type(None),
     capabilities=[
         CompactionThreshold(tokens=1),
-        InContextCompaction[None](),
+        InContextCompaction[None](model_settings=_RECORD_SETTINGS),
         TemporalDurability(activity_config={'start_to_close_timeout': timedelta(seconds=10)}),
     ],
 )
@@ -532,6 +538,7 @@ async def test_temporal_records_the_in_context_record_request_and_replays_it(
     recorded responses: it doesn't ask the model again, and compacts the history as the run did.
     """
     _record_requests.clear()
+    _record_settings.clear()
     _cancelled.clear()
     _in_context_results.clear()
     runner = SandboxedWorkflowRunner(
@@ -559,6 +566,8 @@ async def test_temporal_records_the_in_context_record_request_and_replays_it(
         ] == [f'agent__in_context_compaction__{name}' for name in activities]
         assert [part.content for part in _parts(compacted) if isinstance(part, CompactionPart)] == summaries
         assert _record_requests == [(prompt, True)]
+        # `model_settings` crossed the activity boundary as it was written.
+        assert _record_settings == [_RECORD_SETTINGS]
         assert _cancelled == ([True] if prompt == 'suspend' else [])
 
         await Replayer(

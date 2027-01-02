@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import warnings
 from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
@@ -13,7 +14,11 @@ from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
-from pydantic_ai._request_settings import sent_request_settings
+from pydantic_ai._request_settings import (
+    merge_request_settings,
+    sent_request_settings,
+    warn_recorded_credential_headers,
+)
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_attribution import record_usage
 from pydantic_ai._usage_reservations import RequestReservation
@@ -41,6 +46,7 @@ from pydantic_ai.messages import (
     tool_return_ta,
 )
 from pydantic_ai.models import Model, ModelRequestParameters
+from pydantic_ai.models._tool_choice import is_explicit_forcing
 from pydantic_ai.settings import ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.usage import RequestUsage, UsageLimits
@@ -230,11 +236,12 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
     instruction and the record are new tokens. The compacted history is the standing system prompt and a
     request-side [`CompactionPart`][pydantic_ai.messages.CompactionPart] holding the summary, sent as historical
     context rather than instructions, with the quotes framed as data, followed by the turn being answered.
+    `model_settings` overrides the conversation's settings for the record request alone.
 
     It's opt-in, and it's only cheaper while the prompt cache is warm. Letting the model answer in text can change
     the request beyond the instruction: under tool output it no longer forces a tool call, which Anthropic counts as
-    a `tool_choice` change that leaves the history uncached; a `tool_choice` setting that forces a call is relaxed
-    to allow text, keeping its tools; and native or prompted output is dropped.
+    a `tool_choice` change that leaves the history uncached; the conversation's `tool_choice` that forces a call is
+    relaxed to allow text, keeping its tools; and native or prompted output is dropped.
     Pinned parts are kept after the summary. When the record request fails or its record can't be parsed, a
     `'manual'` compaction raises the error, an
     [`UnexpectedModelBehavior`][pydantic_ai.exceptions.UnexpectedModelBehavior] for an unparsable record, and any
@@ -271,14 +278,39 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
     max_quote_chars: int = 400
     """How long a kept quote, and its tool name or path, can be; a longer one is cut, with a `[...]` marker."""
 
+    model_settings: ModelSettings | None = None
+    """Settings for the record request alone, such as `max_tokens`, `timeout` or `tool_choice`.
+
+    They're merged over the conversation's settings, `extra_headers` header by header, so a setting not named here
+    stays the conversation's. The settings the run's capabilities add with `resolve_model_settings` still come last.
+    On Anthropic, a `tool_choice` or thinking setting that differs from the conversation's leaves the cached message
+    history unread. `framing_announcement` in `model_settings` is ignored. A `tool_choice` that forces a call raises
+    a `ValueError`, since the record is a text reply. With a durable engine, a credential header in
+    `extra_headers` warns, as one in the run's settings does.
+    """
+
     id: str | None = 'in_context_compaction'
-    """Fixed by default, like the other compaction strategies': two resolve to one, the later's settings kept."""
+    """Fixed by default, like the other compaction strategies': two resolve to one, keeping the later's values,
+    with `model_settings` merged key by key."""
 
     def __post_init__(self) -> None:
         if self.max_quotes < 0:
             raise ValueError('`max_quotes` must be non-negative.')
         if self.max_quote_chars <= len(_TRUNCATION_MARKER):
             raise ValueError(f'`max_quote_chars` must be more than {len(_TRUNCATION_MARKER)}.')
+        if self.model_settings is not None and is_explicit_forcing(self.model_settings):
+            choice = self.model_settings.get('tool_choice')
+            raise ValueError(
+                f"`InContextCompaction(model_settings=...)` can't set `tool_choice={choice!r}`: it forces a tool call, "
+                "and the record is a text reply. Leave `tool_choice` out, or use `'auto'` or `'none'`."
+            )
+        if self.model_settings is not None and 'framing_announcement' in self.model_settings:
+            warnings.warn(
+                '`framing_announcement` in `InContextCompaction(model_settings=...)` is ignored: '
+                "the record request's announcement is the same as without it.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     async def compact_history(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         if request.reason == 'context_overflow':
@@ -386,7 +418,14 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         sent = model.prepare_messages(
             _with_instruction(_without_record_lookalikes(prefix), instruction, ctx.conversation_id), parameters
         )
-        settings = _text_settings(conversation.settings, parameters)
+        overrides = None
+        if self.model_settings is not None:
+            overrides = self.model_settings.copy()
+            overrides.pop('framing_announcement', None)
+        settings = _text_settings(merge_request_settings(conversation.settings, overrides), parameters)
+        if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
+            # The unit records these with the request. Core already warns about the conversation's own settings.
+            warn_recorded_credential_headers(self.model_settings)
         # A request of the run, like a summary's, so it's checked against the request limit too. It's also reserved
         # until it's counted, so that runs sharing the usage can't send requests past the limit meanwhile.
         limits = request_step_usage_limits(ctx)

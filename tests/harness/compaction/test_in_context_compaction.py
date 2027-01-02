@@ -15,7 +15,11 @@ from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext, ToolReturn
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pydantic_ai.messages import (
     BinaryContent,
     CachePoint,
@@ -47,7 +51,7 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.settings import FramingAnnouncement, ModelSettings, ToolChoice, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
@@ -205,11 +209,21 @@ class _GatewayCredential(AbstractCapability[None]):
         return {'extra_headers': {'Authorization': 'Bearer tenant-token'}}
 
 
+class _Announces(FunctionModel):
+    """A function model that sends the framing announcement, which `FunctionModel` leaves off."""
+
+    _announces_lookalike_notes = True
+
+
 class _DurableUnitModel(FunctionModel):
     """A function model standing in for a durable engine's model, which hands its requests to a durable unit."""
 
     def _hands_requests_to_durable_unit(self) -> bool:
         return True
+
+
+class _DurableUnitAnnounces(_DurableUnitModel, _Announces):
+    """`_Announces` as a durable engine's model."""
 
 
 class _DurableUnitRecordCounted(_DurableUnitModel, _RecordCounted):
@@ -1288,6 +1302,172 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
 
         assert sent_parts(recorder.requests[0])[:2] == [CompactionPart(content='s', own_model=True), pinned]
         assert result.compactions[0].kept_from == 2
+
+    @pytest.mark.parametrize('durable', [False, True])
+    @pytest.mark.parametrize(('conversation', 'override'), [('never', 'always'), ('always', 'never')])
+    async def test_framing_announcement_in_model_settings_is_ignored(
+        self, conversation: FramingAnnouncement, override: FramingAnnouncement, durable: bool
+    ):
+        """Instructions and no system prompt, where the setting would add or remove the announcement.
+
+        With `durable`, the settings the model is handed are the ones an engine records.
+
+        Not a VCR test: it compares two requests the model is handed.
+        """
+
+        async def record_request(record: ModelSettings) -> tuple[object, ModelSettings | None, str]:
+            recorder = Recorder(record='<summary>s</summary>')
+            agent = Agent(
+                (_DurableUnitAnnounces if durable else _Announces)(recorder),
+                instructions='Be kind.',
+                model_settings={'framing_announcement': conversation},
+                capabilities=[InContextCompaction(model_settings=record)],
+            )
+            messages: list[ModelMessage] = [
+                ModelRequest(parts=[UserPromptPart('hi')]),
+                ModelResponse(parts=[TextPart('hello')]),
+            ]
+            await agent.run('next', message_history=messages, compact=True)
+            [(sent, info)] = recorder.compactions
+            parts = [(type(part), getattr(part, 'content', None)) for message in sent for part in message.parts]
+            return parts, info.model_settings, str(info.instructions)
+
+        with pytest.warns(UserWarning, match=r'`framing_announcement` in .* is ignored'):
+            with_key = await record_request({'framing_announcement': override, 'max_tokens': 50})
+        assert with_key == await record_request({'max_tokens': 50})
+
+    async def test_framing_announcement_in_model_settings_warns_once_not_each_run(self):
+        """Not a VCR test: the warning is raised when the capability is built, before any request."""
+        with pytest.warns(UserWarning) as caught:
+            agent = Agent(
+                FunctionModel(Recorder(record='<summary>s</summary>')),
+                capabilities=[InContextCompaction(model_settings={'framing_announcement': 'never'})],
+            )
+            for _ in range(2):
+                await agent.run('next', message_history=history(), compact=True)
+
+        assert [str(warning.message) for warning in caught] == [
+            '`framing_announcement` in `InContextCompaction(model_settings=...)` is ignored: '
+            "the record request's announcement is the same as without it."
+        ]
+
+    async def test_model_settings_apply_to_the_record_request_alone(self):
+        """Not a VCR test: it compares the merged settings the model and its token count are handed."""
+        recorder = Recorder(record='<summary>s</summary>')
+        conversation: ModelSettings = {'max_tokens': 100, 'temperature': 0.5, 'extra_headers': {'X-A': '1', 'X-B': '1'}}
+        record: ModelSettings = {
+            'max_tokens': 3000,
+            'timeout': 120,
+            'tool_choice': 'none',
+            'extra_headers': {'x-b': '2'},
+        }
+        counted = _RecordCounted(recorder)
+        agent = Agent(
+            counted,
+            model_settings=conversation,
+            tools=[search],
+            capabilities=[InContextCompaction(model_settings=record)],
+        )
+        limits = UsageLimits(per_request_input_tokens_limit=1_000, count_tokens_before_request=True)
+
+        await agent.run('next', message_history=history(), compact=True, usage_limits=limits)
+
+        [(_, info)] = recorder.compactions
+        merged: ModelSettings = {
+            'max_tokens': 3000,
+            'temperature': 0.5,
+            'timeout': 120,
+            'tool_choice': 'none',
+            'extra_headers': {'X-A': '1', 'x-b': '2'},
+        }
+        assert info.model_settings == merged
+        assert counted.counted_settings == [merged, conversation]
+
+    async def test_credential_header_in_model_settings_does_not_warn_without_a_durable_unit(self):
+        """Not a VCR test: the warning is about what a durable unit records, not what a provider is sent."""
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(
+            FunctionModel(recorder),
+            capabilities=[InContextCompaction(model_settings={'extra_headers': {'Authorization': 'a'}})],
+        )
+
+        # The suite turns warnings into errors, so a deprecation warning here fails the test.
+        await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.model_settings == {'extra_headers': {'Authorization': 'a'}}
+
+    async def test_resolved_settings_win_over_model_settings(self):
+        """Not a VCR test: the order settings are merged in is the same for every provider."""
+
+        @dataclass
+        class Resolve(AbstractCapability[AgentDepsT]):
+            async def resolve_model_settings(
+                self, ctx: ModelResolutionContext[AgentDepsT], *, model: Model
+            ) -> ModelSettings:
+                return {'max_tokens': 7}
+
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(
+            FunctionModel(recorder), capabilities=[Resolve(), InContextCompaction(model_settings={'max_tokens': 3000})]
+        )
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.model_settings == {'max_tokens': 7}
+
+    @pytest.mark.parametrize('choice', ['required', ['search']])
+    def test_a_tool_choice_in_model_settings_that_forces_a_call_is_rejected(self, choice: ToolChoice):
+        """Not a VCR test: the capability is rejected when it's built, before any request."""
+        with pytest.raises(ValueError, match=r"can't set `tool_choice=.*`'auto'` or `'none'`"):
+            InContextCompaction(model_settings={'tool_choice': choice})
+
+    @pytest.mark.parametrize(
+        ('choice', 'sent_choice'),
+        [
+            ('auto', 'auto'),
+            ('none', 'none'),
+            (ToolOrOutput(function_tools=['search']), ToolOrOutput(function_tools=['search'])),
+            (None, None),
+            # An empty list forces nothing, and is converted like the conversation's.
+            ([], ToolOrOutput(function_tools=[])),
+        ],
+    )
+    async def test_a_tool_choice_in_model_settings_that_allows_text_is_accepted(
+        self, choice: ToolChoice, sent_choice: ToolChoice
+    ):
+        """Not a VCR test: it reads the settings the model is handed."""
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent(
+            FunctionModel(recorder),
+            tools=[search],
+            capabilities=[InContextCompaction(model_settings={'tool_choice': choice})],
+        )
+
+        await agent.run('next', message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.model_settings == {'tool_choice': sent_choice}
+
+    @pytest.mark.parametrize(
+        ('entry', 'expected'),
+        [
+            pytest.param('InContextCompaction', None, id='without'),
+            pytest.param(
+                {'InContextCompaction': {'model_settings': {'max_tokens': 3000}}}, {'max_tokens': 3000}, id='with'
+            ),
+        ],
+    )
+    async def test_loads_from_a_spec(self, entry: str | dict[str, object], expected: ModelSettings | None):
+        """Not a VCR test: spec loading builds the capability without talking to a provider."""
+        recorder = Recorder(record='<summary>s</summary>')
+        agent = Agent.from_spec({'capabilities': [entry]}, custom_capability_types=[InContextCompaction])
+
+        await agent.run('next', model=FunctionModel(recorder), message_history=history(), compact=True)
+
+        [(_, info)] = recorder.compactions
+        assert info.model_settings == expected
 
     async def test_leaves_a_context_overflow_to_the_next_handler(self):
         recorder = Recorder()
