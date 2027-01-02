@@ -6,7 +6,7 @@ from pytest_mock import MockerFixture
 from pydantic_ai import BinaryContent, DocumentUrl
 from pydantic_ai._json_schema import InlineDefsJsonSchemaTransformer
 from pydantic_ai.agent import Agent
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
 from pydantic_ai.profiles.cohere import cohere_model_profile
 from pydantic_ai.profiles.deepseek import deepseek_model_profile
 from pydantic_ai.profiles.grok import grok_model_profile
@@ -291,15 +291,16 @@ async def test_azure_document_input_not_supported(allow_model_requests: None):
     agent = Agent(model)
 
     with pytest.raises(
-        UserError,
+        ModelFeatureUnsupportedError,
         match=r"Azure's Chat Completions API does not support document input.*OpenAIResponsesModel",
-    ):
+    ) as exc_info:
         await agent.run(
             [
                 'Summarize this document',
                 BinaryContent(data=b'%PDF-1.4 test', media_type='application/pdf'),
             ]
         )
+    assert exc_info.value.feature == 'document_input'
 
 
 async def test_azure_document_url_input_not_supported(allow_model_requests: None):
@@ -312,10 +313,11 @@ async def test_azure_document_url_input_not_supported(allow_model_requests: None
     agent = Agent(model)
 
     with pytest.raises(
-        UserError,
+        ModelFeatureUnsupportedError,
         match=r"Azure's Chat Completions API does not support document input.*OpenAIResponsesModel",
-    ):
+    ) as exc_info:
         await agent.run(['Summarize this document', DocumentUrl(url='https://example.com/test.pdf')])
+    assert exc_info.value.feature == 'document_input'
 
 
 def test_azure_provider_foundry_serverless_endpoint():

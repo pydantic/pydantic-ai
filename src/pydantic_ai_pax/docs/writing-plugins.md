@@ -114,7 +114,7 @@ Thirteen `async` methods fire outside the agent run, in the shell:
 | Method | When | Event fields | Can change things? |
 |---|---|---|---|
 | `on_session_start` | Pax has started, before the first prompt, or the plugin loaded mid-session; for a session-scoped plugin, also when a live session opens (`host.live.open` or `new`, as the web UI does) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)); it fires on every load | `agent`, `conversation_chosen`, `reason`: `startup`, `enabled`, `reloaded`, or `requested` | no |
-| `on_session_end` | Pax is quitting, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
+| `on_session_end` | Pax is quitting, also on `SIGTERM` or `SIGHUP`, with `reason='exit'`, or the plugin is unloading; for a session-scoped plugin, also when its session closes (idle for an hour, or `host.live.close`, with `reason='exit'`) or moves to another folder under `pax --web` ([Several live sessions](#several-live-sessions)) | `reason`: `exit`, `eof`, or `error` | no |
 | `on_turn_start` | you pressed Enter on a prompt, a plugin sent one with `send_input`, a background task woke the session, or a resumed session continues a pending approval or question | `text`, `automated` | yes: edit `event.text`, or `event.cancel()`; after the hook, any `$MODEL[+EFFORT]`/`+EFFORT` word left in `text` applies for that turn and is removed before the model sees the prompt |
 | `on_turn_end` | the turn finished, failed, or was interrupted | `text`, `outcome`, `result`, `error` | no |
 | `on_conversation_changed` | the shell switched conversations, or the current one got a new title | `conversation_id`, `title` | no |
@@ -150,9 +150,9 @@ startup or preventing other handlers from running.
 
 `on_conversation_changed` receives a `ConversationChanged` event after `/new`, `/clear`,
 and `/resume`, when the first prompt of a new conversation gives it a title, and when
-background naming, a rename in the `/resume` browser, or `host.sessions.rename` retitles the current
-conversation.
-`title` is `None` until the first prompt is saved. A startup `--resume SESSION-ID`, a `--continue`
+background naming, `/rename`, a rename in the `/resume` browser, or `host.sessions.rename` retitles the
+current conversation.
+`title` is `None` until the first prompt or a `/rename` is saved. A startup `--resume SESSION-ID`, a `--continue`
 that finds a session, `--session-id`, or `--fork-session` is applied before plugins load, so `on_session_start` already sees that
 conversation in `host.conversation`, and `SessionStart.conversation_chosen` says so; a session
 picked from the `--resume` browser arrives as this event. The event fires once per change,
@@ -762,6 +762,7 @@ screen. Only changed cells paint. PageUp/PageDown and mouse-wheel input scroll
 output without changing the draft. New output does not move a scrolled view.
 A mouse drag selects painted cells, a double-click a word, and a triple-click a line, and
 releasing the button copies them to the clipboard, with no line break where the panel wrapped a line.
+An answer's code block wider than the panel pans sideways under a scrollbar; copies and selections leave the scrollbar out.
 On exit, the retained transcript prints into native terminal scrollback.
 Resize, theme changes, and returning from a menu repaint from the transcript.
 Assistant Markdown renders again at the new width and theme once its part
@@ -1267,7 +1268,7 @@ status row still name the selected one, and `/compact` and session naming (witho
 `sessions.naming_model`) run on it. It isn't entered: `async with` it around requests you send,
 so its client closes after them, unless `model` is `None`: the agent's own model may be in use by a
 run or task, so never enter that one. `conversation_id` is the ID `--resume` restores it by, and
-`title` its saved title (`None` until the first prompt is saved); `on_conversation_changed` says
+`title` its saved title (`None` until the first prompt or a `/rename` is saved); `on_conversation_changed` says
 when either changes. `await resume(conversation_id)` switches to a saved conversation and
 shows its history, as `/resume ID` does, returning the notice to show: it only restores
 history, never runs the model or replays a tool. Call it between turns, for example from
@@ -1284,7 +1285,8 @@ receives `on_conversation_changed`; when the ID changed, the status row starts a
 Resuming the conversation already held only shows its history again. An in-memory
 `Transcript` has nothing saved, so its `resume` raises `LookupError`.
 
-A captured `!command` runs locally or in the conversation's `/workspace` sandbox. It appends a
+A captured `!command` runs locally or in the conversation's `/workspace` sandbox, and is refused, running
+nothing, when the workspace the conversation last worked in isn't available. A command that runs appends a
 `ModelRequest` with one `ShellOutputPart` (`pax.shell_output`) holding the completion status,
 stdout and stderr. Match
 `ShellOutputPart` from `pydantic_ai_pax.runtime.shell_parts` to read the output from `host.conversation`. Its `command` and `exit_code`

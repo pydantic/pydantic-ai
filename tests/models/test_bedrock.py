@@ -71,7 +71,9 @@ from pydantic_ai.capabilities import AbstractCapability, NativeTool
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
+    ModelFeatureUnsupportedError,
     ModelHTTPError,
+    ModelRequestRejectedError,
     ModelRetry,
     ModelTimeoutError,
     UsageLimitExceeded,
@@ -93,7 +95,7 @@ from pydantic_ai.providers import Provider
 from pydantic_ai.providers.gateway import gateway_provider
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.tools import Tool, ToolDefinition
 from pydantic_ai.usage import RunUsage, UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -336,6 +338,26 @@ async def test_gateway_bedrock_openai_converse(
     assert isinstance(response, ModelResponse)
     assert response.model_name == model_name
     assert response.finish_reason == 'stop'
+
+
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_bedrock_tool_name_outside_charset_hint(
+    allow_model_requests: None,
+    bedrock_provider: BedrockProvider,
+):
+    """Converse rejects a dotted tool name with a 400; the error hints at the tool and how to rename it."""
+    model = BedrockConverseModel('us.anthropic.claude-haiku-4-5-20251001-v1:0', provider=bedrock_provider)
+    agent = Agent(model, tools=[Tool(lambda: 'ok', name='admin.tools.list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
 
 
 @pytest.mark.vcr()
@@ -7476,7 +7498,9 @@ async def test_uploaded_file_no_extension_defaults_to_octet_stream(
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     agent = Agent(model)
 
-    with pytest.raises(UserError, match='Unsupported media type for Bedrock UploadedFile: application/octet-stream'):
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile: application/octet-stream'
+    ) as exc_info:
         await agent.run(
             [
                 'Analyze this file',
@@ -7485,6 +7509,8 @@ async def test_uploaded_file_no_extension_defaults_to_octet_stream(
                 ),  # No extension, defaults to octet-stream
             ]
         )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 async def test_uploaded_file_unsupported_media_type(allow_model_requests: None, bedrock_provider: BedrockProvider):
@@ -7492,7 +7518,9 @@ async def test_uploaded_file_unsupported_media_type(allow_model_requests: None, 
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     agent = Agent(model)
 
-    with pytest.raises(UserError, match='Unsupported media type for Bedrock UploadedFile'):
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile'
+    ) as exc_info:
         await agent.run(
             [
                 'Analyze this file',
@@ -7501,6 +7529,8 @@ async def test_uploaded_file_unsupported_media_type(allow_model_requests: None, 
                 ),
             ]
         )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 async def test_uploaded_file_image(bedrock_provider: BedrockProvider):
@@ -8224,8 +8254,25 @@ async def test_document_url_unsupported_format(bedrock_provider: BedrockProvider
         ModelRequest(parts=[UserPromptPart(content=['Summarize this document', doc_url])]),
     ]
 
-    with pytest.raises(UserError, match='Unsupported document format: rtf'):
+    with pytest.raises(ModelFeatureUnsupportedError, match='Unsupported document format: rtf') as exc_info:
         await model._map_messages(req, ModelRequestParameters(), None)  # type: ignore[reportPrivateUsage]
+    assert exc_info.value.feature == 'document_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
+
+
+async def test_binary_content_unsupported_document_format(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
+    """Binary document content with an unsupported format raises the feature error naming this model.
+
+    Not a VCR test: the model refuses the document while mapping, before any request is sent.
+    """
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+
+    with pytest.raises(ModelFeatureUnsupportedError, match='Unsupported document format: rtf') as exc_info:
+        await Agent(model).run(['Summarize this document', BinaryContent(b'{\\rtf1 hi}', media_type='application/rtf')])
+    assert exc_info.value.feature == 'document_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 async def test_response_speech_part_raises_user_error(bedrock_provider: BedrockProvider):
@@ -8251,13 +8298,17 @@ async def test_uploaded_file_unsupported_video_media_type(
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     agent = Agent(model)
 
-    with pytest.raises(UserError, match='Unsupported media type for Bedrock UploadedFile: video/avi'):
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile: video/avi'
+    ) as exc_info:
         await agent.run(
             [
                 'Describe this video',
                 UploadedFile(file_id='s3://bucket/video.avi', provider_name='bedrock', media_type='video/avi'),
             ]
         )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 async def test_uploaded_file_audio_not_supported(allow_model_requests: None, bedrock_provider: BedrockProvider):
@@ -8265,13 +8316,30 @@ async def test_uploaded_file_audio_not_supported(allow_model_requests: None, bed
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
     agent = Agent(model)
 
-    with pytest.raises(UserError, match='Audio files are not supported for Bedrock UploadedFile'):
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Audio files are not supported for Bedrock UploadedFile'
+    ) as exc_info:
         await agent.run(
             [
                 'Transcribe this audio',
                 UploadedFile(file_id='s3://bucket/audio.wav', provider_name='bedrock', media_type='audio/wav'),
             ]
         )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
+
+    # Audio types with no Bedrock format take the unsupported-media-type branch.
+    with pytest.raises(
+        ModelFeatureUnsupportedError, match='Unsupported media type for Bedrock UploadedFile: audio/mp4'
+    ) as exc_info:
+        await agent.run(
+            [
+                'Transcribe this audio',
+                UploadedFile(file_id='s3://bucket/audio.m4a', provider_name='bedrock', media_type='audio/mp4'),
+            ]
+        )
+    assert exc_info.value.feature == 'uploaded_file_input'
+    assert exc_info.value.model_name == 'us.amazon.nova-pro-v1:0'
 
 
 @pytest.mark.vcr()

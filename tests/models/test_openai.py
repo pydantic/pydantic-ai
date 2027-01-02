@@ -820,6 +820,23 @@ async def test_openai_service_tier_ultrafast_rejected_on_chat(allow_model_reques
         await Agent(model).run('Say hi.', model_settings=OpenAIChatModelSettings(openai_service_tier='ultrafast'))
 
 
+@pytest.mark.vcr(additional_matchers=['body'])
+async def test_openai_chat_tool_name_outside_charset_hint(allow_model_requests: None, openai_api_key: str) -> None:
+    """OpenAI Chat rejects a dotted tool name with a 400; the error hints at the tool and how to rename it."""
+    model = OpenAIChatModel('gpt-4.1-mini', provider=OpenAIProvider(api_key=openai_api_key))
+    agent = Agent(model, tools=[Tool(lambda: 'ok', name='admin.tools.list')])
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('Call the tool.')
+
+    assert isinstance(exc_info.value, ModelRequestRejectedError)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.hint == (
+        'This API only accepts letters, digits, `_` and `-` in a tool name, which rules out '
+        "'admin.tools.list'. Rename a tool with `name=` where it is defined or with `.renamed()` on its toolset, "
+        'or change the prefix that adds the characters'
+    )
+
+
 def test_service_tier_comes_from_response(allow_model_requests: None) -> None:
     c = completion_message(ChatCompletionMessage(content='hello', role='assistant'))
     mock_client = MockOpenAI.create_mock(c.model_copy(update={'service_tier': 'default'}))
@@ -2217,10 +2234,11 @@ async def test_document_input_not_supported(
     agent = Agent(m)
 
     with pytest.raises(
-        UserError,
+        ModelFeatureUnsupportedError,
         match="'openai' provider does not support document input via the Chat Completions API",
-    ):
+    ) as exc_info:
         await agent.run(['Summarize this document', content])
+    assert exc_info.value.feature == 'document_input'
 
 
 async def test_document_as_binary_content_input_with_tool(
@@ -7702,8 +7720,11 @@ async def test_openai_provider_with_azure_client_uses_azure_behavior(
             assert model.profile.get('supported_document_media_types') == snapshot(
                 frozenset({'text/csv', 'text/html', 'text/markdown', 'text/plain'})
             )
-            with pytest.raises(UserError, match="Azure's Chat Completions API does not support document input"):
+            with pytest.raises(
+                ModelFeatureUnsupportedError, match="Azure's Chat Completions API does not support document input"
+            ) as exc_info:
                 await Agent(model).run([BinaryContent(data=b'%PDF-1.4 test', media_type='application/pdf')])
+            assert exc_info.value.feature == 'document_input'
 
             profiles: list[tuple[ModelProfile | Callable[[ModelProfile], ModelProfile], bool | None]] = [
                 ({}, False),

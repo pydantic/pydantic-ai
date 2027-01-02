@@ -152,9 +152,9 @@ def timestamp(value: object) -> datetime:
         return datetime.now(UTC)
 
 
-def title_text(value: str) -> str:
+def title_text(value: str, *, limit: int | None = 100) -> str:
     """One line of printable text for a browser card."""
-    return ' '.join(''.join(c for c in value if c.isprintable() or c.isspace()).split())[:100]
+    return ' '.join(''.join(c for c in value if c.isprintable() or c.isspace()).split())[:limit]
 
 
 def imported_context(
