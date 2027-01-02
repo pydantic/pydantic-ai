@@ -9,7 +9,7 @@ is trimmed through it.
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterable
+from collections.abc import AsyncGenerator, AsyncIterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -850,12 +850,18 @@ def _refusal(kind: str) -> httpx2.Response:
     return httpx2.Response(status_code, json={'error': error})
 
 
-def _cut_off_turn(cut_off: str, response_id: str = 'resp_cut') -> httpx2.Response:
+def _cut_off_turn(
+    cut_off: str, response_id: str = 'resp_cut', item_ids: Sequence[tuple[str, str]] = ()
+) -> httpx2.Response:
+    """A streamed turn that drops after the items `cut_off` names, with each `(old, new)` of `item_ids` swapped in."""
     response = {**_failed_response_json(None), 'id': response_id, 'status': 'in_progress'}
     events: list[dict[str, Any]] = [{'type': 'response.created', 'response': response}, *_CUT_OFF_ITEMS[cut_off]]
+    content = _sse(*({**event, 'sequence_number': i} for i, event in enumerate(events)))
+    for old, new in item_ids:
+        content = content.replace(old.encode(), new.encode())
     return httpx2.Response(
         200,
-        stream=_DroppedStream(_sse(*({**event, 'sequence_number': i} for i, event in enumerate(events)))),
+        stream=_DroppedStream(content),
         headers={'content-type': 'text/event-stream'},
     )
 
@@ -982,6 +988,110 @@ async def test_openai_previous_response_id_auto_continues_from_a_cut_off_respons
     await _continue_after_cut_off(transport)
 
     assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_cut']
+
+
+class _ScriptedTransport(httpx2.AsyncHTTPTransport):
+    """Answers one request with `response`, and sends nothing.
+
+    Subclasses the network transport, not `httpx2.MockTransport`, so that the cassette doesn't record the answer.
+    """
+
+    def __init__(self, response: httpx2.Response) -> None:
+        super().__init__()
+        self.responses = [response]
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return self.responses.pop()
+
+
+_ISSUED_MESSAGE_ID = 'msg_0f3a9c1e7b5d2a4800695c1e2c9f7481969e0a1b2c3d4e5f60'
+_ISSUED_FUNCTION_CALL_ID = 'fc_0f3a9c1e7b5d2a4800695c1e2d1a8c81969e0a1b2c3d4e5f60'
+_ISSUED_CALL_ID = 'call_Q7mZ2xK9vLp4sT6wY8bN3dRf'
+
+_RESENT_WITH_ISSUED_IDS: dict[str, list[dict[str, object]]] = {
+    'text': [
+        {
+            'role': 'assistant',
+            'id': _ISSUED_MESSAGE_ID,
+            'content': [{'type': 'output_text', 'text': 'Partial', 'annotations': list[object]()}],
+            'type': 'message',
+            'status': 'completed',
+        }
+    ],
+    'first-function-call': [
+        {
+            'name': 'lookup',
+            'arguments': '{}',
+            'call_id': _ISSUED_CALL_ID,
+            'type': 'function_call',
+            'id': _ISSUED_FUNCTION_CALL_ID,
+        },
+        {
+            'type': 'function_call_output',
+            'call_id': _ISSUED_CALL_ID,
+            'output': 'The tool call was interrupted before a result was produced.',
+        },
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    'cut_off,item_ids',
+    [
+        pytest.param('text', [('msg_cut', _ISSUED_MESSAGE_ID)], id='text'),
+        pytest.param(
+            'first-function-call',
+            [('fc_cut', _ISSUED_FUNCTION_CALL_ID), ('call_cut', _ISSUED_CALL_ID)],
+            id='first-function-call',
+        ),
+    ],
+)
+async def test_openai_previous_response_id_auto_resends_after_openai_refuses_the_response(
+    allow_model_requests: None,
+    openai_api_key: str,
+    request_capture: RequestCapture,
+    cut_off: str,
+    item_ids: list[tuple[str, str]],
+):
+    """OpenAI refuses to continue from a response it doesn't hold, and accepts the request sent once more with the
+    cut-off turn, and its item IDs, as input.
+
+    The cut-off turn is scripted, with IDs OpenAI never issued, since no real provider drops a stream on demand. Only
+    the two requests after it are in the cassette.
+    """
+    response_id = 'resp_0f3a9c1e7b5d2a4800695c1e2b3d4c81969e0a1b2c3d4e5f60'
+    scripted = httpx2.AsyncClient(transport=_ScriptedTransport(_cut_off_turn(cut_off, response_id, item_ids)))
+    agent = Agent(model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'known value'  # pragma: no cover
+
+    async with AsyncOpenAI(api_key='test', http_client=scripted, max_retries=0) as client:
+        model = OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(openai_client=client))
+        with capture_run_messages() as history, pytest.raises(ModelAPIError):
+            async with agent.run_stream('Look up a value', model=model) as result:
+                await result.get_output()
+
+    async with AsyncOpenAI(api_key=openai_api_key, http_client=request_capture.client, max_retries=0) as client:
+        model = OpenAIResponsesModel('gpt-6.1-sol', provider=OpenAIProvider(openai_client=client))
+        continued = await agent.run(
+            'Reply with the single word: done.',
+            model=model,
+            message_history=history,
+            # A new tool call would take a further request.
+            model_settings=OpenAIResponsesModelSettings(tool_choice='none'),
+        )
+
+    refused, resent = request_capture.bodies('/responses')
+    assert refused['previous_response_id'] == response_id
+    assert 'previous_response_id' not in resent
+    assert resent['input'] == [
+        {'role': 'user', 'content': 'Look up a value'},
+        *_RESENT_WITH_ISSUED_IDS[cut_off],
+        {'role': 'user', 'content': 'Reply with the single word: done.'},
+    ]
+    assert continued.output == snapshot('done')
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
