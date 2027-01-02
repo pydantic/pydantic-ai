@@ -2033,7 +2033,9 @@ async def test_openai_conversation_id_answers_calls_behind_a_later_cut_off_respo
         server.rejects_waiting_calls = True
         await model.request([*history, _continue(_returned('call_9'))], _CONVERSATION, _LOOKUP_PARAMETERS)
 
-    assert _sent(server.bodies[-1]) == ['out:call_1', 'out:call_2', 'user', 'call:call_9', 'out:call_9', 'user']
+    # An output the conversation already holds for one of that response's calls isn't sent again.
+    own_output = [] if known_output_held else ['out:call_1']
+    assert _sent(server.bodies[-1]) == [*own_output, 'out:call_2', 'user', 'call:call_9', 'out:call_9', 'user']
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
@@ -2115,6 +2117,102 @@ async def test_openai_conversation_id_raises_a_refusal_it_does_not_recover_from(
     assert server.requests.count('create') == 1
     assert 'retrieve' not in server.requests
     assert server.requests.count('list') <= 1
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_leaves_a_refusal_alone_when_continuing_from_an_incomplete_response(
+    allow_model_requests: None,
+):
+    """The request continued from an `'incomplete'` response, so an earlier cut-off stream doesn't start a recovery.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = _WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await _cut_off_history(server, model, _call_item('call_0'), response_id='resp_old', stored=False)
+        history = await _cut_off_history(
+            server,
+            model,
+            _call_item('call_1'),
+            _call_item('call_2'),
+            history=[*history, ModelRequest(parts=[_returned('call_0')])],
+        )
+        history[-1] = replace(message(history, ModelResponse, index=-1), state='incomplete')
+        with pytest.raises(ModelHTTPError):
+            await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert server.requests == ['list', 'create']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_auto_ignores_the_cut_off_response_of_another_conversation(
+    allow_model_requests: None,
+):
+    """With `'auto'`, a cut-off response of another Pydantic AI conversation doesn't start a recovery.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = _WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
+        cut_off = message(history, ModelResponse, index=-1)
+        own = replace(cut_off, state='complete', finish_reason='tool_call', conversation_id='mine')
+        other = replace(cut_off, conversation_id='other')
+        request = replace(_continue(_returned('call_1')), conversation_id='mine')
+        settings: OpenAIResponsesModelSettings = {'openai_conversation_id': 'auto'}
+        with pytest.raises(ModelHTTPError):
+            await model.request([*history[:-1], own, other, request], settings, _LOOKUP_PARAMETERS)
+
+    assert server.requests == ['create']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize(
+    'extra_body',
+    [
+        {'conversation': 'conv_2'},
+        {'input': [{'type': 'function_call', 'call_id': 'call_x', 'name': 'lookup', 'arguments': '{}'}]},
+    ],
+    ids=['conversation', 'input'],
+)
+async def test_openai_conversation_id_does_not_recover_when_extra_body_overrides_the_request(
+    allow_model_requests: None, extra_body: dict[str, object]
+):
+    """An `extra_body` that replaces the conversation or the input is sent once, and its refusal is raised.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = _WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
+        server.conversations['conv_2'] = [_call_item('call_other')]
+        settings: OpenAIResponsesModelSettings = {**_CONVERSATION, 'extra_body': extra_body}
+        with pytest.raises(ModelHTTPError):
+            await model.request([*history, _continue(_returned('call_1'))], settings, _LOOKUP_PARAMETERS)
+
+    assert server.requests == ['list', 'create']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_raises_the_error_of_an_accepted_resend(allow_model_requests: None):
+    """Once the resend is accepted, its stream's errors are raised like any other request's.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = _WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
+        server.turns.append(_Turn([_message_item('done')], read=0))
+        with pytest.raises(ModelAPIError) as exc_info:
+            async with _lookup_agent(model).run_stream('Continue', message_history=history) as result:
+                await result.get_output()  # pragma: no cover
+
+    assert not isinstance(exc_info.value, ModelHTTPError)
+    assert server.requests.count('create') == 2
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])

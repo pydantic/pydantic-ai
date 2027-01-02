@@ -137,7 +137,7 @@ async def batch_encode(model: OpenAIResponsesModel, request: BatchRequest) -> En
     settings.pop('max_retries', None)
     if settings.get('openai_background'):
         raise UserError('The OpenAI Batch API does not support `openai_background`.')
-    create_params, settings = await model._prepare_responses_create(  # pyright: ignore[reportPrivateUsage]
+    create_params, settings, _ = await model._prepare_responses_create(  # pyright: ignore[reportPrivateUsage]
         request.messages, settings, model_request_parameters
     )
     if settings.get('extra_headers'):

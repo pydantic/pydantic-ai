@@ -11,7 +11,6 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import cached_property
-from itertools import takewhile
 from random import random
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Self, assert_never, cast, overload
@@ -336,6 +335,8 @@ class _ResponsesRequestParams:
     text: responses.ResponseTextConfigParam | Omit
     truncation: Literal['auto', 'disabled'] | Omit
     context_management: list[ContextManagement] | Omit
+    held_response: ModelResponse | None
+    """The response the request continues from in an OpenAI conversation, if that conversation holds one."""
 
 
 class _ResponsesCreateParams(TypedDict):
@@ -1725,7 +1726,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if not tools and not history_declared_tool_names:
             tool_choice = None
 
-        previous_response_id, conversation_id, new_messages = await self._resolve_server_side_state(
+        previous_response_id, conversation_id, new_messages, held_response = await self._resolve_server_side_state(
             model_settings, messages, chained_instructions=chained_instructions, skip_cut_off=skip_cut_off
         )
         server_computer_calls = self._server_stored_computer_calls(
@@ -1809,6 +1810,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             context_management=OMIT
             if 'openai_context_management' in unsupported_settings
             else model_settings.get('openai_context_management', OMIT),
+            held_response=held_response,
         )
 
     def _place_instructions(
@@ -2103,7 +2105,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         model_request_parameters: ModelRequestParameters,
     ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent] | ResponsesWebSocketStream | ModelResponse:
         given_settings = model_settings
-        create_params, model_settings = await self._prepare_responses_create(
+        create_params, model_settings, held_response = await self._prepare_responses_create(
             messages, model_settings, model_request_parameters
         )
         if (websocket_stream := self._websocket_stream) is not None:
@@ -2126,7 +2128,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         except ModelHTTPError as error:
             if isinstance(conversation_id := create_params.get('conversation'), str):
                 return await self._resend_with_lost_call_outputs(
-                    error, conversation_id, create_params, messages, stream, model_settings, model_request_parameters
+                    error,
+                    conversation_id,
+                    held_response,
+                    create_params,
+                    stream,
+                    model_settings,
+                    model_request_parameters,
                 )
             # A 400 is the only status observed for a response the API won't continue from, see
             # https://github.com/pydantic/pydantic-ai/issues/15816.
@@ -2139,7 +2147,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             refusal = error
         # One more request, continuing from no response the run was cut off from.
         try:
-            create_params, model_settings = await self._prepare_responses_create(
+            create_params, model_settings, _ = await self._prepare_responses_create(
                 messages, given_settings, model_request_parameters, skip_cut_off=True
             )
             resent = await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
@@ -2156,8 +2164,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         self,
         refusal: ModelHTTPError,
         conversation_id: str,
+        held_response: ModelResponse | None,
         create_params: _ResponsesCreateParams,
-        messages: Sequence[ModelMessage],
         stream: bool,
         model_settings: OpenAIResponsesModelSettings,
         model_request_parameters: ModelRequestParameters,
@@ -2171,13 +2179,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         """
         # A 400 is the only status observed for a conversation that waits for a call's output, see
         # https://github.com/pydantic/pydantic-ai/issues/15816.
-        if refusal.status_code != 400 or not self.profile.get(
-            'openai_responses_rejects_cut_off_previous_response', False
+        extra_body = model_settings.get('extra_body')
+        if (
+            refusal.status_code != 400
+            or not self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
+            or held_response is None
+            or not self._run_was_cut_off(held_response)
+            # These replace what was prepared, so the lookups and the resent input would be for another request.
+            or (_utils.is_body_mapping(extra_body) and not extra_body.keys().isdisjoint(('conversation', 'input')))
         ):
             raise refusal
         try:
             answered_input = await self._answer_lost_conversation_calls(
-                messages, conversation_id, create_params['input'], model_settings
+                held_response, conversation_id, create_params['input'], model_settings
             )
             resent = (
                 None
@@ -2196,36 +2210,26 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
 
     async def _answer_lost_conversation_calls(
         self,
-        messages: Sequence[ModelMessage],
+        response: ModelResponse,
         conversation_id: str,
         sent_input: list[responses.ResponseInputItemParam],
         model_settings: OpenAIResponsesModelSettings,
     ) -> list[responses.ResponseInputItemParam] | None:
-        """`sent_input` with an interrupted output for each lost call of the conversation, or `None` if none is lost.
+        """`sent_input` with an interrupted output for each lost call of `response`, or `None` if none is lost.
 
-        A lost call is a function call of the cut-off response the conversation holds, according to OpenAI, that
-        waits in the conversation's newest items, and that neither the history holds nor `sent_input` answers. The
-        retrieve is needed because a listed item doesn't say which response made it: a call another client left
-        waiting isn't ours to answer.
+        A lost call is a function call of `response`, according to OpenAI, that waits in the conversation's newest
+        items, and that neither the history holds nor `sent_input` answers. The retrieve is needed because a listed
+        item doesn't say which response made it: a call another client left waiting isn't ours to answer. Outputs
+        the conversation already holds for `response`'s calls are left out, as OpenAI takes each only once.
         """
-        cut_off = self._cut_off_conversation_responses(messages, conversation_id)
-        if not any(self._run_was_cut_off(response) for response in cut_off):
-            return None
         extra_headers, timeout = self._build_request_options(model_settings)
         client = with_max_retries(self.client, model_settings)
         items = await client.conversations.items.list(
             conversation_id, order='desc', limit=100, extra_headers=extra_headers, timeout=timeout
         )
-        listed_ids = {item.id for item in items.data}
-        # The latest cut-off response the conversation holds is the one the request continued from.
-        response = next(
-            (response for response in cut_off if not listed_ids.isdisjoint(self._output_item_ids(response))), None
-        )
-        if response is None or response.provider_response_id is None or not self._run_was_cut_off(response):
-            return None
         own_call_ids = self._history_call_ids(response)
         waiting = self._waiting_call_ids(items.data, sent_input) - own_call_ids
-        if not waiting:
+        if not waiting or response.provider_response_id is None:
             return None
         retrieved = await client.responses.retrieve(
             response.provider_response_id, extra_headers=extra_headers, timeout=timeout
@@ -2239,30 +2243,24 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         ]
         if not lost_outputs:
             return None
+        held_call_ids = own_call_ids & {
+            item.call_id for item in items.data if isinstance(item, responses.ResponseFunctionToolCallOutputItem)
+        }
+        kept_input = [
+            item
+            for item in sent_input
+            if not (item.get('type') == 'function_call_output' and item.get('call_id') in held_call_ids)
+        ]
         # After the results sent for the response's own calls, as a run that read every call sends them, else first.
         position = max(
             (
                 index + 1
-                for index, item in enumerate(sent_input)
+                for index, item in enumerate(kept_input)
                 if item.get('type') == 'function_call_output' and item.get('call_id') in own_call_ids
             ),
             default=0,
         )
-        return [*sent_input[:position], *lost_outputs, *sent_input[position:]]
-
-    def _cut_off_conversation_responses(
-        self, messages: Sequence[ModelMessage], conversation_id: str
-    ) -> list[ModelResponse]:
-        """The responses of the conversation after the last one it's known to hold, latest first."""
-        responses_of_conversation = (
-            message
-            for message in reversed(messages)
-            if isinstance(message, ModelResponse)
-            and self.accepts_server_state(message)
-            and (message.provider_details or {}).get('conversation_id') == conversation_id
-        )
-        # The conversation holds a response that wasn't cut off whole, so no call up to it is waiting.
-        return list(takewhile(self._stream_cut_off, responses_of_conversation))
+        return [*kept_input[:position], *lost_outputs, *kept_input[position:]]
 
     @staticmethod
     def _history_call_ids(response: ModelResponse) -> set[str]:
@@ -2491,8 +2489,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         model_request_parameters: ModelRequestParameters,
         *,
         skip_cut_off: bool = False,
-    ) -> tuple[_ResponsesCreateParams, OpenAIResponsesModelSettings]:
+    ) -> tuple[_ResponsesCreateParams, OpenAIResponsesModelSettings, ModelResponse | None]:
         """Build the body arguments of a create call, and the settings that carry its request options.
+
+        Also returns the response the request continues from in an OpenAI conversation, if that conversation holds one.
 
         `skip_cut_off` is set after the API refused to continue from a cut-off response: this request then names none.
         """
@@ -2557,7 +2557,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             prompt_cache_options=prompt_cache_options,
             moderation=model_settings.get('openai_moderation', OMIT),
         )
-        return create_params, model_settings
+        return create_params, model_settings, request_params.held_response
 
     def _resolve_store(self, model_settings: OpenAIResponsesModelSettings) -> bool | Omit | None:
         if self.profile.get('openai_responses_requires_store_false', False):
@@ -3225,7 +3225,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         *,
         chained_instructions: Sequence[str],
         skip_cut_off: bool = False,
-    ) -> tuple[str | None, str | None, list[ModelMessage]]:
+    ) -> tuple[str | None, str | None, list[ModelMessage], ModelResponse | None]:
         previous_response_id_setting = model_settings.get('openai_previous_response_id')
         conversation_id_setting = model_settings.get('openai_conversation_id')
         if previous_response_id_setting is not None and conversation_id_setting is not None:
@@ -3235,10 +3235,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
 
         if conversation_id_setting is not None:
-            conversation_id, messages = await self._resolve_conversation_id(
+            conversation_id, messages, held_response = await self._resolve_conversation_id(
                 conversation_id_setting, messages, model_settings
             )
-            return None, conversation_id, messages
+            return None, conversation_id, messages, held_response
 
         previous_response_id, messages = self._resolve_previous_response_id(
             previous_response_id_setting,
@@ -3248,14 +3248,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             chained_instructions=chained_instructions,
             skip_cut_off=skip_cut_off,
         )
-        return previous_response_id, None, messages
+        return previous_response_id, None, messages, None
 
     async def _resolve_conversation_id(
         self,
         setting: Literal['auto'] | str,
         messages: list[ModelMessage],
         model_settings: OpenAIResponsesModelSettings,
-    ) -> tuple[str | None, list[ModelMessage]]:
+    ) -> tuple[str | None, list[ModelMessage], ModelResponse | None]:
         if setting == 'auto':
             # Agent runs stamp the active Pydantic AI conversation ID on the final request.
             # Direct model calls may still pass an empty message list.
@@ -3274,8 +3274,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         *,
         openai_conversation_id: str | None = None,
         pydantic_ai_conversation_id: str | None = None,
-    ) -> tuple[str | None, list[ModelMessage]]:
-        """The OpenAI conversation to send to, and the messages after the last response it holds.
+    ) -> tuple[str | None, list[ModelMessage], ModelResponse | None]:
+        """The OpenAI conversation to send to, the messages after the last response it holds, and that response.
 
         Without such a response, every message is sent, to `openai_conversation_id` if one is given, or else to
         the conversation of a response it doesn't hold.
@@ -3292,12 +3292,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 candidate = m.provider_details and m.provider_details.get('conversation_id')
                 if isinstance(candidate, str) and conversation_id in (None, candidate):
                     if await self._conversation_holds(candidate, m, model_settings):
-                        return candidate, list(reversed(trimmed_messages))
+                        return candidate, list(reversed(trimmed_messages)), m
                     # Send this response again, with what came before it, to the same conversation.
                     conversation_id = candidate
             trimmed_messages.append(m)
 
-        return conversation_id, messages
+        return conversation_id, messages, None
 
     @staticmethod
     def _stream_cut_off(response: ModelResponse) -> bool:
@@ -3307,15 +3307,6 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         ended_early = response.state == 'incomplete' and 'finish_reason' not in (response.provider_details or {})
         # An interrupted response with a finish reason arrived complete: the run stopped before acting on it.
         return (response.state == 'interrupted' or ended_early) and response.finish_reason is None
-
-    @staticmethod
-    def _output_item_ids(response: ModelResponse) -> set[str]:
-        """The IDs of the output items `response` holds, as a conversation lists them."""
-        return {
-            part.id
-            for part in response.parts
-            if not isinstance(part, NativeToolReturnPart | NativeToolSearchReturnPart) and part.id
-        }
 
     async def _conversation_holds(
         self, conversation_id: str, response: ModelResponse, model_settings: OpenAIResponsesModelSettings
@@ -3338,7 +3329,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if not self._stream_cut_off(response):
             return True
         ended_early = response.state == 'incomplete'
-        item_ids = self._output_item_ids(response)
+        item_ids = {
+            part.id
+            for part in response.parts
+            if not isinstance(part, NativeToolReturnPart | NativeToolSearchReturnPart) and part.id
+        }
         if not item_ids:
             return ended_early
         extra_headers, timeout = self._build_request_options(model_settings)
