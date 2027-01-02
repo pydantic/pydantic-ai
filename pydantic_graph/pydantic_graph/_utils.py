@@ -63,6 +63,41 @@ def _implements_run_until_complete(loop: asyncio.AbstractEventLoop) -> bool:
     return getattr(loop.run_until_complete, '__func__', None) is not asyncio.AbstractEventLoop.run_until_complete
 
 
+def is_runtime_owned_event_loop(loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether `loop` leaves both `run_until_complete()` and `is_closed()` unimplemented.
+
+    Asking such a loop whether it is closed raises a bare `NotImplementedError`. A loop that implements
+    `is_closed()` can still be asked, and replaced when it's closed.
+    """
+    return getattr(
+        loop.is_closed, '__func__', None
+    ) is asyncio.AbstractEventLoop.is_closed and not _implements_run_until_complete(loop)
+
+
+def check_event_loop(loop: asyncio.AbstractEventLoop, awaitable: object = None) -> None:
+    """Check that `loop` can be driven by a synchronous method, before anything is scheduled on it.
+
+    Args:
+        loop: The event loop that is about to be used.
+        awaitable: What was going to be run on the loop. A coroutine is closed if the check fails.
+
+    Raises:
+        UnsupportedEventLoopError: If the event loop doesn't implement `run_until_complete()`.
+    """
+    if _implements_run_until_complete(loop):
+        return
+    # Close the coroutine explicitly as we never scheduled it, to avoid a confusing
+    # "coroutine was never awaited" warning alongside the error.
+    if inspect.iscoroutine(awaitable):
+        awaitable.close()
+    raise UnsupportedEventLoopError(
+        f'The current event loop ({type(loop).__name__}) does not implement `run_until_complete()`, '
+        'which synchronous methods need in order to run their asynchronous implementation. '
+        'This is the case inside a Temporal workflow, whose event loop can only be driven by Temporal itself. '
+        'Use the asynchronous method instead, e.g. `await agent.run()` rather than `agent.run_sync()`.'
+    )
+
+
 def get_event_loop() -> asyncio.AbstractEventLoop:
     try:
         with warnings.catch_warnings():
@@ -105,17 +140,7 @@ def run_until_complete(coro: Awaitable[_T]) -> _T:
         UnsupportedEventLoopError: If the current event loop doesn't implement `run_until_complete()`.
     """
     loop = get_event_loop()
-    if not _implements_run_until_complete(loop):
-        # Close `coro` explicitly as we never scheduled it, to avoid a confusing
-        # "coroutine was never awaited" warning alongside the error.
-        if inspect.iscoroutine(coro):
-            coro.close()
-        raise UnsupportedEventLoopError(
-            f'The current event loop ({type(loop).__name__}) does not implement `run_until_complete()`, '
-            'which synchronous methods need in order to run their asynchronous implementation. '
-            'This is the case inside a Temporal workflow, whose event loop can only be driven by Temporal itself. '
-            'Use the asynchronous method instead, e.g. `await agent.run()` rather than `agent.run_sync()`.'
-        )
+    check_event_loop(loop, coro)
 
     task = asyncio.ensure_future(coro, loop=loop)
     try:

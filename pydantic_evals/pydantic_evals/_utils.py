@@ -16,7 +16,8 @@ import logfire_api
 from pydantic import TypeAdapter
 from typing_extensions import ParamSpec, TypeIs
 
-from pydantic_ai._utils import is_str_dict
+from pydantic_ai._utils import check_event_loop, is_runtime_owned_event_loop, is_str_dict
+from pydantic_ai.exceptions import UserError
 
 # Optional, not a dependency: it used to arrive only transitively, and AnyIO dropped it in 4.12.
 try:
@@ -150,7 +151,7 @@ def get_event_loop() -> asyncio.AbstractEventLoop:
     except RuntimeError:
         event_loop = None
 
-    if event_loop is None or event_loop.is_closed():
+    if event_loop is None or (not is_runtime_owned_event_loop(event_loop) and event_loop.is_closed()):
         event_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(event_loop)
     return event_loop
@@ -188,6 +189,13 @@ def run_until_complete(coro: Awaitable[T]) -> T:
     running event loop, cancels it.
     """
     loop = get_event_loop()
+    try:
+        check_event_loop(loop, coro)
+    except UserError:
+        # A runtime-owned loop's futures are its own to run, and a future of another loop is not ours.
+        if isinstance(coro, asyncio.Future) and coro.get_loop() is loop and not is_runtime_owned_event_loop(loop):
+            coro.cancel()
+        raise
     task = asyncio.ensure_future(coro, loop=loop)
     try:
         return loop.run_until_complete(task)
