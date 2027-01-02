@@ -31,6 +31,7 @@ from pydantic_ai.durable_exec._operation import (
     ToolsetValidateToolArgumentsId,
 )
 from pydantic_ai.durable_exec._operation_backend import RoleBasedOperationConfig
+from pydantic_ai.durable_exec._record_ids import replay_stable_record_ids
 from pydantic_ai.durable_exec._utils import has_retry_on_model_errors
 from pydantic_ai.exceptions import (
     ModelAPIError,
@@ -410,10 +411,11 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         *,
         handler: WrapRunHandler,
     ) -> AgentRunResult[Any]:
-        """Make the run replay-safe: durable sleeps for the agent graph's waits, and message times from a durable clock.
+        """Make the run replay-safe: durable sleeps for the graph's waits, and times and part IDs from a durable clock.
 
         A replayed durable task spawns its child tasks again and Hatchet checks each against the recorded one,
-        input included, so the run must stamp its messages with the times it stamped the first time.
+        input included, so the run must stamp its messages with the times it stamped the first time, and give the
+        capability parts it creates the ids it gave them, which a child task's input can carry.
         """
         if not self.in_durable_context:
             return await handler()
@@ -438,6 +440,7 @@ class HatchetDurability(BaseDurabilityCapability[AgentDepsT]):
         mode = 'sequential' if sequential else 'parallel_ordered_events'
         with (
             durable_clock(start),
+            replay_stable_record_ids(f'{durable_ctx.task_run_id}:{ctx.run_id}'),
             ToolManager.parallel_execution_mode(mode),
         ):
             return await super().wrap_run(ctx, handler=handler)

@@ -37,8 +37,7 @@ from . import _state
 from ._capability_parts import demote_operator_lookalike_state, effective_authority, render_capability_part
 from ._framing import resembles_frame
 from ._instructions import loaded_window_parts
-from ._utils import now_utc
-from ._uuid import uuid7
+from ._utils import new_record_id, now_utc
 from .exceptions import UserError
 from .messages import (
     Authority,
@@ -795,7 +794,7 @@ def _statement_part(statement: StateStatement, *, stored: Collection[str] = ()) 
             change=None,
             # A new statement, even when `get_state()` returned a copy of one in history: a shared `record_id` would
             # make that earlier statement look like this one wherever statements are told apart by it.
-            record_id=str(uuid7()),
+            record_id=new_record_id(),
         )
     return demote_operator_lookalike_state(part, statement.capability_id)
 
@@ -831,7 +830,7 @@ def _fresh(part: StatePart, *, content: str | StructuredContent | None) -> State
         base_hash=None,
         change=None,
         timestamp=now_utc(),
-        record_id=str(uuid7()),
+        record_id=new_record_id(),
     )
 
 

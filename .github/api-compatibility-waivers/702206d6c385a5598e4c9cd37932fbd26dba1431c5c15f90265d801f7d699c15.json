@@ -1,0 +1,5 @@
+{
+  "against": "v2.84.0",
+  "reason": "UnknownCapabilityPart.__init__(record_id): the `record_id` default factory now calls `_utils.new_record_id()`, which returns `str(uuid7())` as before unless a durable engine installed a replay-stable source (Hatchet durable task code). The default value is the same everywhere else, and no caller passes or reads the factory.",
+  "pull_request": "https://github.com/pydantic/pydantic-ai/pull/20222"
+}
