@@ -14,7 +14,7 @@ from pydantic_ai.models import known_model_names
 from pydantic_ai_pax.commands import set_completions
 from pydantic_ai_pax.config import SETTING_FIELDS, Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
-from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS, CODEX_MODELS
+from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS, CODEX_MODELS, known_chat_model_names
 from pydantic_ai_pax.plugins.menus import FieldRow
 from pydantic_ai_pax.ui.menus import field_menu
 from pydantic_ai_pax.ui.menus.field_menu import (
@@ -39,6 +39,8 @@ def test_rows_details_and_validation(tmp_path: Path) -> None:
     assert items[0].label.startswith('model') and 'openai-codex:gpt-6-astra' in items[0].label
     thinking = next(row for row in menu.rows if row.key == 'display.thinking')
     model = menu.rows[0]
+    assert not {name for name in model.choices if name.startswith('cloudflare-clairic:')}
+    assert any(name.startswith('openai:') for name in model.choices)
     assert thinking.choices == ('true', 'false')
     assert len(model.choices) > 8
     assert 'choices  true, false' in menu.details(items[2])
@@ -82,7 +84,10 @@ def test_every_flag_and_enum_offers_its_choices(tmp_path: Path) -> None:
         assert tuple(set_completions([key, ''])) == expected, key
         assert key == 'run.instructions' or rows[key].choices == expected, key
     models = rows['model'].choices
-    known = tuple(dict.fromkeys((*CODEX_MODELS, *CLAUDE_AGENT_MODELS, *known_model_names())))
+    clairic = {'cloudflare-clairic:@cf/cloudflare/clairic', 'cloudflare-clairic:@cf/cloudflare/clairic-flash'}
+    chat_names = tuple(name for name in known_model_names() if name not in clairic)
+    assert known_chat_model_names() == chat_names
+    known = tuple(dict.fromkeys((*CODEX_MODELS, *CLAUDE_AGENT_MODELS, *chat_names)))
     assert models == (*known, 'acme:plugin-model', 'anthropic:saved-model', 'chain:fast')
     context.set_setting(['model', known[-1]])
     assert SettingsSource(context, keys=['model']).rows()[0].choices == models, 'saving a model keeps its place'

@@ -1,0 +1,101 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://api.cloudflare.com/client/v4/accounts/ACCOUNT/ai/run/@cf/cloudflare/clairic
+    headers:
+      accept:
+      - "*/*"
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "326"
+      content-type:
+      - application/json
+      host:
+      - api.cloudflare.com
+    body:
+      type: json
+      content:
+        model: clairic
+        state: "Extract the vendor and total from this invoice: Acme Supplies, total $42.75."
+        fields:
+          vendor:
+            type: text
+            nullable: false
+            instructions: "Field: vendor"
+          total:
+            type: number
+            nullable: false
+            instructions: "Field: total"
+        options:
+          return_state_text: true
+          include_quantiles: false
+  response:
+    status: 200
+    headers:
+      api-version:
+      - 2026-10-01.epoch
+      cache-control:
+      - no-store
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        result:
+          model: clairic-27b
+          answers:
+            vendor:
+              type: text
+              value: Acme Supplies
+              valid: true
+              complete: true
+              decoder: parallel-ar-json-scalar-v1
+              tokens: 6
+              raw: "\"Acme Supplies\""
+              span:
+              - 48
+              - 61
+              grounding_method: literal_source
+              span_method: unique_literal_match
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9993846945557412
+              log_probability: -0.0006154948223411338
+              confidence_method: ar_sequence_probability
+            total:
+              type: number
+              value: 42.75
+              valid: true
+              complete: true
+              decoder: parallel-ar-json-scalar-v1
+              tokens: 6
+              raw: "42.75"
+              span:
+              - 69
+              - 75
+              p_null: 0
+              p_null_method: schema_disallows_null
+              confidence: 0.9997712736970432
+              log_probability: -0.0002287524648068029
+              confidence_method: ar_sequence_probability
+              span_method: unique_literal_match
+          truncated: false
+          usage:
+            state_tokens: 21
+            image_tokens: 0
+            schema_tokens: 134
+            input_tokens: 176
+            output_tokens: 12
+            passes: 6
+          state_text: "Extract the vendor and total from this invoice: Acme Supplies, total $42.75."
+        success: true
+        errors: []
+        messages: []
+  recorded_at: 2026-12-14T17:03:58.302683+00:00

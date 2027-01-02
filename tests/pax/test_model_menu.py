@@ -82,6 +82,8 @@ def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.M
     cloudflare = next(provider for provider in snapshot.providers if provider.id == 'cloudflare')
     openai = next(provider for provider in snapshot.providers if provider.id == 'openai')
     cloudflare_ids = (
+        '@cf/cloudflare/clairic',
+        '@cf/cloudflare/clairic-flash',
         '@cf/cloudflare/clef',
         '@cf/cloudflare/clef-flash',
         '@cf/meta/llama-4-scout-17b-16e-instruct',
@@ -106,6 +108,11 @@ def test_catalog_only_suggests_supported_cloudflare_models(monkeypatch: pytest.M
     assert {model.name for model in catalog() if model.provider == 'cloudflare'} == suggested
     custom = 'cloudflare:custom-model'
     assert {model.name for model in catalog(include=[custom]) if model.provider == 'cloudflare'} == suggested | {custom}
+    # Clairic answers only structured output, so no automatic suggestion offers it; an explicit choice still lists it.
+    clairic = {'cloudflare-clairic:@cf/cloudflare/clairic', 'cloudflare-clairic:@cf/cloudflare/clairic-flash'}
+    assert not any(model.provider == 'cloudflare-clairic' for model in priced)
+    assert not any(model.provider == 'cloudflare-clairic' for model in catalog())
+    assert clairic <= {model.name for model in catalog(include=clairic)}
 
 
 def test_settings_form_validates_and_converts() -> None:
