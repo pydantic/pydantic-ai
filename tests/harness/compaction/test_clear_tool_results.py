@@ -580,7 +580,7 @@ async def test_clear_tool_inputs_blanks_the_call_of_a_result_deduplicate_file_re
         for part in message.parts
         if isinstance(part, CompactionPart)
     ]
-    assert note == '1 earlier tool result was cleared to save context. Call the tool again if you need its result.'
+    assert note == 'Earlier tool results were cleared to save context. Call the tool again if you need its result.'
 
 
 async def test_clear_tool_inputs_alone_adds_no_note():

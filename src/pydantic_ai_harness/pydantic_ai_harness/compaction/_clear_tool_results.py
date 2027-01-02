@@ -53,7 +53,7 @@ class ClearToolResults(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
     This is the cheap first tier of compaction -- tool results typically dominate
     context, and the agent can re-run a tool if it needs the data again. It decides what to
     clear, not when: add `CompactionThreshold` to compact as the conversation grows. A note
-    in a `CompactionPart` says how many results were cleared.
+    in a `CompactionPart` says that results were cleared.
 
     Cache tradeoff: clearing rewrites message content, which invalidates the provider's
     prompt cache from the clear point onward (the next request pays a cache-write).  Use

@@ -175,7 +175,7 @@ can't be reached: the outermost chain then logs a warning and sets `compaction.t
 ### `ClearToolResults`
 
 `ClearToolResults(*, keep_pairs=3, placeholder='[tool result cleared]', exclude_tools=frozenset(), clear_tool_inputs=False, min_clear_tokens=None, min_clear_fraction=None, tokenizer=None, tools=None, keep_turns=None)`:
-blanks old tool results, keeping the newest `keep_pairs`, and writes a `CompactionPart` note: "N earlier
+blanks old tool results, keeping the newest `keep_pairs`, and writes a `CompactionPart` note: "Earlier
 tool results were cleared to save context. Call the tool again if you need its result." It returns `None`
 when nothing is cleared or the clear is under `min_clear_tokens` or `min_clear_fraction`, and never clears the request being answered. `keep_turns=N` replaces that count: it
 keeps the results of the last N completed user turns plus the current one, which is never cleared;

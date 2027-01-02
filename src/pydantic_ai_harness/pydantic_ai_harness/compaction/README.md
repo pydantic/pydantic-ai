@@ -981,11 +981,11 @@ nor a `dict`: clearing marks the `metadata`, so a result that can't hold the mar
 Clearing a Code Mode `run_code` result also replaces the content of each nested return in its
 `metadata['tool_returns']` with `[cleared with the enclosing result]`.
 
-Each clear also leaves a `CompactionPart` right after the standing system prompt saying "N earlier
+Each clear also leaves a `CompactionPart` right after the standing system prompt saying "Earlier
 tool results were cleared to save context. Call the tool again if you need its result.", so the
 model knows results are missing. A later clear takes the latest compaction part's place, keeping an
-earlier summary's text ahead of the note and adding up the counts. The note isn't part of the
-summary: an incremental summary update is sent the summary without it. With nothing to clear, or
+earlier summary's text ahead of the note. The note's text never changes, so a later clear misses
+the prompt cache only from the oldest result it clears on. The note isn't part of the summary: an incremental summary update is sent the summary without it. With nothing to clear, or
 less than `min_clear_tokens` to reclaim, it leaves the request to the next capability.
 
 A history held at a `CompactionThreshold` crosses it again after a few requests, and each time only
