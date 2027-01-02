@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import dataclasses
+import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
@@ -379,9 +380,35 @@ class AgentRun(Generic[AgentDepsT, OutputDataT]):
     def all_messages_json(self, *, output_tool_return_content: str | None = None) -> bytes:
         """Return all messages from [`all_messages`][pydantic_ai.agent.AgentRun.all_messages] as JSON bytes.
 
+        Args:
+            output_tool_return_content: The return content of the tool call to set in the last message.
+                This provides a convenient way to modify the content of the output tool call if you want to continue
+                the conversation and want to set the response to the output tool call. It applies once the run has
+                ended with an output tool call; otherwise the messages are returned unmodified and a `UserWarning`
+                is emitted. If `None`, the last message will not be modified.
+
         Returns:
             JSON bytes representing the messages.
         """
+        if output_tool_return_content is not None:
+            # This run's output names the tool in this history; a result an `after_run` hook returned may not.
+            graph_output = self._graph_run.output
+            if graph_output is None or graph_output.tool_name is None or graph_output.tool_call_id is None:
+                reason = 'the run has not ended with an output tool call'
+            else:
+                try:
+                    # One response can call the output tool more than once, so pick the call that produced the output.
+                    messages = _with_output_tool_return(
+                        self.all_messages(),
+                        graph_output.tool_name,
+                        output_tool_return_content,
+                        tool_call_id=graph_output.tool_call_id,
+                    )
+                except LookupError:
+                    reason = f'the last message has no return from output tool {graph_output.tool_name!r}'
+                else:
+                    return _messages.ModelMessagesTypeAdapter.dump_json(messages)
+            warnings.warn(f'`output_tool_return_content` has no effect: {reason}.', UserWarning, stacklevel=2)
         return _messages.ModelMessagesTypeAdapter.dump_json(self.all_messages())
 
     def new_messages(self) -> list[_messages.ModelMessage]:
@@ -1227,6 +1254,30 @@ def _from_legacy_shape(data: dict[str, Any], state: dict[str, Any]) -> dict[str,
     return {**restored, **{key: item for key, item in data.items() if not key.startswith('_')}}
 
 
+def _with_output_tool_return(
+    messages: list[_messages.ModelMessage], tool_name: str, return_content: str, *, tool_call_id: str | None = None
+) -> list[_messages.ModelMessage]:
+    """Copy `messages`, setting the content of the output tool's return in the last one.
+
+    Without `tool_call_id`, the first return from `tool_name` is set.
+    """
+    last_message = messages[-1]
+    for idx, part in enumerate(last_message.parts):
+        if (
+            isinstance(part, _messages.ToolReturnPart)
+            and part.tool_name == tool_name
+            and (tool_call_id is None or part.tool_call_id == tool_call_id)
+        ):
+            # Only do deepcopy when we have to modify
+            copied_messages = list(messages)
+            copied_last = deepcopy(last_message)
+            copied_last.parts[idx].content = return_content  # type: ignore[misc]
+            copied_messages[-1] = copied_last
+            return copied_messages
+
+    raise LookupError(f'No tool call found with tool name {tool_name!r}.')
+
+
 @dataclasses.dataclass
 class AgentRunResult(Generic[OutputDataT]):
     """The final result of an agent run."""
@@ -1380,18 +1431,7 @@ class AgentRunResult(Generic[OutputDataT]):
         if not self._output_tool_name:
             raise ValueError('Cannot set output tool return content when the return type is `str`.')
 
-        messages = self._state.message_history
-        last_message = messages[-1]
-        for idx, part in enumerate(last_message.parts):
-            if isinstance(part, _messages.ToolReturnPart) and part.tool_name == self._output_tool_name:
-                # Only do deepcopy when we have to modify
-                copied_messages = list(messages)
-                copied_last = deepcopy(last_message)
-                copied_last.parts[idx].content = return_content  # type: ignore[misc]
-                copied_messages[-1] = copied_last
-                return copied_messages
-
-        raise LookupError(f'No tool call found with tool name {self._output_tool_name!r}.')
+        return _with_output_tool_return(self._state.message_history, self._output_tool_name, return_content)
 
     def all_messages(self, *, output_tool_return_content: str | None = None) -> list[_messages.ModelMessage]:
         """Return the history of _messages.

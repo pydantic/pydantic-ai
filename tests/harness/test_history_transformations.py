@@ -922,6 +922,7 @@ TRANSFORM_EXEMPT: dict[str, str] = {
             'pydantic_ai.capabilities.reinject_system_prompt._without_parts',
             'pydantic_ai.capabilities.reinject_system_prompt._reinject_system_prompt',
             'pydantic_ai.run.AgentRunResult._set_output_tool_return',
+            'pydantic_ai.run._with_output_tool_return',
             'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.compact',
             'pydantic_ai_harness.compaction._clamp_oversized_messages.ClampOversizedMessages.process_history',
             'pydantic_ai_harness.compaction._manual.compact_now',
