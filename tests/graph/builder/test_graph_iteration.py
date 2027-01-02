@@ -1178,3 +1178,44 @@ async def test_async_for_raises_runtime_error_on_reducer_stop_async_iteration():
 
     assert type(exc_info.value) is RuntimeError
     assert exc_info.value.__cause__ is error
+
+
+async def test_join_edge_transform_stop_async_iteration_raises_runtime_error():
+    """A transform on an edge leaving a join arrives as a plain `RuntimeError`, like the join's reducer.
+
+    Not a VCR test: the graph makes no provider requests.
+    """
+    error = StopAsyncIteration('from a transform')
+
+    def transform(ctx: StepContext[None, None, list[int]]) -> int:
+        raise error
+
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def first(ctx: StepContext[None, None, None]) -> int:
+        return 1
+
+    total = g.join(reduce_list_append, initial_factory=list[int])
+    g.add(
+        g.edge_from(g.start_node).to(first),
+        g.edge_from(first).to(total),
+        g.edge_from(total).transform(transform).to(g.end_node),
+    )
+    graph = g.build()
+
+    async def iterate() -> None:
+        async with graph.iter() as run:
+            async for _ in run:
+                pass
+
+    async def step_through() -> None:
+        async with graph.iter() as run:
+            while True:
+                await run.next()
+
+    for drive in (iterate, step_through, graph.run):
+        with pytest.raises(RuntimeError, match='async generator raised StopAsyncIteration') as exc_info:
+            await drive()
+        assert type(exc_info.value) is RuntimeError
+        assert exc_info.value.__cause__ is error
