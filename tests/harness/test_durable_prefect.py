@@ -19,6 +19,7 @@ from uuid import UUID
 import pytest
 
 from pydantic_ai import Agent
+from pydantic_ai._utils import now_utc, override_now_utc
 from pydantic_ai.durable_exec.conformance import EngineRun
 
 from ..capability_cases import DURABLE_PREFECT, engine_table
@@ -108,6 +109,10 @@ class PrefectEngine:
         first: asyncio.Future[tuple[UUID, str | BaseException]] = asyncio.Future()
         attempts = 0
         started: _Flow | None = None
+        # The clock this run stamps with, fixed when the run starts: a retry in a later hour would otherwise
+        # stamp `LogfireMCP`'s current-hour instruction differently, miss the model-request cache key, and
+        # re-run every unit from the first model request on (#18364). #19884 tracks the product fix.
+        fixed_now = now_utc()
 
         # The flow returns nothing to persist: its output, which may be an error, goes to the suite directly.
         @flow(name=f'{agent.name}_suite', retries=1, retry_delay_seconds=0)
@@ -115,7 +120,8 @@ class PrefectEngine:
             nonlocal attempts
             attempts += 1
             try:
-                output: str | BaseException = (await agent.run(prompt)).output
+                with override_now_utc(lambda: fixed_now):
+                    output: str | BaseException = (await agent.run(prompt)).output
             # No case raises mid-run under this engine since `PydanticAIDocs` is supported (#15623).
             except Exception as error:  # pragma: lax no cover
                 output = error
