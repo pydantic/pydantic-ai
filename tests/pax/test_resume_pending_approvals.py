@@ -37,6 +37,7 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    DeferredToolRequestsEvent,
     DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
@@ -64,6 +65,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.pending_deferred import (
+    PendingCheckpoint,
     PendingDeferred,
     PendingDeferredStore,
     pending_notice,
@@ -2235,13 +2237,16 @@ async def _stop_then_follow_up(
     cancel: bool = True,
     restart: bool = False,
     code_mode: bool = False,
-    before_cancel: Callable[[str], None] | None = None,
+    before_cancel: Callable[[], None] | None = None,
+    notices: list[str] | None = None,
 ) -> PendingDeferred | None:
     """Stop a turn once `stop` is set, by cancelling it unless it fails itself, then ask what happened.
 
-    Returns the saved pause as it was at the stop.
+    Returns the saved pause as it was at the stop, and adds the unknown-outcome notices to `notices`.
     """
-    shell, _ = _shell(tmp_path, tmp_path / 'db', agent, plugins=plugins, permissions=permissions, code_mode=code_mode)
+    shell, output = _shell(
+        tmp_path, tmp_path / 'db', agent, plugins=plugins, permissions=permissions, code_mode=code_mode
+    )
     conversation_id = shell.session.summary.id
     store = shell.session.pending_deferred_store
     assert store is not None
@@ -2253,7 +2258,7 @@ async def _stop_then_follow_up(
             await stop.wait()
         row = await store.get(conversation_id)
         if before_cancel is not None:
-            before_cancel(conversation_id)
+            before_cancel()
         if cancel:
             shell.interrupts.cancel(exit_on_repeat=False)
         if not restart:
@@ -2267,6 +2272,8 @@ async def _stop_then_follow_up(
         resumed.send_input('/exit')
         await resumed.run()
         await resumed.close('exit')
+    if notices is not None:
+        notices.extend(line for line in output.getvalue().splitlines() if line.startswith('Outcome unknown'))
     return row
 
 
@@ -2279,6 +2286,7 @@ async def test_call_stopped_at_its_approval_question_did_not_run(tmp_path: Path,
     started: list[str] = []
     asked: list[str] = []
     read: list[str] = []
+    notices: list[str] = []
     stop = anyio.Event()
 
     async def fail(held: PermissionRequest) -> PermissionDecision:
@@ -2288,11 +2296,14 @@ async def test_call_stopped_at_its_approval_question_did_not_run(tmp_path: Path,
 
     agent = _scripted_agent([_command_tool(started)], [[_call('rm a')]], read)
     approver = approval_handler(fail) if how == 'failed' else _approver(asked, stop)
-    await _stop_then_follow_up(tmp_path, agent, stop, [approver], cancel=how != 'failed', restart=how == 'resumed')
+    await _stop_then_follow_up(
+        tmp_path, agent, stop, [approver], cancel=how != 'failed', restart=how == 'resumed', notices=notices
+    )
 
     assert read == [_NOT_RUN]
     assert started == []
     assert asked == ['rm a']
+    assert notices == []
 
 
 async def test_call_approved_before_the_next_question_did_not_run(tmp_path: Path) -> None:
@@ -2323,14 +2334,17 @@ async def test_calls_stopped_once_one_has_started_keep_unknown_outcome(tmp_path:
     started: list[str] = []
     asked: list[str] = []
     read: list[str] = []
+    notices: list[str] = []
     stop = anyio.Event()
 
     agent = _scripted_agent([_command_tool(started, stop)], [[_call('rm a'), _call('rm b')]], read)
-    row = await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, anyio.Event(), yes=2)])
+    plugins = [_approver(asked, anyio.Event(), yes=2)]
+    row = await _stop_then_follow_up(tmp_path, agent, stop, plugins, notices=notices)
 
     assert row is None
     assert started == ['rm a']
     assert read == [UNKNOWN_OUTCOME_TOOL_RETURN, UNKNOWN_OUTCOME_TOOL_RETURN]
+    assert notices == ['Outcome unknown, not run again: run_command (2 calls). Check their effects before continuing.']
 
 
 async def test_failed_delete_of_the_pause_starts_no_approved_call(
@@ -2448,29 +2462,73 @@ async def test_unreadable_tool_effects_keep_unknown_outcome(tmp_path: Path, monk
     assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
 
 
-async def test_malformed_saved_pause_keeps_unknown_outcome(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """A saved pause that can't be parsed leaves the cancelled turn saved, and its content out of the log.
+@pytest.mark.parametrize(
+    ('change', 'result'),
+    [
+        pytest.param(
+            """UPDATE pending_deferred SET requests_json = '{"approvals": "record-content"}'""",
+            UNKNOWN_OUTCOME_TOOL_RETURN,
+            id='malformed',
+        ),
+        pytest.param("UPDATE pending_deferred SET state = 'cancelled'", UNKNOWN_OUTCOME_TOOL_RETURN, id='settled'),
+        pytest.param("UPDATE pending_deferred SET run_id = 'other'", UNKNOWN_OUTCOME_TOOL_RETURN, id='other-run'),
+        pytest.param(
+            "UPDATE pending_deferred SET requests_json = replace(requests_json, 'rm a', 'rm z')",
+            UNKNOWN_OUTCOME_TOOL_RETURN,
+            id='other-calls',
+        ),
+        pytest.param('DELETE FROM pending_deferred', UNKNOWN_OUTCOME_TOOL_RETURN, id='deleted'),
+        pytest.param(
+            "UPDATE tool_effects SET status = 'completed'",
+            'This tool call completed, but the turn stopped before its result was recorded. It was not run again.',
+            id='completed-effect',
+        ),
+    ],
+)
+async def test_changed_records_outrank_did_not_run(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, change: str, result: str
+) -> None:
+    """A saved pause that no longer matches, or a recorded end of the call, is not overridden by "did not run".
+
+    The cancelled turn is still saved, and a pause that can't be parsed is not copied into the log.
 
     Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
     """
 
-    def corrupt(conversation_id: str) -> None:
+    def apply() -> None:
         with closing(sqlite3.connect(tmp_path / 'db' / 'sessions.db')) as conn, conn:
-            conn.execute(
-                'UPDATE pending_deferred SET requests_json = ? WHERE conversation_id = ?',
-                ('{"approvals": "record-content"}', conversation_id),
-            )
+            conn.execute(change)
 
     asked: list[str] = []
     read: list[str] = []
     stop = anyio.Event()
     agent = _scripted_agent([_command_tool([])], [[_call('rm a')]], read)
-    await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop)], before_cancel=corrupt)
+    await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop)], before_cancel=apply)
 
-    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
-    assert "Could not read the stopped turn's pending pause: ValidationError" in caplog.text
+    assert read == [result]
     assert 'Could not save cancelled turn' not in caplog.text
     assert 'record-content' not in caplog.text
+
+
+async def test_pause_vouches_only_in_a_turn_that_reports_moving_on(tmp_path: Path) -> None:
+    """A run Pax adds no capabilities to can't tell when a call starts, so its saved pause proves nothing.
+
+    Not a VCR test: it drives the pause checkpoint directly.
+    """
+    checkpoint = PendingCheckpoint(PendingDeferredStore(database=tmp_path / 'sessions.db'), lambda: 'conversation')
+    call = _call('rm a')
+    requests = DeferredToolRequests(
+        approvals=[call],
+        metadata={call.tool_call_id: {'permissions': {'action': 'command', 'subject': 'rm a', 'reason': ''}}},
+    )
+    checkpoint.tracking = True
+    await checkpoint.observe('run', [ModelResponse(parts=[call])], DeferredToolRequestsEvent(requests))
+
+    assert await checkpoint.calls_not_run('run') == frozenset()
+    checkpoint.watch()
+    assert await checkpoint.calls_not_run('run') == {'rm a'}
+    checkpoint.end_turn()
+    assert await checkpoint.calls_not_run('run') == frozenset()
 
 
 async def test_call_running_after_a_denial_keeps_unknown_outcome(tmp_path: Path) -> None:
