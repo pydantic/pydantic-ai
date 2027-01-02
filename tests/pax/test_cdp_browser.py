@@ -139,6 +139,7 @@ async def load_browser(fake_chrome: FakeChrome) -> AsyncGenerator[BrowserLoader]
     yield load
     for plugin in plugins:
         await plugin.dispatch(SessionEnd(reason='exit'))
+    assert all(process.returncode is not None for process in fake_chrome.processes)
 
 
 def _load_returns(messages: Sequence[ModelMessage]) -> list[ToolReturnPart]:

@@ -716,6 +716,7 @@ class TestCDPBrowser:
             tg.start_soon(hung_call)
             await chrome.hanging.wait()
             tg.start_soon(partial(toolset.browser_cdp, 'Runtime.evaluate', {'expression': 'document.title'}))
+        assert chrome.process.returncode is not None
         sent = commands(chrome, PAGE_SESSION)
         assert sent.index('Runtime.terminateExecution') < len(sent) - 1 - sent[::-1].index('Runtime.evaluate')
 
