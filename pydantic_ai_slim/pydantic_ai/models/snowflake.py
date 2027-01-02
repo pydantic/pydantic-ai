@@ -10,7 +10,7 @@ from pydantic import field_validator
 from typing_extensions import TypedDict, override
 
 from .. import _utils
-from ..messages import FinishReason, ModelResponse, ModelResponseStreamEvent, ThinkingPart, ToolCallPart
+from ..messages import FinishReason, ModelResponse, ModelResponseStreamEvent, PartStartEvent, ThinkingPart, ToolCallPart
 from ..profiles import ModelProfileSpec
 from ..providers import Provider
 from ..settings import ModelSettings, ThinkingLevel
@@ -296,20 +296,26 @@ class SnowflakeStreamedResponse(OpenAIStreamedResponse):
         assert isinstance(choice, _SnowflakeChunkChoice)
 
         if reasoning_details := choice.delta.reasoning_details:
+            yield from self._release_held_text()
             for detail in reasoning_details:
                 thinking_part = from_reasoning_detail(detail, self._provider_name)
                 # Key the vendor_part_id on the detail's stable `index` (not its position within
                 # the current chunk), so distinct reasoning blocks that arrive across separate
-                # chunks aren't merged into a single `ThinkingPart`.
-                vendor_id = f'reasoning_detail_{detail.type}_{detail.index}'
-                yield from self._parts_manager.handle_thinking_delta(
+                # chunks aren't merged into a single `ThinkingPart`. The reasoning generation
+                # scopes the id to this reasoning segment, so reasoning resuming after text
+                # starts a new part.
+                vendor_id = f'reasoning_detail_{detail.type}_{detail.index}_{self._reasoning_generation}'
+                for event in self._parts_manager.handle_thinking_delta(
                     vendor_part_id=vendor_id,
                     id=thinking_part.id,
                     content=thinking_part.content,
                     signature=thinking_part.signature,
                     provider_name=self._provider_name,
                     provider_details=thinking_part.provider_details,
-                )
+                ):
+                    if isinstance(event, PartStartEvent):
+                        self._advance_part_boundary('reasoning')
+                    yield event
         else:
             yield from super()._map_thinking_delta(choice)
 
