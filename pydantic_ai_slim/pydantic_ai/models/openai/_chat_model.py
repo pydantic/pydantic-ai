@@ -1595,7 +1595,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
                 image_url['detail'] = metadata.get('detail', 'auto')
             return ChatCompletionContentPartImageParam(image_url=image_url, type='image_url')
         elif item.is_audio:
-            audio_format = _CHAT_AUDIO_FORMATS.get(_utils.without_media_type_parameters(item.media_type))
+            audio_format = _CHAT_AUDIO_FORMATS.get(item.media_type)
             if audio_format is None:
                 raise ModelFeatureUnsupportedError(
                     self.model_name, file_input_feature(item), _chat_audio_format_error(item.media_type)
@@ -1626,7 +1626,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         """Map an AudioUrl to a chat completion audio content part."""
         # Checked before downloading, by the same table as binary audio, so a format the API won't take is refused
         # without fetching it.
-        audio_format = _CHAT_AUDIO_FORMATS.get(_utils.without_media_type_parameters(item.media_type))
+        audio_format = _CHAT_AUDIO_FORMATS.get(item.media_type)
         if audio_format is None:
             raise ModelFeatureUnsupportedError(
                 self.model_name, file_input_feature(item), _chat_audio_format_error(item.media_type)
