@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from types import SimpleNamespace
+from unittest.mock import Mock
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -73,26 +76,37 @@ async def test_other_errors_propagate(make_error: Callable[[], Exception]):
     assert exc_info.value is error
 
 
-async def test_installed_ddgs_reports_no_results_with_the_matched_message(monkeypatch: pytest.MonkeyPatch):
-    """Not a VCR test: every HTTP reply is stubbed inside `ddgs`, whose main client `cassetter` can't intercept.
+async def test_installed_ddgs_search_without_hits_returns_empty_list(monkeypatch: pytest.MonkeyPatch):
+    """Not a VCR test: `cassetter` can't intercept `primp`, so every reply is stubbed in the HTTP clients.
 
-    The tool matches on the exception message, so an upgrade of `ddgs` that changes it must fail here.
+    Each reply is a successful one with no hits, not a refusal. The installed `ddgs` may report that by raising,
+    which the tool recognizes by the message, so an upgrade of `ddgs` that changes the message must fail here.
     """
-    from ddgs.http_client import HttpClient
-    from ddgs.http_client2 import HttpClient2
+    import socket
 
-    class RefusedResponse:
-        status_code = 429
-        text = ''
-        content = b''
+    import httpx
+    import primp
 
-    def refuse(*args: object, **kwargs: object) -> RefusedResponse:
-        return RefusedResponse()
+    # Some engines read JSON, and an HTML page would make them fail rather than find nothing.
+    json_replies = {
+        'en.wikipedia.org': '["query", [], [], []]',
+        'grokipedia.com': '{"results": []}',
+        'leta.mullvad.net': '{"nodes": [null, null, {"data": [{"items": 1}, []]}]}',
+    }
 
-    monkeypatch.setattr(HttpClient, 'request', refuse)
-    monkeypatch.setattr(HttpClient2, 'request', refuse)
+    def reply(method: str, url: str, **kwargs: object) -> SimpleNamespace:
+        text = json_replies.get(urlsplit(url).netloc, '<html><body></body></html>')
+        return SimpleNamespace(status_code=200, url=url, text=text, content=text.encode())
 
-    with pytest.raises(DDGSException) as exc_info:
-        DDGS().text('query')
-    assert exc_info.value.args == ('No results found.',)
+    primp_client = Mock()
+    primp_client.request.side_effect = reply
+    connect = Mock(side_effect=AssertionError('`ddgs` sent a request past the stubbed HTTP clients'))
+
+    monkeypatch.setattr(primp, 'Client', Mock(return_value=primp_client))
+    monkeypatch.setattr(httpx.Client, 'request', Mock(side_effect=reply))
+    monkeypatch.setattr(socket, 'getaddrinfo', connect)
+    monkeypatch.setattr(socket.socket, 'connect', connect)
+
     assert await search(DDGS()) == [[]]
+    # Some `ddgs` versions swallow a failed request, so the result alone can't show that one was attempted.
+    connect.assert_not_called()
