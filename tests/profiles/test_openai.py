@@ -380,7 +380,10 @@ def test_openai_responses_rejects_cut_off_reasoning():
 
 
 def test_openai_responses_rejects_cut_off_previous_response():
-    """OpenAI-only, as the refusal is unverified on the endpoints that share the OpenAI profile."""
+    """OpenAI-only, as the refusal is unverified on the endpoints that share the OpenAI profile.
+
+    Not a VCR test: the claim is the resolved flag per provider, which no single recorded request can show.
+    """
     profile = openai_model_profile('gpt-5.6-luna')
     assert profile.get('openai_responses_rejects_cut_off_previous_response', False) is False
     provider_profile = OpenAIProvider.model_profile('gpt-5.6-luna')
