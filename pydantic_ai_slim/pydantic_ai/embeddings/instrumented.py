@@ -11,11 +11,10 @@ from typing import Any
 from opentelemetry.util.types import AttributeValue
 
 from pydantic_ai._instrumentation import (
-    ANY_ADAPTER,
     GEN_AI_PROVIDER_NAME_ATTRIBUTE,
     GEN_AI_REQUEST_MODEL_ATTRIBUTE,
     record_uncaught_errors,
-    serialize_unserializable,
+    serialize_any,
     server_attributes,
 )
 from pydantic_ai._warnings import CostCalculationFailedWarning
@@ -204,10 +203,7 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
 
     @staticmethod
     def serialize_any(value: Any) -> str:
-        try:
-            return ANY_ADAPTER.dump_python(value, mode='json', warnings=False)
-        except Exception:
-            return serialize_unserializable(value)
+        return serialize_any(value)
 
 
 def _embedding_cost(result: EmbeddingResult) -> Decimal | None:

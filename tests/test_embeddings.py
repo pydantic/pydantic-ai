@@ -283,6 +283,15 @@ def test_instrumented_embedding_serialize_any_emits_no_serializer_warning():
     assert caught == []
 
 
+def test_instrumented_embedding_serialize_any_non_utf8_bytes():
+    """Non-UTF-8 bytes in embedding settings fall back to base64 JSON rather than str().
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+    value = {'dimensions': 8, 'custom': b'\xff'}
+    assert InstrumentedEmbeddingModel.serialize_any(value) == {'dimensions': 8, 'custom': '_w=='}
+
+
 STSB_BERT_TINY_MODEL = 'sentence-transformers-testing/stsb-bert-tiny-safetensors'
 # Pinned so a warm HF cache is served without revalidating files against the Hub.
 # Keep in sync with the HF cache keys and warmup commands in .github/workflows/ci.yml;
