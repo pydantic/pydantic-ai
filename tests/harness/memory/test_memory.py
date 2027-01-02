@@ -991,6 +991,8 @@ class TestWriteMemory:
             ),
             pytest.param('a \na \na\n', 'a\na\n', 'appears 2 times', id='overlapping-trailing-whitespace'),
             pytest.param('- a\r\n- b\r\n- a\r\n- b\r\n', '- a\n- b', 'appears 2 times', id='ambiguous-crlf-normalized'),
+            pytest.param('- 5\r\n- 5\r\n- 5\r\n', '- 5\n- 5', 'appears 2 times', id='overlapping-crlf-normalized'),
+            pytest.param('aaa\n', 'aa', 'appears 2 times', id='overlapping-exact'),
             pytest.param('- likes pip\n', '', 'was not found', id='empty-old-text'),
             pytest.param('- likes pip\n', '   \n', 'was not found', id='whitespace-only-old-text'),
             pytest.param('Intro.\n\n## Prefs\n', 'Intro. ## Prefs', 'was not found', id='does-not-match-across-lines'),
