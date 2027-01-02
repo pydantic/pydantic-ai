@@ -1321,11 +1321,11 @@ class _Broken(TypedDict):
 _broken_kind = ToolKind('durable_compat', 'broken', args=_Broken, content=_Broken)
 
 
-class _BrokenCallPart(ToolCallPart[_Broken], kind=_broken_kind):
+class _BrokenCallPart(ToolCallPart[_Broken], kind=_broken_kind):  # pyright: ignore[reportUnusedClass]
     pass
 
 
-class _BrokenReturnPart(ToolReturnPart[_Broken], kind=_broken_kind):
+class _BrokenReturnPart(ToolReturnPart[_Broken], kind=_broken_kind):  # pyright: ignore[reportUnusedClass]
     pass
 
 
