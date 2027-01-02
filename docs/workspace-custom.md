@@ -112,6 +112,8 @@ class RootedWrites(WrapperWorkspace):
   might be refused. Override `move` and `copy` too to keep the backend's own, which can be atomic. If a
   wrapper inside it puts its policy only in its own `move` or `copy`, the outer `move` or `copy` raises
   `UserError` instead of bypassing that policy.
+- A wrapper that overrides `read_bytes` gets [`read_range`][pydantic_ai.workspaces.Workspace.read_range] built from
+  it, which reads the whole file. Override `read_range` too to read only the part.
 - The check and the write are separate calls, so a symlink swapped in between is not caught. Use a sandbox
   for untrusted commands, not path checks.
 - `ctx.workspace.backend` reaches the provider's own API and bypasses every wrapper, `read_only` included.
@@ -303,6 +305,12 @@ Supply it from a capability's [`get_workspace`](#supplying-a-workspace-from-a-ca
 
 A backend whose shell and paths aren't POSIX says so with
 [`SupportsPlatform`][pydantic_ai.workspaces.SupportsPlatform].
+
+A backend whose provider can read part of a file can implement
+[`SupportsReadRange`][pydantic_ai.workspaces.SupportsReadRange]. Without it,
+[`Workspace.read_range`][pydantic_ai.workspaces.Workspace.read_range] uses the backend's POSIX shell, not its
+`read_bytes`, so a subclass that overrides `read_bytes` must override both. On a backend
+without a shell it reads the whole file, so implement it there to bound the read.
 
 A backend whose provider can move or copy files itself can also implement
 [`SupportsMove`][pydantic_ai.workspaces.SupportsMove] and [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy].

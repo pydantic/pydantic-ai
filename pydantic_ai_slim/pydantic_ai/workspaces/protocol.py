@@ -4,6 +4,7 @@ A backend implements [`WorkspaceBackend`][pydantic_ai.workspaces.WorkspaceBacken
 [`SupportsCommands`][pydantic_ai.workspaces.SupportsCommands],
 [`SupportsFilesystem`][pydantic_ai.workspaces.SupportsFilesystem], or both, and optionally
 [`SupportsRealpath`][pydantic_ai.workspaces.SupportsRealpath],
+[`SupportsReadRange`][pydantic_ai.workspaces.SupportsReadRange],
 [`SupportsMove`][pydantic_ai.workspaces.SupportsMove], [`SupportsCopy`][pydantic_ai.workspaces.SupportsCopy],
 [`SupportsPlatform`][pydantic_ai.workspaces.SupportsPlatform] and
 [`SupportsRunInDirectory`][pydantic_ai.workspaces.SupportsRunInDirectory]. Every backend must:
@@ -55,6 +56,7 @@ __all__ = (
     'SupportsFilesystem',
     'SupportsMove',
     'SupportsPlatform',
+    'SupportsReadRange',
     'SupportsRealpath',
     'SupportsRunInDirectory',
     'WorkspacePlatform',
@@ -213,6 +215,26 @@ class SupportsFilesystem(Protocol):
 
     async def exists(self, path: str) -> bool:
         """Whether a file or directory exists at the path."""
+        ...
+
+
+@runtime_checkable
+class SupportsReadRange(Protocol):
+    """Optional native read of part of a file, for [`Workspace.read_range`][pydantic_ai.workspaces.Workspace.read_range].
+
+    Without it, `Workspace.read_range` uses the backend's POSIX shell, and on a backend without one it reads the
+    whole file and returns the part.
+    """
+
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        """Read at most `length` bytes from `offset`, however large the file is or becomes meanwhile.
+
+        `length` can be far larger than the file, so don't reserve that much memory up front.
+
+        Return fewer only at the end of the file, and `b''` from an `offset` past it. Errors are as for
+        [`SupportsFilesystem.read_bytes`][pydantic_ai.workspaces.SupportsFilesystem.read_bytes].
+        `Workspace.read_range` has checked that `offset` isn't negative and `length` is positive.
+        """
         ...
 
 

@@ -81,6 +81,8 @@ def file_agent(capabilities: Sequence[AbstractCapability[object]] = ()) -> Agent
         # A buffer that isn't `bytes` is sized too, as callers pass one and backends accept it.
         await ctx.workspace.write_bytes('docs/notes.txt', bytearray(b'hello'))  # pyright: ignore[reportArgumentType]
         text = await ctx.workspace.read_text('docs/notes.txt')
+        # Part of a file isn't its size, so none is recorded.
+        await ctx.workspace.read_range('docs/notes.txt', length=2)
         await ctx.workspace.stat('docs/notes.txt')
         await ctx.workspace.copy('docs/notes.txt', 'docs/copy.txt')
         await ctx.workspace.move('docs/copy.txt', 'docs/moved.txt')
@@ -107,6 +109,7 @@ async def test_operations_are_traced(tmp_path: Path, instrumented: Instrumented)
             {'name': 'workspace make_dir', 'status': 'UNSET', 'file.path': '<root>/docs'},
             {'name': 'workspace write_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt', 'file.size': 5},
+            {'name': 'workspace read_range', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
             {'name': 'workspace stat', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
             {'name': 'workspace copy', 'status': 'UNSET', 'file.path': '<root>/docs/notes.txt'},
             {'name': 'workspace move', 'status': 'UNSET', 'file.path': '<root>/docs/copy.txt'},
@@ -319,6 +322,7 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
         # `false`, so a command the span used up, which runs bare `nice` and exits 0, fails the test.
         await workspace.run(iter(['false']))  # pyright: ignore[reportArgumentType]
         await workspace.exists('status')
+        await workspace.read_range('status', length=1)
         return (await workspace.read_bytes()).decode()
 
     await agent.run('go', workspace=workspace)
@@ -328,6 +332,7 @@ async def test_any_override_is_one_span_with_the_call_the_tool_made(tmp_path: Pa
             {'name': 'workspace run', 'status': 'UNSET', 'process.command_args': ('true',), 'process.exit.code': 0},
             {'name': 'workspace run', 'status': 'UNSET', 'process.exit.code': 1},
             {'name': 'workspace exists', 'status': 'UNSET'},
+            {'name': 'workspace read_range', 'status': 'UNSET', 'file.path': '<root>/status'},
             {'name': 'workspace read_bytes', 'status': 'UNSET', 'file.size': 2, 'file.path': '<root>/status'},
         ]
     )

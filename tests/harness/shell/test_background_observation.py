@@ -87,8 +87,10 @@ class _WindowsWorkspaceBackend:
         self.started: bytes | None = b'134000000000000000'
         self.status: bytes = b'{"pid": 42, "exit_code": null}'
         self.commands: list[WorkspaceCommand] = []
-        self.reads: list[str] = []
+        self.loaded: list[int] = []
+        """The size of each read."""
         self.sizes_known = True
+        self.status_after_stat: bytes | None = None
         self.liveness_at: list[int] = []
         """`status.json` reads so far at each liveness check."""
         self.status_reads = 0
@@ -106,12 +108,21 @@ class _WindowsWorkspaceBackend:
         return path.endswith('.gitignore')
 
     async def read_bytes(self, path: str) -> bytes:
-        self.reads.append(path)
+        data = self._data(path)
+        self.loaded.append(len(data))
+        return data
+
+    def _data(self, path: str) -> bytes:
         if path.endswith('status.json'):
             self.status_reads += 1
             return self.status
         assert self.started is not None  # `stat` already raised for a missing start time
         return self.started
+
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        data = self._data(path)[offset : offset + length]
+        self.loaded.append(len(data))
+        return data
 
     async def write_bytes(self, path: str, data: bytes) -> None:
         raise NotImplementedError
@@ -121,6 +132,8 @@ class _WindowsWorkspaceBackend:
             raise FileNotFoundError(path)
         data = self.status if path.endswith('status.json') else self.started
         size = len(data or b'') if self.sizes_known else None
+        if self.status_after_stat is not None:
+            self.status = self.status_after_stat
         return FileEntry(name=path.rsplit('\\', 1)[-1], path=path, is_dir=False, size=size)
 
     async def list_dir(self, path: str) -> Sequence[FileEntry]:
@@ -573,18 +586,21 @@ class TestShellBackgroundEvents:
         await agent.run('start windows job', workspace=backend)
         job = recorder.backgrounded[0].job
         assert job is not None
-        for status in (b'[' * 20_000 + b']' * 20_000, b' ' * 5000 + b'{"pid": 42, "exit_code": 0}'):
-            backend.reads.clear()
+        for status in (b'[' * 20_000 + b']' * 20_000, b'{"pid": 42, "exit_code": 0}' + b' ' * 5000):
+            backend.loaded.clear()
             backend.status = status
             assert await job.status() == (True, None)
-            assert not backend.reads  # never loaded
-        # A backend reporting no size is not read either: the watcher cannot bound what it would load.
-        backend.status = b'{"pid": 42, "exit_code": 0}'
-        backend.sizes_known = False
-        backend.reads.clear()
-        assert await job.status() == (True, None)
-        assert not backend.reads
-        backend.sizes_known = True
+            assert not backend.loaded
+            # A backend reporting no size is not read either: its `read_range` may load the whole file.
+            backend.sizes_known = False
+            assert await job.status() == (True, None)
+            assert not backend.loaded
+            backend.sizes_known = True
+            # Nor does one swapped in after its size was checked load whole.
+            backend.status, backend.status_after_stat = b'{"pid": 42, "exit_code": null}', status
+            assert await job.status() == (True, None)
+            assert backend.loaded == [4097]
+            backend.status_after_stat = None
         # Under the size cap, nesting deep enough to exhaust the parser on some Pythons still reads as running.
         backend.status = b'[' * 2000 + b']' * 2000
         assert await job.status() == (True, None)

@@ -153,6 +153,13 @@ async def test_a_file_call_records_the_path_the_sandbox_read(
     ]
 
 
+async def test_read_range_reads_only_the_range_in_the_sandbox(tools: FakeRemoteTools, tmp_path: Path) -> None:
+    (tmp_path / 'f.txt').write_text('hello')
+    workspace = BubblewrapWorkspace(Workspace(LocalWorkspaceBackend(tmp_path)))
+    assert await workspace.read_range('f.txt', offset=1, length=3) == b'ell'
+    assert ['head -c 3' in call for call in tools.bwrap_calls] == [True]
+
+
 class _FailedHome:
     """A backend whose home probe fails, so the sandbox refuses to start."""
 

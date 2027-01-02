@@ -31,6 +31,7 @@ from .protocol import (
     SupportsCopy,
     SupportsFilesystem,
     SupportsMove,
+    SupportsReadRange,
     SupportsRealpath,
     WorkspaceBackend,
     WorkspaceCommand,
@@ -46,6 +47,7 @@ __all__ = ('HostWorkspaceBackend', 'host_realpath')
 _MAX_CAPTURE_BYTES = 10 * 1024 * 1024
 """Ceiling on the combined stdout and stderr a single command may produce."""
 
+_READ_CHUNK_BYTES = 1024 * 1024
 _OUTPUT_DRAIN_GRACE = 2.0
 """How long to keep reading a command's pipes after the direct child has exited."""
 
@@ -230,7 +232,13 @@ async def _wait_for(event: threading.Event) -> None:
 
 
 class HostWorkspaceBackend(
-    WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsRealpath, SupportsMove, SupportsCopy
+    WorkspaceBackend,
+    SupportsCommands,
+    SupportsFilesystem,
+    SupportsReadRange,
+    SupportsRealpath,
+    SupportsMove,
+    SupportsCopy,
 ):
     """What `LocalWorkspaceBackend` and `WindowsWorkspaceBackend` share: subprocesses and files on this machine.
 
@@ -341,18 +349,38 @@ class HostWorkspaceBackend(
     # File operations run in a thread: filesystem calls block, and must not stall the event loop.
 
     async def read_bytes(self, path: str) -> bytes:
+        return await self._read(path)
+
+    async def read_range(self, path: str, *, offset: int = 0, length: int) -> bytes:
+        if type(self).read_bytes is not HostWorkspaceBackend.read_bytes:
+            # A subclass's policy on reads, or its change to the bytes, applies here too.
+            return (await self.read_bytes(path))[offset : offset + length]
+        return await self._read(path, offset, length)
+
+    async def _read(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
         def read() -> bytes:
             self._ensure_alive()
             fd = self._open_for_read(self._path(path))
             # Check before wrapping: `os.fdopen` would reject a directory without closing the fd.
             try:
-                mode = os.fstat(fd).st_mode
-                if stat_module.S_ISDIR(mode):
+                status = os.fstat(fd)
+                if stat_module.S_ISDIR(status.st_mode):
                     raise IsADirectoryError(path)
-                if not stat_module.S_ISREG(mode):
+                if not stat_module.S_ISREG(status.st_mode):
                     raise OSError(f'not a regular file: {path!r}')
                 with open(fd, 'rb', closefd=False) as file:
-                    return file.read()
+                    if length is None:
+                        return file.read()
+                    # A huge offset can't be sought. A file in `/proc` can report no size and have contents, though
+                    # never this many.
+                    if offset >= (status.st_size or 2**40):
+                        return b''
+                    file.seek(offset)
+                    data = bytearray()
+                    # `read(n)` reserves `n` bytes up front, so ask for no more than a chunk.
+                    while chunk := file.read(min(_READ_CHUNK_BYTES, length - len(data))):
+                        data += chunk
+                    return bytes(data)
             finally:
                 os.close(fd)
 

@@ -709,6 +709,26 @@ async def test_run_journals_cwd_and_checks_it_inside_the_unit(tmp_path: Path) ->
     assert JSON_CODEC.load(WorkspaceCall, JSON_CODEC.dump(WorkspaceCall, call)) == call
 
 
+async def test_read_range_is_a_unit_that_journals_only_the_range(tmp_path: Path) -> None:
+    durability = FakeDurability()
+    agent = Agent(TestModel(), name='ws', capabilities=[LocalWorkspace(tmp_path), durability])
+    workspace = (await agent.run('go')).workspace
+    (tmp_path / 'a.txt').write_text('hello')
+
+    assert await workspace.read_range('a.txt', offset=1, length=3) == b'ell'
+    assert _workspace_units(durability) == ['ensure', 'read_range']
+    call = durability.calls[-1]
+    assert (call.path, call.offset, call.length) == ('a.txt', 1, 3)
+    assert JSON_CODEC.load(WorkspaceCall, JSON_CODEC.dump(WorkspaceCall, call)) == call
+
+    # Once the container has ended, it goes straight to the wrapped workspace.
+    bound = FakeDurability.from_agent(agent)
+    assert bound is not None
+    bound.in_container = False
+    assert await workspace.read_range('a.txt', length=2) == b'he'
+    assert _workspace_units(durability) == ['ensure', 'read_range']
+
+
 async def test_move_and_copy_are_units_that_journal_both_paths(tmp_path: Path) -> None:
     durability = FakeDurability()
     agent = Agent(TestModel(), name='ws', capabilities=[LocalWorkspace(tmp_path), durability])

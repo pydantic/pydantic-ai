@@ -16,6 +16,7 @@
             - WorkspaceBackend
             - SupportsCommands
             - SupportsFilesystem
+            - SupportsReadRange
             - SupportsRealpath
             - SupportsMove
             - SupportsCopy

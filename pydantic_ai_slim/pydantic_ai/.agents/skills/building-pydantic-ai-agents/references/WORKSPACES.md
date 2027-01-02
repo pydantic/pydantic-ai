@@ -71,6 +71,10 @@ own environment; wrappers such as `BubblewrappedWorkspace` have none), configure
 directory (absolute paths and `..` reach any file the environment can read), so check a path from the client or the
 model with `realpath` against `working_dir()` first.
 
+`await workspace.read_range(path, offset=0, length=n)` returns at most `n` bytes, natively through the backend's
+optional `SupportsReadRange`, else through its POSIX shell. A backend with neither, or a wrapper that overrides only
+`read_bytes`, reads the whole file and returns the part.
+
 `move(src, dst)` and `copy(src, dst)` take `dst` as the new path (never a directory to put `src` in), replace a file
 there and raise `IsADirectoryError` for a directory there (`NotADirectoryError` for a file there when `src` is a directory).
 They use the backend's optional `SupportsMove` / `SupportsCopy` (the local backend's `os.replace` is atomic within one
