@@ -1827,6 +1827,7 @@ def close_stopped_tool_calls(
     returns: list[ModelRequestPart] = []
     for call in calls:
         content, outcome = _stopped_call_result(effects.get(call.tool_call_id))
+        # `started` is recorded before `Permissions` holds a call, so it doesn't show that the call ran.
         if content == UNKNOWN_OUTCOME_TOOL_RETURN and call.tool_call_id in not_run:
             content = _NOT_RUN_TOOL_RETURN
         returns.append(
