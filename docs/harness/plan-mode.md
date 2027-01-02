@@ -49,7 +49,7 @@ agent = Agent(
 )
 ```
 
-Without a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) handler, the run pauses and returns the `exit_plan_mode` call as a [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output, which requires `DeferredToolRequests` in `output_type` (extractable with `plan_approval_requests(requests)`; see [deferred tools](../deferred-tools.md)). In durable engines without external event support (such as DBOS or Prefect; see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)), use the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approve))`.
+Without a [`HandleDeferredToolCalls`](../capabilities/handle-deferred-tool-calls.md) handler, the run pauses and returns the `exit_plan_mode` call as a [`DeferredToolRequests`][pydantic_ai.tools.DeferredToolRequests] output, which requires `DeferredToolRequests` in `output_type` (extractable with `plan_approval_requests(requests)`; see [deferred tools](../deferred-tools.md)). In durable engines without external event support (see [Engines](../capabilities/handle-deferred-tool-calls.md#engines)), use the two-parameter handler `HandleDeferredToolCalls(lambda ctx, requests: ask_plan_approval(requests, approve))`.
 
 ## Dynamic toggling and `Permissions`
 

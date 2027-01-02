@@ -544,10 +544,10 @@ agent = Agent(
 Gotchas:
 
 - Without a handler a held call ends the run as `DeferredToolRequests` output, like `requires_approval=True`.
-- `approval_ask` takes a resume token, which durable runs on engines other than Temporal (`TemporalDurability`),
-  AWS Lambda (`AWSLambdaDurability`) and Absurd (`AbsurdDurability`) refuse; there, pass the two-parameter handler
-  `lambda ctx, requests: ask_permissions(requests, approve)`. On those three, `approval_ask` answers in place in a
-  recorded step or activity: keep the approver quick, and on Lambda set `timeout=...`.
+- `approval_ask` takes a resume token, which durable runs on engines without external event support refuse; there,
+  pass the two-parameter handler `lambda ctx, requests: ask_permissions(requests, approve)`. Where the wait is
+  supported (such as Temporal, DBOS, Prefect, Absurd and AWS Lambda), `approval_ask` answers in place in a recorded
+  step, task or activity: keep the approver quick, and on Lambda set `timeout=...`.
 - A plain two-parameter handler runs before a token handler such as `approval_ask`, whatever the list order: a
   second handler for other approvals must skip the calls `permission_requests(requests)` returns.
 - `review=async (ctx, call) -> bool` decides, in `'auto'`, the commands no rule or `ask_commands` pattern
