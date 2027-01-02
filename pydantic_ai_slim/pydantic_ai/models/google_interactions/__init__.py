@@ -499,6 +499,8 @@ class GoogleInteractionsModel(Model[Client]):
             elif isinstance(error, APIError):
                 raise _model_errors.stream_error(self.model_name, str(error), error.body) from exc
             elif isinstance(error, TransportError | RefreshError):
+                # Only a `ContinuationInterruptedError` cause gets here. Catching google-auth's errors in this
+                # method's `except` would also map a caller's own, thrown into `request_stream`'s `yield`.
                 raise _google_common.map_google_credential_error(self.model_name, error) from exc
             raise
 
