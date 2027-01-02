@@ -731,8 +731,8 @@ class OpenAIModelProfile(ModelProfile, total=False):
     [compaction](https://pydantic.dev/docs/ai/capabilities/compaction/) leaves them out whatever the endpoint. When
     `False`, it sends none of them. When unset or `None`, they're sent only for `gpt-6.1-sol` and its dated snapshots
     on `api.openai.com`, by the host of the SDK client's base URL: not for other models, regional hosts such as
-    `eu.api.openai.com`, or services and proxies reached through `OpenAIProvider`, which need `True`. An explicit value wins, set either in the model's `profile=` or in a
-    provider subclass's `model_profile`.
+    `eu.api.openai.com`, or services and proxies reached through `OpenAIProvider`, which need `True`. An explicit value
+    wins, set either in the model's `profile=` or in a provider subclass's `model_profile`.
     """
 
     openai_responses_requires_streaming: bool

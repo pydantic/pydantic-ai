@@ -1096,8 +1096,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             return False
         # `extra_body` replaces these fields in the conversation's requests, and isn't sent to `/compact`.
         run_extra_body = model_settings.get('extra_body')
-        return not _utils.is_body_mapping(run_extra_body) or run_extra_body.keys().isdisjoint(
-            ('tools', 'reasoning', 'text', 'parallel_tool_calls')
+        return not _utils.is_body_mapping(run_extra_body) or not any(
+            name in run_extra_body for name in ('tools', 'reasoning', 'text', 'parallel_tool_calls')
         )
 
     def _compact_would_declare_differently(

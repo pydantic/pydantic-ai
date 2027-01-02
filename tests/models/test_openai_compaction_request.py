@@ -70,6 +70,13 @@ _HISTORY: list[ModelMessage] = [
 _HISTORY_INPUT: list[JsonValue] = [{'role': 'user', 'content': 'Hello'}, {'role': 'assistant', 'content': 'Hi'}]
 
 
+class _ListKeys(dict[str, object]):
+    """A mapping whose `keys()` isn't a set view."""
+
+    def keys(self) -> list[str]:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return list(super().keys())
+
+
 async def _compaction_body(
     model_name: str = 'gpt-6.1-sol',
     *,
@@ -218,6 +225,7 @@ async def test_compaction_profile_flag_overrides_the_host(
         ({'openai_reasoning_deadline': '24h'}, None),
         ({'openai_reasoning_deadline': '24h', 'openai_send_reasoning_ids': False}, None),
         ({'extra_body': {'text': {'format': {'type': 'json_object'}}}}, None),
+        ({'extra_body': _ListKeys(tools=[])}, None),
     ],
     ids=[
         'required-without-tools',
@@ -229,6 +237,7 @@ async def test_compaction_profile_flag_overrides_the_host(
         'deadline-with-effort',
         'deadline-without-reasoning-ids',
         'extra-body',
+        'extra-body-with-a-keys-list',
     ],
 )
 async def test_compaction_is_unchanged_for_a_tool_setting(
@@ -676,7 +685,9 @@ async def test_compaction_after_a_run_against_the_api(
     )
     agent = Agent(
         model,
-        instructions='You are the concierge of a hotel. Answer in one short sentence.',
+        # Over the 1,024 input tokens the API needs before it caches a prefix.
+        instructions='You are the concierge of a hotel. Answer in one short sentence.\n'
+        + '\n'.join(f'Room {room} is cleaned at {room % 12 + 1} and seats {room % 3 + 2}.' for room in range(100, 300)),
         capabilities=[NativeCompaction()],
         model_settings=OpenAIResponsesModelSettings(
             thinking='low', openai_text_verbosity='low', parallel_tool_calls=False
