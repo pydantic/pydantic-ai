@@ -10446,6 +10446,36 @@ differ.
 """
 
 
+def _narrow_loaded_part(
+    value: object, handler: pydantic.ValidatorFunctionWrapHandler
+) -> ModelRequestPart | ModelResponsePart:
+    """The typed part a loaded event's base tool part promotes to, with only its class changed.
+
+    A part instance passed in is kept. One loaded from data is promoted on a copy first, as promotion parses a core
+    kind's JSON string `content`, drops a core `tool_kind` that the data doesn't fit, and runs the kind's validators.
+    """
+    part: ModelRequestPart | ModelResponsePart = handler(value)
+    if part is value or not isinstance(part, ToolCallPart | NativeToolCallPart | ToolReturnPart | NativeToolReturnPart):
+        return part
+    if type(part) not in _BASE_TOOL_PART_TYPES or part.tool_kind is None:
+        return part
+    try:
+        if isinstance(part, ToolCallPart | NativeToolCallPart):
+            scratch = deepcopy(part.args)
+            trial = _narrow_call(replace(part, args=scratch), None)
+            rewritten = trial.args is not scratch
+        else:
+            scratch = deepcopy(part.content)
+            trial = _narrow_return(replace(part, content=scratch), None)
+            rewritten = trial.content is not scratch
+    except Exception:
+        # Loading an event must not start failing because of a user's validator, or a value that can't be copied.
+        return part
+    if rewritten or type(trial) is type(part) or trial.tool_kind != part.tool_kind:
+        return part
+    return _utils.copy_dataclass_fields(part, type(trial))
+
+
 @dataclass(repr=False, kw_only=True)
 class PartStartEvent:
     """An event indicating that a new part has started.
@@ -10458,7 +10488,7 @@ class PartStartEvent:
     index: int
     """The index of the part within the overall response parts list."""
 
-    part: ModelResponsePart
+    part: Annotated[ModelResponsePart, pydantic.WrapValidator(_narrow_loaded_part)]
     """The newly started `ModelResponsePart`."""
 
     previous_part_kind: (
@@ -10530,7 +10560,7 @@ class PartEndEvent:
     index: int
     """The index of the part within the overall response parts list."""
 
-    part: ModelResponsePart
+    part: Annotated[ModelResponsePart, pydantic.WrapValidator(_narrow_loaded_part)]
     """The complete `ModelResponsePart`."""
 
     next_part_kind: (
@@ -10634,7 +10664,7 @@ class EnqueuedMessagesEvent:
     """The delivered messages: the ones added to the run's message history, or, for content that went into a
     tool call's request, a request of its own holding the delivered `parts`."""
 
-    parts: tuple[ModelRequestPart, ...] = ()
+    parts: tuple[Annotated[ModelRequestPart, pydantic.WrapValidator(_narrow_loaded_part)], ...] = ()
     """The parts added to an existing request (the one carrying a tool call's return, or the one holding the
     user prompt), as they sit in history, or `()` when the content was added as its own `messages`."""
 
@@ -10662,7 +10692,7 @@ class ToolCallEvent:
     and [`OutputToolCallEvent`][pydantic_ai.messages.OutputToolCallEvent] together.
     """
 
-    part: ToolCallPart
+    part: Annotated[ToolCallPart, pydantic.WrapValidator(_narrow_loaded_part)]
     """The tool call to make."""
 
     _: KW_ONLY
@@ -10715,7 +10745,7 @@ class ToolResultEvent:
     and [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] together.
     """
 
-    part: ToolReturnPart
+    part: Annotated[ToolReturnPart, pydantic.WrapValidator(_narrow_loaded_part)]
     """The tool result part that will be sent back to the model."""
 
     @property

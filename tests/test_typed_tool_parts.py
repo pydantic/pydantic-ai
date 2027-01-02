@@ -827,6 +827,12 @@ async def _assert_typed_lookup_parts(agent: Agent[Any, str]) -> None:
     assert [type(event.part) for event in events if isinstance(event, FunctionToolCallEvent)] == [LookupCallPart]
     assert [type(event.part) for event in events if isinstance(event, FunctionToolResultEvent)] == [LookupReturnPart]
 
+    adapter = TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+    loaded = [adapter.validate_json(adapter.dump_json(event)) for event in events]
+    assert loaded == events
+    assert [type(event.part) for event in loaded if isinstance(event, FunctionToolCallEvent)] == [LookupCallPart]
+    assert [type(event.part) for event in loaded if isinstance(event, FunctionToolResultEvent)] == [LookupReturnPart]
+
 
 async def _tool_kinds_sent(agent: Agent[Any, str]) -> dict[str, str | None]:
     """The `tool_kind` of each function tool the model is sent on a run of `agent`."""

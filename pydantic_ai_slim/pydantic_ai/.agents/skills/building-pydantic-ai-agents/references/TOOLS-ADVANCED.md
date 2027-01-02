@@ -323,7 +323,7 @@ def check_stock(args: LookupArgs) -> LookupResult:
 - A kind can also declare `metadata=`, the shape of the `metadata` its tool returns through `ToolReturn`. Metadata stays in the history and is never sent to the model. The return part then takes both shapes, as in `ToolReturnPart[LookupResult, LookupMetadata]`. `part.typed_metadata` is the validated metadata, or `None` if it doesn't fit. Metadata doesn't change whether a part is promoted.
 - `tool_kind` is accepted by `Tool`, the `@agent.tool` / `@agent.tool_plain` / `FunctionToolset.tool` decorators and `ToolDefinition` (e.g. `replace(tool_def, tool_kind=lookup)` in `prepare`), as the `ToolKind` or its id.
 - A run raises `UserError` for a kind that isn't defined, or when the tool's parameters don't fit `args` or its return type doesn't fit `content` (a required field missing or optional, or a mismatched JSON type). Type checkers check the return type already.
-- Call and return parts are promoted whenever a `ModelResponse` / `ModelRequest` is built, so hooks and history processors can use `isinstance(part, LookupCallPart)`.
+- Call and return parts are promoted whenever a `ModelResponse` / `ModelRequest` is built, so hooks and history processors can use `isinstance(part, LookupCallPart)`. A part carried by a loaded `PartStartEvent`, `PartEndEvent`, `EnqueuedMessagesEvent`, tool call event or tool result event is promoted too, unless promotion would rewrite its data. The calls in a loaded `DeferredToolRequests` keep the base class and their `tool_kind`.
 - A history whose kind isn't defined still loads, as base parts that keep their `tool_kind`.
 
 See [Typed tool parts](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#typed-tool-parts).

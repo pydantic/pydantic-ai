@@ -9,10 +9,12 @@ import textwrap
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
+from importlib.util import find_spec
 from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import Discriminator, JsonValue, TypeAdapter, ValidationError
+from pydantic import BeforeValidator, Discriminator, JsonValue, TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
@@ -145,8 +147,11 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
     ToolAvailabilityDeltaEvent,
     ToolAvailabilityDeltaPart,
+    ToolCallEvent,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolKind,
+    ToolResultEvent,
     ToolReturn,
     ToolReturnPart,
     ToolSearchCallPart,
@@ -1153,6 +1158,321 @@ def test_event_payload_goldens() -> None:
         'event_kind': 'capability',
         'label': 'start',
     }
+
+
+class _StockArgs(TypedDict):
+    sku: str
+
+
+class _StockResult(TypedDict):
+    in_stock: bool
+
+
+_stock_kind = ToolKind('durable_compat', 'stock', args=_StockArgs, content=_StockResult)
+
+
+class _StockCallPart(ToolCallPart[_StockArgs], kind=_stock_kind):
+    pass
+
+
+class _StockReturnPart(ToolReturnPart[_StockResult], kind=_stock_kind):
+    pass
+
+
+class _StockNativeCallPart(NativeToolCallPart[_StockArgs], kind=_stock_kind):
+    pass
+
+
+class _StockNativeReturnPart(NativeToolReturnPart[_StockResult], kind=_stock_kind):
+    pass
+
+
+def _typed_part_events() -> list[AgentStreamEvent]:
+    """Each event field that carries a tool part, holding the typed part of a core kind and of a namespaced one."""
+    calls: list[ToolCallPart] = [
+        ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search'),
+        LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load'),
+        _StockCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='stock', tool_kind=_stock_kind.id),
+    ]
+    returns: list[ToolReturnPart] = [
+        ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='search'),
+        LoadCapabilityReturnPart(content={'instructions': 'loaded'}, tool_call_id='load'),
+        _StockReturnPart('check_stock', {'in_stock': True}, tool_call_id='stock', tool_kind=_stock_kind.id),
+    ]
+    native: list[ModelResponsePart] = [
+        _StockNativeCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='native', tool_kind=_stock_kind.id),
+        _StockNativeReturnPart('check_stock', {'in_stock': True}, tool_call_id='native', tool_kind=_stock_kind.id),
+    ]
+    return [
+        *(PartStartEvent(index=0, part=part) for part in [*calls, *native]),
+        *(PartEndEvent(index=0, part=part) for part in [*calls, *native]),
+        *(FunctionToolCallEvent(part=part) for part in calls),
+        *(OutputToolCallEvent(part=part) for part in calls),
+        *(FunctionToolResultEvent(part=part) for part in returns),
+        *(OutputToolResultEvent(part=part) for part in returns),
+        EnqueuedMessagesEvent(enqueue_id='enqueued', messages=(), parts=tuple(returns)),
+    ]
+
+
+def _carried_classes(event: AgentStreamEvent) -> list[type]:
+    if isinstance(event, EnqueuedMessagesEvent):
+        return [type(part) for part in event.parts]
+    assert isinstance(event, PartStartEvent | PartEndEvent | ToolCallEvent | ToolResultEvent)
+    return [type(event.part)]
+
+
+def test_loaded_events_keep_typed_tool_parts_through_the_json_codec() -> None:
+    """A handler behind a durable boundary reads the same typed parts as one in the run.
+
+    Not a VCR test: the round trip happens between engine and worker, never on a provider request.
+    """
+    for event in _typed_part_events():
+        loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, event))
+        assert _carried_classes(loaded) == _carried_classes(event)
+        assert loaded == event
+
+
+@pytest.mark.skipif(find_spec('temporalio') is None, reason='temporalio not installed')
+async def test_loaded_events_keep_typed_tool_parts_through_the_temporal_payload_converter() -> None:
+    """An activity or a stream subscriber decodes an event as `AgentStreamEvent`.
+
+    Not a VCR test: the conversion happens between workflow and worker, never on a provider request.
+    """
+    from temporalio.converter import DataConverter
+
+    from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
+
+    converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
+    events = _typed_part_events()
+    [loaded] = await converter.decode(await converter.encode([events]), [list[AgentStreamEvent]])
+    assert [_carried_classes(event) for event in loaded] == [_carried_classes(event) for event in events]
+    assert loaded == events
+
+
+def test_loaded_events_leave_a_part_that_cannot_be_promoted_as_it_was() -> None:
+    """A loaded part is replaced only when nothing but its class changes, so every event dumps as it did.
+
+    Not a VCR test: no provider produces these parts, they are built by hand.
+    """
+    failed = ToolReturnPart('check_stock', 'boom', tool_call_id='c', tool_kind=_stock_kind.id, outcome='failed')
+    base_parts_by_event: list[AgentStreamEvent] = [
+        FunctionToolCallEvent(part=ToolCallPart('tool', {'a': 1}, tool_call_id='c', tool_kind='gone.kind')),
+        FunctionToolCallEvent(part=ToolCallPart('check_stock', {'a': 1}, tool_call_id='c', tool_kind=_stock_kind.id)),
+        FunctionToolResultEvent(part=failed),
+        FunctionToolCallEvent(part=ToolCallPart('search_tools', {'a': 1}, tool_call_id='c', tool_kind='tool-search')),
+        FunctionToolResultEvent(part=ToolReturnPart('search_tools', 'nope', tool_call_id='c', tool_kind='tool-search')),
+        FunctionToolCallEvent(
+            part=ToolCallPart('search_tools', '{"queries": ["a"]', tool_call_id='c', tool_kind='gone.kind')
+        ),
+        FunctionToolResultEvent(
+            part=ToolReturnPart('search_tools', '{"discovered_tools": []}', tool_call_id='c', tool_kind='tool-search')
+        ),
+        PartStartEvent(
+            index=0, part=NativeToolCallPart('check_stock', {'a': 1}, tool_call_id='c', tool_kind=_stock_kind.id)
+        ),
+        PartEndEvent(
+            index=0, part=NativeToolReturnPart('check_stock', 'nope', tool_call_id='c', tool_kind=_stock_kind.id)
+        ),
+    ]
+    # A call's arguments are never rewritten, so a JSON string of them is promoted and stays a string.
+    string_args_call = FunctionToolCallEvent(
+        part=ToolCallPart('search_tools', '{"queries": ["a"]}', tool_call_id='c', tool_kind='tool-search')
+    )
+    dumped = JSON_CODEC.dump(AgentStreamEvent, string_args_call)
+    loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+    assert _carried_classes(loaded) == [ToolSearchCallPart]
+    assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
+    promotable = FunctionToolCallEvent(
+        part=ToolCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='c', tool_kind=_stock_kind.id)
+    )
+    for event in base_parts_by_event:
+        dumped = JSON_CODEC.dump(AgentStreamEvent, event)
+        loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
+        assert _carried_classes(loaded) == _carried_classes(event)
+        assert loaded == event
+    loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, promotable))
+    assert _carried_classes(loaded) == [_StockCallPart]
+
+
+class _Incomparable(list[int]):
+    """A value that cannot be compared, as a NumPy array of more than one element cannot."""
+
+    def __eq__(self, value: object) -> bool:
+        raise RuntimeError('cannot be compared')  # pragma: no cover
+
+
+class _Uncopyable(list[int]):
+    def __deepcopy__(self, memo: object) -> _Uncopyable:
+        raise TypeError('cannot be copied')
+
+
+def _sort_in_place(items: list[str]) -> list[str]:
+    items.sort()
+    return items
+
+
+class _Basket(TypedDict):
+    items: Annotated[list[str], BeforeValidator(_sort_in_place)]
+
+
+_basket_kind = ToolKind('durable_compat', 'basket', args=_Basket, content=_Basket)
+
+
+class _BasketCallPart(ToolCallPart[_Basket], kind=_basket_kind):
+    pass
+
+
+class _BasketReturnPart(ToolReturnPart[_Basket], kind=_basket_kind):
+    pass
+
+
+def _raise_key_error(value: object) -> object:
+    raise KeyError('missing')
+
+
+class _Broken(TypedDict):
+    sku: Annotated[str, BeforeValidator(_raise_key_error)]
+
+
+_broken_kind = ToolKind('durable_compat', 'broken', args=_Broken, content=_Broken)
+
+
+class _BrokenCallPart(ToolCallPart[_Broken], kind=_broken_kind):  # pyright: ignore[reportUnusedClass]
+    pass
+
+
+class _BrokenReturnPart(ToolReturnPart[_Broken], kind=_broken_kind):  # pyright: ignore[reportUnusedClass]
+    pass
+
+
+_event_adapter = TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+
+
+def test_events_loaded_from_a_mapping_keep_the_part_instances_in_it() -> None:
+    """Only a part loaded from data is promoted, so an instance is neither replaced nor compared.
+
+    Not a VCR test: no provider is involved in validating an event from Python objects.
+    """
+    call = ToolCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='c', tool_kind=_stock_kind.id)
+    returned = ToolReturnPart('check_stock', _Incomparable([1, 2]), tool_call_id='c')
+    cases: list[tuple[dict[str, object], AgentStreamEvent]] = [
+        ({'event_kind': 'part_start', 'index': 0, 'part': call}, PartStartEvent(index=0, part=call)),
+        ({'event_kind': 'part_end', 'index': 0, 'part': call}, PartEndEvent(index=0, part=call)),
+        ({'event_kind': 'function_tool_call', 'part': call}, FunctionToolCallEvent(part=call)),
+        ({'event_kind': 'function_tool_result', 'part': returned}, FunctionToolResultEvent(part=returned)),
+    ]
+    for data, built in cases:
+        loaded = _event_adapter.validate_python(data)
+        assert isinstance(loaded, PartStartEvent | PartEndEvent | ToolCallEvent | ToolResultEvent)
+        assert loaded.part is data['part']
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == JSON_CODEC.dump(AgentStreamEvent, built)
+
+    enqueued = _event_adapter.validate_python(
+        {'event_kind': 'enqueued_messages', 'enqueue_id': 'q', 'messages': [], 'parts': [returned]}
+    )
+    assert isinstance(enqueued, EnqueuedMessagesEvent)
+    assert enqueued.parts[0] is returned
+    assert JSON_CODEC.dump(AgentStreamEvent, enqueued) == JSON_CODEC.dump(
+        AgentStreamEvent, EnqueuedMessagesEvent(enqueue_id='q', messages=(), parts=(returned,))
+    )
+
+
+def test_loaded_events_do_not_compare_the_values_a_part_holds() -> None:
+    """Not a VCR test: only a value built in Python can refuse comparison."""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    metadata = _Incomparable([1])
+    plain: dict[str, object] = {'in_stock': True}
+    # Promotion reads `content`, so the value has to load from there too, not only from `metadata`.
+    holding: dict[str, object] = {'in_stock': True, 'handle': _Incomparable([1])}
+    for tool_kind, content, expected in (
+        (None, plain, ToolReturnPart),
+        (_stock_kind.id, plain, _StockReturnPart),
+        (_stock_kind.id, holding, _StockReturnPart),
+    ):
+        part: dict[str, object] = {
+            'part_kind': 'tool-return',
+            'tool_name': 'check_stock',
+            'content': content,
+            'tool_call_id': 'c',
+            'tool_kind': tool_kind,
+            'metadata': metadata,
+            'timestamp': timestamp,
+        }
+        loaded = _event_adapter.validate_python({'event_kind': 'function_tool_result', 'part': part})
+        assert _carried_classes(loaded) == [expected]
+        built = FunctionToolResultEvent(
+            part=ToolReturnPart(
+                'check_stock',
+                content,
+                tool_call_id='c',
+                tool_kind=tool_kind,
+                metadata=metadata,
+                timestamp=timestamp,
+            )
+        )
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == JSON_CODEC.dump(AgentStreamEvent, built)
+
+
+def test_loading_an_event_does_not_let_a_validator_rewrite_the_part() -> None:
+    """Not a VCR test: the validator runs while an event is loaded, never on a provider request."""
+    data = {'items': ['b', 'a']}
+    cases: list[tuple[AgentStreamEvent, type]] = [
+        (
+            FunctionToolCallEvent(part=ToolCallPart('t', data, tool_call_id='c', tool_kind=_basket_kind.id)),
+            _BasketCallPart,
+        ),
+        (
+            FunctionToolResultEvent(part=ToolReturnPart('t', data, tool_call_id='c', tool_kind=_basket_kind.id)),
+            _BasketReturnPart,
+        ),
+    ]
+    for event, expected in cases:
+        dumped = JSON_CODEC.dump(AgentStreamEvent, event)
+        loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+        assert _carried_classes(loaded) == [expected]
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
+
+
+def test_loading_an_event_does_not_fail_when_a_validator_raises() -> None:
+    """Not a VCR test: the validator runs while an event is loaded, never on a provider request."""
+    cases: list[tuple[AgentStreamEvent, type]] = [
+        (
+            FunctionToolCallEvent(part=ToolCallPart('t', {'sku': 'a'}, tool_call_id='c', tool_kind=_broken_kind.id)),
+            ToolCallPart,
+        ),
+        (
+            FunctionToolResultEvent(
+                part=ToolReturnPart('t', {'sku': 'a'}, tool_call_id='c', tool_kind=_broken_kind.id)
+            ),
+            ToolReturnPart,
+        ),
+    ]
+    for event, expected in cases:
+        dumped = JSON_CODEC.dump(AgentStreamEvent, event)
+        loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+        assert _carried_classes(loaded) == [expected]
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
+
+
+def test_a_loaded_part_whose_data_cannot_be_copied_stays_a_base_part() -> None:
+    """Not a VCR test: only a value built in Python can refuse to be copied."""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    content = {'in_stock': True, 'handle': _Uncopyable([1])}
+    part: dict[str, object] = {
+        'part_kind': 'tool-return',
+        'tool_name': 'check_stock',
+        'content': content,
+        'tool_call_id': 'c',
+        'tool_kind': _stock_kind.id,
+        'timestamp': timestamp,
+    }
+    loaded = _event_adapter.validate_python({'event_kind': 'function_tool_result', 'part': part})
+    assert _carried_classes(loaded) == [ToolReturnPart]
+    built = FunctionToolResultEvent(
+        part=ToolReturnPart('check_stock', content, tool_call_id='c', tool_kind=_stock_kind.id, timestamp=timestamp)
+    )
+    assert JSON_CODEC.dump(AgentStreamEvent, loaded) == JSON_CODEC.dump(AgentStreamEvent, built)
 
 
 def test_every_stream_event_and_message_part_round_trips_through_the_json_codec() -> None:
