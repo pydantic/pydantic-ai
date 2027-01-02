@@ -1,7 +1,6 @@
 from __future__ import annotations as _annotations
 
 import base64
-import copy
 import dataclasses
 import difflib
 import hashlib
@@ -10462,11 +10461,11 @@ def _narrow_loaded_part(
         return part
     try:
         if isinstance(part, ToolCallPart | NativeToolCallPart):
-            scratch = copy.deepcopy(part.args)
+            scratch = deepcopy(part.args)
             trial = _narrow_call(replace(part, args=scratch), None)
             rewritten = trial.args is not scratch
         else:
-            scratch = copy.deepcopy(part.content)
+            scratch = deepcopy(part.content)
             trial = _narrow_return(replace(part, content=scratch), None)
             rewritten = trial.content is not scratch
     except Exception:
