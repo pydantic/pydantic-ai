@@ -150,6 +150,8 @@ A [`ModelResponse`][pydantic_ai.messages.ModelResponse] redacts user info and qu
 
 A tool call's child task gets the [secret](overview.md#secrets-in-tool-arguments) bytes of a parameter that reads them as `base64` or `hex`, and holds a `Secret` over a `Tag`-labelled or `Discriminator` union of scalar types that doesn't mix `bytes` with another type, in that encoding, where it got them unencoded before. A durable task started before that change, which had already called such a tool, can fail its replay with `NonDeterminismError`: let it finish on the previous version before upgrading.
 
+A run whose [`on_change='append'`](../agent.md#appending-instruction-changes) instructions have all been withdrawn now records one empty instruction baseline in its message history, instead of one for every model request. A durable task in flight across the upgrade can then fail its replay with `NonDeterminismError` if, after a second model request in that state, it passed the message history to a [durable capability operation](../capabilities/custom.md#durable-capability-operations), a `before_model_request` hook decorated as one included: let it finish on the previous version before upgrading.
+
 ### Streaming
 
 `event_stream_handler` sees the run's events: model events are handled live inside the model request task, and every other event in a task of its own that the durable task spawns.

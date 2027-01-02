@@ -1035,8 +1035,9 @@ def superseded_at(messages: Sequence[ModelMessage], index: int) -> set[str]:
     Each one's statement below `'operator'`, after the request's baseline, replaces text the window before carried in
     the operator's voice (see `lowered_from_operator`), so it's rendered with a note saying so. History alone decides
     it, so every later request, and a restart, renders it the same. The window is the request's first baseline's: a
-    request resumed in a window with no blocks records another empty baseline after the statements. A compaction in
-    the request supersedes nothing: it already took the earlier text out.
+    history saved before an empty window stopped recording a baseline on every request can hold a request resumed
+    in a window with no blocks recording another empty baseline after the statements, and the first baseline is
+    read for such a request. A compaction in the request supersedes nothing: it already took the earlier text out.
 
     History doesn't say which capability owns a toolset's block, `toolset:<id>`: the block is the capability's when
     its statement holds the text the window before sent for it, as a lowered capability's block holds its toolsets'.
@@ -1229,9 +1230,8 @@ def update_instruction_history(
 
     recorded = _recorded_instruction_values(messages, baseline) if baseline is not None else None
     if instructions is None:
-        # Unset parts preserve the recorded request text and end the window, so its old changes stop applying. A
-        # window with no blocks and no changes has nothing to end.
-        if baseline is not None and (baseline.instructions or recorded != {}):
+        # Unset parts preserve the recorded request text and end the window, so its old changes stop applying.
+        if _has_window_to_end(baseline, recorded):
             _record_baseline(targets, [])
         return None
     loaded = LoadedInstructionValues.of(messages).values
@@ -1252,7 +1252,7 @@ def update_instruction_history(
     elif any(part.on_change == 'append' for part in normalized):
         baseline = _open_window(targets, normalized, loaded)
     else:
-        if baseline is not None:
+        if _has_window_to_end(baseline, recorded):
             # Nothing appends any more, so only end the window its blocks' old changes belong to.
             _record_baseline(targets, [])
         return normalized
@@ -1262,6 +1262,13 @@ def update_instruction_history(
     for target in targets:
         target.instructions = InstructionPart.join(prefix)
     return prefix
+
+
+def _has_window_to_end(
+    baseline: InstructionBaselinePart | None, recorded: Mapping[InstructionId, str | None] | None
+) -> bool:
+    """Whether there's a window to end: a window with no blocks and no changes has nothing to end."""
+    return baseline is not None and (bool(baseline.instructions) or recorded != {})
 
 
 def _stays_in_window(

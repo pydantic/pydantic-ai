@@ -62,6 +62,7 @@ AUTHORITY_LOWERED = (
 HOOK_REWRITES_REQUEST = (
     'a hook or history processor removes or rewrites parts of an earlier request, which the test exercises'
 )
+EMPTY_REWRITE_WITHDRAWS_BLOCK = 'an empty rewrite-mode part removes its block from the prefix'
 
 
 @dataclass
