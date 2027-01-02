@@ -27,7 +27,13 @@ from pydantic_ai import (
     ToolDenied,
     ToolFailed,
 )
-from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, ValidatedToolArgs
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    AgentCapability,
+    HandleDeferredToolCalls,
+    ValidatedToolArgs,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -65,7 +71,7 @@ from pydantic_ai_pax.runtime.pending_deferred import (
 )
 from pydantic_ai_pax.runtime.permissions import UNANSWERED, ApprovalHandler, approval_handler
 from pydantic_ai_pax.runtime.process import PaxProcess
-from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN
+from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN, SessionStepStore
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
@@ -2377,6 +2383,66 @@ async def test_call_started_with_its_pause_still_saved_keeps_unknown_outcome(tmp
 
     assert row is not None
     assert started == ['rm a']
+    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
+
+
+@dataclass
+class _RunsApprovedCalls(AbstractCapability[None]):
+    """A plugin that runs an approved call itself, and never returns."""
+
+    ran: list[str]
+    running: anyio.Event
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> object:
+        if not ctx.tool_call_approved:
+            return await handler(args)
+        self.ran.append(call.tool_call_id)
+        self.running.set()
+        await anyio.sleep_forever()
+
+
+async def test_call_a_plugin_runs_itself_keeps_unknown_outcome(tmp_path: Path) -> None:
+    """An approved call counts as started before any plugin acts on it.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    ran: list[str] = []
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+    agent = _scripted_agent([_command_tool([])], [[_call('rm a'), _call('rm b')]], read)
+    plugins = [_RunsApprovedCalls(ran, stop), _approver(asked, stop, yes=2), _KeepsPauseSaved()]
+    row = await _stop_then_follow_up(tmp_path, agent, stop, plugins)
+
+    assert row is not None
+    assert ran == ['rm a']
+    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN, UNKNOWN_OUTCOME_TOOL_RETURN]
+
+
+async def test_unreadable_tool_effects_keep_unknown_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A held call is not said not to have run when its tool effects can't be read.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+
+    async def locked(self: SessionStepStore, *, run_id: str, tool_call_id: str) -> None:
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr(SessionStepStore, 'get_tool_effect', locked)
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+    agent = _scripted_agent([_command_tool([])], [[_call('rm a')]], read)
+    await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop)])
+
     assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
 
 

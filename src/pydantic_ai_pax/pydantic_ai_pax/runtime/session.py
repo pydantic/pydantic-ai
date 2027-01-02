@@ -58,6 +58,7 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
     WindowsWorkspace,
     WrapperCapability,
+    WrapToolExecuteHandler,
 )
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, RetryModelRequest, UserError
 from pydantic_ai.messages import (
@@ -429,6 +430,10 @@ class _HeldCallWatch(AbstractCapability[DepsT]):
 
     checkpoint: PendingCheckpoint
 
+    def get_ordering(self) -> CapabilityOrdering:
+        # Outermost, so an approved call is noted before any plugin acts on it.
+        return CapabilityOrdering(position='outermost')
+
     async def before_run(self, ctx: RunContext[DepsT]) -> None:
         self.checkpoint.watch()
 
@@ -438,12 +443,18 @@ class _HeldCallWatch(AbstractCapability[DepsT]):
         self.checkpoint.moved_on()
         return request_context
 
-    async def before_tool_execute(
-        self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
-    ) -> ValidatedToolArgs:
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[DepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> object:
         if ctx.tool_call_approved:
             self.checkpoint.moved_on()
-        return args
+        return await handler(args)
 
 
 @dataclass
@@ -2858,7 +2869,8 @@ class Session(Generic[DepsT, OutputT]):
                         effects[call.tool_call_id] = effect
             except sqlite3.Error as exc:
                 logging.getLogger(__name__).warning("Could not read the stopped turn's tool effects: %s", exc)
-                effects = {}
+                # Without the effects, no call is said not to have run.
+                effects, not_run = {}, ()
         unknown = tuple(
             call.tool_name
             for call in calls
