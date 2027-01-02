@@ -721,7 +721,8 @@ class _JsonSchemaTestData:
 
     def _any_of_gen(self, schema: dict[str, Any]) -> Any:
         """Generate the seeded `anyOf` member, trying other members if it is recursive."""
-        # pydantic puts the length bounds and `pattern` of a `str | int` field beside the `anyOf`, not in its string member
+        # pydantic puts the length bounds of a `str | int` field beside the `anyOf`, not in its string member; a
+        # hand-written schema can have a `pattern` there too
         beside = {key: schema[key] for key in ('minLength', 'maxLength', 'pattern') if key in schema}
         any_of = [{**beside, **m} if _utils.is_str_dict(m) else m for m in schema['anyOf']]
         selected = self.seed % len(any_of)
