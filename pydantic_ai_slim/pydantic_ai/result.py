@@ -768,6 +768,8 @@ class StreamedRunResult(Generic[AgentDepsT, OutputDataT]):
     [`stream_text`][pydantic_ai.result.StreamedRunResult.stream_text],
     [`stream_response`][pydantic_ai.result.StreamedRunResult.stream_response] or
     [`get_output`][pydantic_ai.result.StreamedRunResult.get_output] completes.
+    [`result`][pydantic_ai.result.StreamedRunResult.result] can still raise while the run is finishing, or after it
+    failed or a model request hook rejected the response.
     """
 
     @overload
