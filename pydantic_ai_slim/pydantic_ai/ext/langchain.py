@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from typing import Any, Protocol
 
 from pydantic.json_schema import JsonSchemaValue
+from typing_extensions import TypeIs
 
 from pydantic_ai import FunctionToolset
 from pydantic_ai.tools import Tool
@@ -24,6 +26,29 @@ class LangChainTool(Protocol):
     def description(self) -> str: ...
 
     def run(self, *args: Any, **kwargs: Any) -> str: ...
+
+
+class _CoroutineOnlyLangChainTool(LangChainTool, Protocol):
+    def arun(self, tool_input: dict[str, object]) -> Awaitable[object]: ...
+
+
+def _is_coroutine_only_tool(langchain_tool: LangChainTool) -> TypeIs[_CoroutineOnlyLangChainTool]:
+    """Whether the `NotImplementedError` from this tool's `run()` is LangChain saying the tool has no sync path."""
+    try:
+        for name in ('run', '_run'):
+            # Check the defining class's module, not the method's (`functools.wraps` copies that onto an
+            # override), and by name so that LangChain is never imported. Nothing is read from the instance
+            # unless the class's method is LangChain's.
+            owner = next((cls for cls in type(langchain_tool).__mro__ if name in vars(cls)), None)
+            if owner is None or not owner.__module__.startswith('langchain_core.'):
+                return False
+            # A replacement set on the instance may have done work before raising.
+            if getattr(langchain_tool, name) != vars(owner)[name].__get__(langchain_tool):
+                return False
+        return getattr(langchain_tool, 'coroutine', None) is not None and getattr(langchain_tool, 'func', None) is None
+    except Exception:
+        # A tool that can't be inspected keeps its original error.
+        return False
 
 
 __all__ = ('tool_from_langchain', 'LangChainToolset')
@@ -51,10 +76,15 @@ def tool_from_langchain(langchain_tool: LangChainTool) -> Tool:
     defaults = {name: detail['default'] for name, detail in inputs.items() if 'default' in detail}
 
     # restructures the arguments to match langchain tool run
-    def proxy(*args: Any, **kwargs: Any) -> str:
+    def proxy(*args: Any, **kwargs: Any) -> object:
         assert not args, 'This should always be called with kwargs'
-        kwargs = defaults | kwargs
-        return langchain_tool.run(kwargs)
+        # `run()` can modify the dict it receives, so each call gets its own.
+        try:
+            return langchain_tool.run(defaults | kwargs)
+        except NotImplementedError:
+            if not _is_coroutine_only_tool(langchain_tool):
+                raise
+            return langchain_tool.arun(defaults | kwargs)  # awaited by the tool's caller
 
     return Tool.from_schema(
         function=proxy,
