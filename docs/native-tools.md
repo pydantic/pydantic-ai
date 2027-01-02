@@ -217,13 +217,15 @@ _(This example is complete, it can be run "as is")_
 | `search_context_size` | ✅ | ❌ | ❌ | ❌ | ✅ |
 | `user_location` | ✅ | ✅ | ✅ | ❌ | ✅ |
 | `blocked_domains` | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `allowed_domains` | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `allowed_domains` | ✅† | ✅ | ✅ | ✅ | ✅ |
 | `max_uses` | ❌ | ✅ | ❌ | ❌ | ✅* |
 | `external_web_access` | ✅ | ❌ | ❌ | ❌ | ❌ |
 | `provider_settings.anthropic.response_inclusion` | ❌ | ✅ | ❌ | ❌ | ❌ |
 | `provider_settings.openrouter.engine`, `mode`, `max_results`, `max_total_results`, `max_characters` | ❌ | ❌ | ❌ | ❌ | ✅ |
 
 * Per OpenRouter's documentation, native provider search forwards `max_uses` only to Anthropic; other native providers ignore it.
+
+† Except an empty list; see [restricting parameters](#restricting-parameters).
 
 Google GenerateContent and Google Interactions support none of these parameters.
 
@@ -235,6 +237,11 @@ treated as unsupported by that model: a [local fallback](capabilities/overview.m
 place if one is provided, an `optional=True` tool is left out, and otherwise a
 [`UserError`][pydantic_ai.exceptions.UserError] names the settings. The other parameters only tune results and are
 left out on models that don't support them.
+
+OpenAI's Responses API rejects an empty `allowed_domains` list, so `OpenAIResponsesModel` (with any provider, and
+subclasses such as `OpenAICodexModel`), plus GPT-Live, handle `allowed_domains=[]` as a setting they can't apply. Pass
+`allowed_domains=None` for an unrestricted search. A `local` fallback given beside
+`native=`[`WebSearchTool(...)`][pydantic_ai.native_tools.WebSearchTool] has to apply the list itself.
 
 !!! note "Anthropic Domain Filtering"
     With Anthropic, you can only use either `blocked_domains` or `allowed_domains`, not both.

@@ -1570,6 +1570,27 @@ async def test_agent_rejects_web_search_max_uses(model: OpenAILiveModel) -> None
             pass  # pragma: no cover
 
 
+async def test_agent_rejects_web_search_empty_allowed_domains(model: OpenAILiveModel) -> None:
+    """The Responses API rejects an empty allowlist, so the session never searches without one.
+
+    A required tool stops the session from opening; an optional one is left out of it.
+
+    Not a VCR test: no session may send the tool.
+    """
+    agent = Agent(capabilities=[NativeTool(WebSearchTool(allowed_domains=[]))])
+    with pytest.raises(UserError, match=r'`WebSearchTool.allowed_domains` not supported by this model'):
+        async with agent.realtime(model).session():
+            pass  # pragma: no cover
+
+    started = json.dumps({'type': 'session.started', 'event_id': 'e', 'session': {'id': 's', 'model': 'gpt-live-1'}})
+    ws = _FakeWebSocket([started])
+    optional = Agent(capabilities=[NativeTool(WebSearchTool(allowed_domains=[], optional=True))])
+    with _patched_connect(ws):
+        async with optional.realtime(model).session():
+            pass
+    assert not json.loads(ws.sent[0])['session']['delegation']['responses'].get('tools')
+
+
 class _FakeWebSocket:
     """A socket that yields queued frames and then goes quiet, so the turn clock can run out.
 

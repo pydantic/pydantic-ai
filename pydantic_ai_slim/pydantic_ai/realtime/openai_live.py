@@ -95,7 +95,11 @@ from ..models import (
 from ..models._speech import assistant_speech_text
 from ..models.openai import OpenAIResponsesModel
 from ..models.openai._errors import map_api_errors as map_openai_api_errors
-from ..models.openai._native_tools import map_web_search_tool_call, map_web_search_tool_param
+from ..models.openai._native_tools import (
+    map_web_search_tool_call,
+    map_web_search_tool_param,
+    unsupported_web_search_settings,
+)
 from ..models.openai._reasoning import map_reasoning_item, resolve_openai_thinking_effort
 from ..models.openai._response_fields import map_usage as map_openai_usage
 from ..models.openai._responses_model import uploaded_file_to_response_content
@@ -2548,9 +2552,9 @@ class OpenAILiveModel(RealtimeModel):
         return frozenset({WebSearchTool})
 
     def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
-        """Return `native_tool`'s restricting settings that the Responses `web_search` tool doesn't take: `max_uses`."""
+        """Return `native_tool`'s restricting settings that the Responses `web_search` tool can't apply."""
         # `WebSearchTool` is the only native tool Live supports.
-        return native_tool.restricting_settings - {'allowed_domains', 'blocked_domains', 'external_web_access'}
+        return unsupported_web_search_settings(native_tool) if isinstance(native_tool, WebSearchTool) else frozenset()
 
     @property
     def client(self) -> AsyncOpenAI:
