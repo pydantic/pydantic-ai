@@ -242,7 +242,11 @@ class ConversationStore(ABC):
             limit: Load only its last `limit` messages, for a run that only needs the recent turns.
                 Saving the result still appends to the whole stored conversation. The window can
                 start in the middle of a turn, say with a tool result whose call it left out; a
-                request repairs such a history before it's sent.
+                request repairs such a history before it's sent. If the conversation is waiting on
+                deferred tool calls, a window that leaves out the response that made them lets a new
+                prompt run and lose them on save, so load the whole conversation while
+                [`deferred_tool_requests`][pydantic_ai.conversation.Conversation.deferred_tool_requests]
+                is set; see [Pausing a conversation](../deferred-tools.md#pausing-a-conversation).
 
         Raises:
             UserError: If `limit` is negative.
