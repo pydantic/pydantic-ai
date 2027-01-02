@@ -20,7 +20,7 @@ import warnings
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Literal, cast
+from typing import Any, Literal, NoReturn, cast
 from unittest.mock import AsyncMock
 
 import httpx2
@@ -4523,14 +4523,11 @@ async def test_compaction_with_a_focus_is_unchanged(allow_model_requests: None):
     assert body == {'model': 'gpt-6.1-sol', 'input': _HISTORY_INPUT, 'instructions': 'Keep the room number.'}
 
 
-def _deep_tool() -> dict[str, object]:
-    parameters: dict[str, object] = {}
-    inner = parameters
-    for _ in range(100_000):
-        child: dict[str, object] = {}
-        inner['x'] = child
-        inner = child
-    return {'type': 'function', 'name': 'deep', 'parameters': parameters}
+class _TooDeepToEncode(dict[str, object]):
+    """A value the JSON encoder gives up on, without building the nesting that makes a real one do that."""
+
+    def items(self) -> NoReturn:
+        raise RecursionError
 
 
 @pytest.mark.parametrize(
@@ -4544,7 +4541,7 @@ def _deep_tool() -> dict[str, object]:
                 function_tools=[replace(_LOOKUP, parameters_json_schema={'type': 'object', 'default': object()})]
             ),
         ),
-        ({'openai_native_tools': [_deep_tool()]}, None),
+        ({'openai_native_tools': [{'type': 'function', 'parameters': _TooDeepToEncode(x=1)}]}, None),
     ],
     ids=['native-tools-none', 'native-tool-without-type', 'unserializable-schema', 'deeply-nested-tool'],
 )
