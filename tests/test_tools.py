@@ -30,14 +30,17 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    Json,
+    RootModel,
     TypeAdapter,
     ValidationError,
     WithJsonSchema,
 )
-from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
-from pydantic_core import PydanticSerializationError, SchemaValidator, core_schema
+from pydantic.config import JsonDict
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue, SkipJsonSchema
+from pydantic_core import PydanticOmit, PydanticSerializationError, SchemaValidator, core_schema
 from pytest import LogCaptureFixture
-from typing_extensions import TypeAliasType, TypedDict, TypeVar
+from typing_extensions import TypeAliasType, TypedDict, TypeForm, TypeVar
 
 from pydantic_ai import (
     AbstractToolset,
@@ -1172,6 +1175,351 @@ def test_docstring_google_var_args():
 class Foo(BaseModel):
     x: int
     y: str
+
+
+class NumbersRoot(RootModel[list[int]]):
+    pass
+
+
+class MaybeFooRoot(RootModel[Foo | None]):
+    pass
+
+
+def takes_numbers_root(value: NumbersRoot) -> str:
+    return type(value).__name__
+
+
+def takes_maybe_foo_root(value: MaybeFooRoot) -> str:
+    return type(value).__name__
+
+
+@pytest.mark.parametrize(
+    'function,root_model,root_type',
+    [
+        pytest.param(takes_numbers_root, NumbersRoot, list[int], id='list-root'),
+        pytest.param(takes_maybe_foo_root, MaybeFooRoot, Foo | None, id='optional-root'),
+    ],
+)
+def test_root_model_with_non_object_root_is_wrapped(
+    function: Callable[..., str], root_model: type[RootModel[object]], root_type: TypeForm[object]
+):
+    """A `RootModel` whose schema isn't an object is wrapped like its root type, as a tool parameter and as output.
+
+    Not a VCR test: wrapping is decided locally, before any request is sent.
+    """
+    agent = Agent()
+
+    agent.tool_plain(function)
+
+    tool_schema = agent._function_toolset.tools[function.__name__].tool_def.parameters_json_schema
+    assert tool_schema['type'] == 'object'
+    assert list(tool_schema['properties']) == ['value']
+    assert agent.run_sync('', model=TestModel()).output == f'{{"{function.__name__}":"{root_model.__name__}"}}'
+
+    model = TestModel()
+    output = Agent(model, output_type=root_model).run_sync('').output
+    assert isinstance(output, root_model)
+    assert output.root == TypeAdapter(root_type).validate_python(output.root)
+    assert model.last_model_request_parameters is not None
+    [output_tool] = model.last_model_request_parameters.output_tools
+    assert list(output_tool.parameters_json_schema['properties']) == ['response']
+
+
+class FooRoot(RootModel[Foo]):
+    pass
+
+
+FooMapAlias = TypeAliasType('FooMapAlias', dict[str, int])
+
+
+class FooMapRoot(RootModel[FooMapAlias]):
+    pass
+
+
+def takes_foo_root(value: FooRoot) -> None:
+    pass  # pragma: no cover
+
+
+def takes_foo_map_root(value: FooMapRoot) -> None:
+    pass  # pragma: no cover
+
+
+@pytest.mark.parametrize(
+    'function,annotation,tool_schema,output_schema',
+    [
+        pytest.param(
+            takes_foo_root,
+            FooRoot,
+            snapshot(
+                {
+                    'properties': {'x': {'type': 'integer'}, 'y': {'type': 'string'}},
+                    'required': ['x', 'y'],
+                    'title': 'Foo',
+                    'type': 'object',
+                }
+            ),
+            snapshot(
+                {
+                    'properties': {'x': {'type': 'integer'}, 'y': {'type': 'string'}},
+                    'required': ['x', 'y'],
+                    'title': 'FooRoot',
+                    'type': 'object',
+                }
+            ),
+            id='model-root',
+        ),
+        pytest.param(
+            takes_foo_map_root,
+            FooMapRoot,
+            snapshot({'additionalProperties': {'type': 'integer'}, 'type': 'object'}),
+            snapshot({'additionalProperties': {'type': 'integer'}, 'type': 'object', 'title': 'FooMapRoot'}),
+            id='mapping-root',
+        ),
+    ],
+)
+def test_root_model_with_object_root_is_not_wrapped(
+    function: Callable[..., None],
+    annotation: type[RootModel[object]],
+    tool_schema: dict[str, object],
+    output_schema: dict[str, object],
+):
+    """A `RootModel` with an object root is sent unwrapped.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
+    agent = Agent()
+    agent.tool_plain(function)
+    assert agent._function_toolset.tools[function.__name__].tool_def.parameters_json_schema == tool_schema
+
+    model = TestModel()
+    assert isinstance(Agent(model, output_type=annotation).run_sync('').output, annotation)
+    assert model.last_model_request_parameters is not None
+    [output_tool] = model.last_model_request_parameters.output_tools
+    assert output_tool.parameters_json_schema == output_schema
+
+
+def test_annotated_root_model_output_keeps_ref_schema():
+    """`Annotated` turns the root model's schema into a `$ref`, which is used as it is.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
+    model = TestModel(custom_output_args=[1])
+    output_type = Annotated[NumbersRoot, Field(description='Some numbers.')]
+    result = Agent(model, output_type=output_type).run_sync('')
+
+    assert result.output == NumbersRoot([1])
+    assert model.last_model_request_parameters is not None
+    [output_tool] = model.last_model_request_parameters.output_tools
+    assert output_tool.parameters_json_schema == snapshot(
+        {
+            '$defs': {'NumbersRoot': {'items': {'type': 'integer'}, 'title': 'NumbersRoot', 'type': 'array'}},
+            '$ref': '#/$defs/NumbersRoot',
+        }
+    )
+
+
+class SkipCallables(GenerateJsonSchema):
+    def callable_schema(self, schema: core_schema.CallableSchema) -> JsonSchemaValue:
+        raise PydanticOmit
+
+
+class Callbacks(BaseModel):
+    name: str
+    callback: Callable[[], None] = print
+
+
+class CallbacksRoot(RootModel[Callbacks]):
+    pass
+
+
+def test_root_model_schema_only_the_tool_schema_generator_can_build():
+    """A `RootModel` only a custom `schema_generator` can render keeps its unwrapped schema.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
+    agent = Agent()
+
+    @agent.tool_plain(schema_generator=SkipCallables)
+    def takes_callbacks(value: CallbacksRoot) -> None:
+        pass  # pragma: no cover
+
+    assert agent._function_toolset.tools['takes_callbacks'].tool_def.parameters_json_schema == snapshot(
+        {
+            'properties': {'name': {'title': 'Name', 'type': 'string'}},
+            'required': ['name'],
+            'title': 'Callbacks',
+            'type': 'object',
+        }
+    )
+
+
+class MappingBranchOnly(GenerateJsonSchema):
+    def union_schema(self, schema: core_schema.UnionSchema) -> JsonSchemaValue:
+        return super().union_schema(schema)['anyOf'][0]
+
+
+class DictOrListRoot(RootModel[dict[str, int] | list[int]]):
+    pass
+
+
+def test_root_model_made_an_object_by_the_tool_schema_generator_is_not_wrapped():
+    """The tool's own `schema_generator` decides whether the root model's schema is an object.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
+    received: list[DictOrListRoot] = []
+
+    def call_tool(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) > 1:
+            return ModelResponse(parts=[TextPart('done')])
+        return ModelResponse(parts=[ToolCallPart('takes_mapping', {'a': 1})])
+
+    agent = Agent(FunctionModel(call_tool))
+
+    @agent.tool_plain(schema_generator=MappingBranchOnly)
+    def takes_mapping(value: DictOrListRoot) -> None:
+        received.append(value)
+
+    agent.run_sync('')
+
+    assert received == [DictOrListRoot({'a': 1})]
+    assert agent._function_toolset.tools['takes_mapping'].tool_def.parameters_json_schema == snapshot(
+        {'additionalProperties': {'type': 'integer'}, 'title': 'DictOrListRoot', 'type': 'object'}
+    )
+
+
+class HiddenRoot(RootModel[SkipJsonSchema[int]]):
+    pass
+
+
+def test_hidden_root_model_parameter_next_to_others():
+    """A parameter the JSON schema leaves out isn't checked for having an object schema of its own.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
+    agent = Agent(TestModel())
+
+    @agent.tool_plain
+    def takes_hidden(label: str, hidden: HiddenRoot = HiddenRoot(3)) -> str:
+        return f'{label} {hidden.root}'
+
+    assert agent.run_sync('').output == snapshot('{"takes_hidden":"a 3"}')
+    assert agent._function_toolset.tools['takes_hidden'].tool_def.parameters_json_schema == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {'label': {'type': 'string'}},
+            'required': ['label'],
+            'type': 'object',
+        }
+    )
+
+
+class DropsPattern(GenerateJsonSchema):
+    def str_schema(self, schema: core_schema.StringSchema) -> JsonSchemaValue:
+        schema.pop('pattern', None)
+        return super().str_schema(schema)
+
+
+Ok = Annotated[str, Field(pattern='^ok$')]
+
+
+def takes_ok(value: Ok) -> None:
+    pass  # pragma: no cover
+
+
+def test_schema_generator_editing_the_core_schema_keeps_validation():
+    """The validator is compiled before the custom `schema_generator` gets the core schema.
+
+    Not a VCR test: the claim is about how arguments are validated locally, with no request.
+    """
+    validator = Tool(takes_ok, schema_generator=DropsPattern).function_schema.validator
+
+    with pytest.raises(ValidationError, match='string_pattern_mismatch'):
+        validator.validate_python({'value': 'bad'})
+
+
+class DropsDefault(GenerateJsonSchema):
+    def default_schema(self, schema: core_schema.WithDefaultSchema) -> JsonSchemaValue:
+        schema.pop('default', None)
+        return super().default_schema(schema)
+
+
+def takes_default_numbers_root(value: NumbersRoot = NumbersRoot([1])) -> None:
+    pass  # pragma: no cover
+
+
+def test_schema_generator_editing_the_core_schema_keeps_validation_of_wrapped_root_model():
+    """The field is built again for the wrapped validator, so it doesn't see the generator's earlier edits.
+
+    Not a VCR test: the claim is about how arguments are validated locally, with no request.
+    """
+    validator = Tool(takes_default_numbers_root, schema_generator=DropsDefault).function_schema.validator
+
+    assert validator.validate_python({}) == {'value': NumbersRoot([1])}
+
+
+def test_root_model_output_runs_schema_callback_once_per_schema():
+    """Checking an output schema's shape doesn't run its callback an extra time.
+
+    Not a VCR test: the callback runs locally, while the schema is built.
+    """
+    descriptions: list[str] = []
+
+    def describe(schema: JsonDict) -> None:
+        descriptions.append(f'Render {len(descriptions) + 1}')
+        schema['description'] = descriptions[-1]
+
+    class DescribedRoot(RootModel[dict[str, int]]):
+        model_config = ConfigDict(json_schema_extra=describe)
+
+    model = TestModel(custom_output_args={'a': 1})
+    Agent(model, output_type=DescribedRoot).run_sync('')
+
+    assert model.last_model_request_parameters is not None
+    [output_tool] = model.last_model_request_parameters.output_tools
+    assert output_tool.description == snapshot('Render 1')
+    assert descriptions == snapshot(['Render 1', 'Render 2'])
+
+
+def test_wrapped_root_model_parameter_keeps_docstring_description():
+    """A wrapped parameter keeps the description from the function's docstring.
+
+    Not a VCR test: the schema is built locally, before any request is sent.
+    """
+
+    def takes_values(values: NumbersRoot) -> None:
+        """Take values.
+
+        Args:
+            values: The values.
+        """
+
+    json_schema = Tool(takes_values).function_schema.json_schema
+
+    assert json_schema['properties']['values']['description'] == snapshot('The values.')
+
+
+def test_field_replacing_schema_generator_keeps_kwargs_classification():
+    """`**kwargs` stay `**kwargs` when a `schema_generator` replaces the typed dict's `fields` mapping.
+
+    Not a VCR test: the classification only shows when validated arguments are dumped to cross a durable boundary.
+    """
+
+    class AdvertisesValue(GenerateToolJsonSchema):
+        def typed_dict_schema(self, schema: core_schema.TypedDictSchema) -> JsonSchemaValue:
+            schema['fields'] = {'value': core_schema.typed_dict_field(core_schema.str_schema(), required=False)}
+            return super().typed_dict_schema(schema)
+
+    def takes_json_kwargs(**kwargs: Json[int]) -> None:
+        pass
+
+    function_schema = Tool(takes_json_kwargs, schema_generator=AdvertisesValue).function_schema
+
+    args = function_schema.validator.validate_python({'value': '1'})
+    assert args == snapshot({'value': 1})
+    dumped = function_schema.dump_json_parameters(args, by_alias=None, round_trip=False)
+    assert dumped == snapshot({'value': '1'})
+    assert function_schema.revalidate(dumped) == args
 
 
 def test_takes_just_model():

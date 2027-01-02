@@ -15,7 +15,16 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Generic, Literal, NewTy
 import anyio
 import pytest
 from dirty_equals import IsJson
-from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter, ValidationError, field_validator
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    Field,
+    RootModel,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import ErrorDetails, to_json
 from typing_extensions import TypeAliasType, TypedDict
@@ -2197,6 +2206,22 @@ def test_output_type_text_output_model_like_arg(output_function: Callable[..., s
 
 
 TextAlias = str
+
+
+def test_output_type_text_output_root_model_arg():
+    """A `RootModel` arg isn't wrapped to pass the `str` check: the function would be handed the raw text.
+
+    Not a VCR test: the `UserError` is raised when the agent is created, before any request is sent.
+    """
+
+    class Line(RootModel[str]):
+        pass
+
+    def render(value: Line = Field(json_schema_extra={'type': 'string'})) -> str:
+        return value.root  # pragma: no cover
+
+    with pytest.raises(UserError, match='Schema must be an object'):
+        Agent('test', output_type=TextOutput(render))  # pyright: ignore[reportArgumentType]
 
 
 def str_arg(text: str) -> str:
