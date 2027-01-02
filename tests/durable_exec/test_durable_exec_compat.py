@@ -9,6 +9,7 @@ import textwrap
 from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
+from importlib.util import find_spec
 from typing import Annotated, Any, cast
 
 import pytest
@@ -168,14 +169,8 @@ from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
-from ..conftest import try_import
 from ..manifests import union_members
 from ..workspace_fakes import FakeWorkspace
-
-with try_import() as temporal_imports_successful:
-    from temporalio.converter import DataConverter
-
-    from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
 
 
 def test_public_engine_builder_exports() -> None:
@@ -1225,12 +1220,16 @@ def test_loaded_events_keep_typed_tool_parts_through_the_json_codec() -> None:
         assert loaded == event
 
 
-@pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
+@pytest.mark.skipif(find_spec('temporalio') is None, reason='temporalio not installed')
 async def test_loaded_events_keep_typed_tool_parts_through_the_temporal_payload_converter() -> None:
     """An activity or a stream subscriber decodes an event as `AgentStreamEvent`.
 
     Not a VCR test: the conversion happens between workflow and worker, never on a provider request.
     """
+    from temporalio.converter import DataConverter
+
+    from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
+
     converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
     events = _typed_part_events()
     [loaded] = await converter.decode(await converter.encode([events]), [list[AgentStreamEvent]])
@@ -1282,7 +1281,7 @@ class _Incomparable(list[int]):
     """A value that cannot be compared, as a NumPy array of more than one element cannot."""
 
     def __eq__(self, value: object) -> bool:
-        raise RuntimeError('cannot be compared')
+        raise RuntimeError('cannot be compared')  # pragma: no cover
 
 
 class _Uncopyable(list[int]):
