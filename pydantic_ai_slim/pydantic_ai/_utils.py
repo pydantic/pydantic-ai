@@ -252,7 +252,8 @@ async def run_in_executor(func: Callable[_P, _R], *args: _P.args, **kwargs: _P.k
     # ThreadPoolExecutor needs a propagated exception to clear its worker frame.
     # The error is relayed in a list that's emptied here: `anyio` 4.17.0's worker thread keeps a reference to the
     # returned value, and the error's traceback reaches that thread's frame, so returning the error itself would form
-    # a reference cycle.
+    # a reference cycle. After a cancelled await nothing empties the list, so the error still stays alive until the
+    # garbage collector runs.
     outcome = await run_sync(partial(call_with_sync_agent_guard, True), abandon_on_cancel=_abandon_on_cancel.get())
     try:
         if outcome[0] is True:
