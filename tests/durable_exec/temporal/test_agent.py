@@ -747,6 +747,54 @@ async def test_temporal_token_fired_outside_the_workflow_raises_and_cancels_noth
     await _replay_signal_cancellation(history)
 
 
+class _RecordRunStart(AbstractCapability[list[str]]):
+    async def before_run(self, ctx: RunContext[list[str]]) -> None:
+        ctx.deps.append('before_run')
+        await anyio.lowlevel.checkpoint()
+
+
+_pre_cancelled_agents: dict[str, AbstractAgent[list[str], str]] = {
+    'plain': Agent(TestModel(), name='pre_cancelled_plain', deps_type=list[str], capabilities=[_RecordRunStart()]),
+    'wrapper': TemporalAgent(  # pyright: ignore[reportDeprecated]
+        Agent(TestModel(), name='pre_cancelled_wrapper', deps_type=list[str], capabilities=[_RecordRunStart()])
+    ),
+}
+
+
+@workflow.defn
+class PreCancelledRunWorkflow:
+    @workflow.run
+    async def run(self, agent: str) -> list[str]:
+        token = CancellationToken()
+        token.cancel()
+        started: list[str] = []
+        try:
+            await _pre_cancelled_agents[agent].run('hi', cancellation_token=token, deps=started)
+        except RunCancelled:
+            return started
+        return ['not cancelled']
+
+
+@pytest.mark.parametrize('agent', ['plain', 'wrapper'])
+async def test_temporal_pre_cancelled_token_still_starts_run_hooks(client: Client, agent: str) -> None:
+    """In workflow code a cancelled token doesn't stop the run hooks from starting, with or without `TemporalAgent`.
+
+    Histories recorded with the hooks started would otherwise fail to replay: what a hook records before its first
+    suspension would be missing.
+    """
+    async with Worker(
+        client, task_queue=TASK_QUEUE, workflows=[PreCancelledRunWorkflow], workflow_runner=UnsandboxedWorkflowRunner()
+    ):
+        result = await client.execute_workflow(
+            PreCancelledRunWorkflow.run,
+            agent,
+            id=f'{PreCancelledRunWorkflow.__name__}-{uuid.uuid4()}',
+            task_queue=TASK_QUEUE,
+        )
+
+    assert result == ['before_run']
+
+
 def _signal_cancellation_worker(client: Client) -> Worker:
     return Worker(
         client,

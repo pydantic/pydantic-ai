@@ -581,14 +581,14 @@ def test_pre_cancelled_token_skips_run_hooks_run_sync():
 
 
 class _InContainer(AbstractCapability[object]):
-    """Reports a durable container without being a durability capability, as a deprecated wrapper agent's run does."""
+    """Reports a durable container the agent's own capabilities don't, as a durability capability passed to a run does."""
 
     def _durable_container_spec(self) -> DurabilityEngineSpec:
         return DurabilityEngineSpec(engine_name='Replaying', durable_unit_noun='step', durable_container_noun='handler')
 
 
-async def test_pre_cancelled_token_keeps_run_hooks_in_a_wrapper_durable_container():
-    """A `TemporalAgent` workflow has no durability capability, and its recorded runs started the run hooks.
+async def test_pre_cancelled_token_keeps_run_hooks_in_a_reported_durable_container():
+    """With `DBOSDurability` passed to the run, `in_durable_context` is false in a workflow that records the run hooks.
 
     Skipping them there would drop the operations they record, so replay would diverge.
 
