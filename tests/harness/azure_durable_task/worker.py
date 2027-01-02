@@ -11,7 +11,8 @@ from typing import Any, TypeVar
 
 import pytest
 from durabletask import client, task, worker
-from durabletask.serialization import DEFAULT_DATA_CONVERTER
+from durabletask.exception_properties import ExceptionPropertiesProvider
+from durabletask.serialization import DEFAULT_DATA_CONVERTER, DataConverter
 from pydantic import JsonValue, TypeAdapter
 from pydantic_core import to_jsonable_python
 
@@ -36,15 +37,23 @@ class _Instance:
     output: str | None = None
     custom_status: str | None = None
     failure: task.FailureDetails | None = None
+    parent: tuple[str, int] | None = None
+    """The instance that started this one as a sub-orchestration, and the ID of its task for it."""
 
 
 class InMemoryWorker(worker.TaskHubGrpcWorker):
     """Replay real SDK histories in process, without gRPC, service threads or wall-clock waits."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        exception_properties_provider: ExceptionPropertiesProvider | None = None,
+        data_converter: DataConverter | None = None,
+    ) -> None:
         self._registry = Registry()
         self._logger = logging.getLogger(__name__)
-        self._data_converter = DEFAULT_DATA_CONVERTER
+        self._data_converter = data_converter or DEFAULT_DATA_CONVERTER
+        self._exception_properties_provider = exception_properties_provider
         self._is_running = False
         self.now = datetime(2026, 1, 1)
         self.instances: dict[str, _Instance] = {}
@@ -52,15 +61,18 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         self.activity_calls: list[str] = []
         self.tamper_result: Callable[[str, str | None], str | None] | None = None
         """Rewrites an activity's JSON result by activity name, as a foreign or future worker's bytes would read."""
+        self.tamper_failure: Callable[[str, pb.TaskFailureDetails], None] | None = None
+        """Rewrites a failed activity's failure details in place by activity name, as another worker's would read."""
         self.timers: list[tuple[str, int, pb.CreateTimerAction]] = []
 
     def schedule(
         self, orchestrator: Callable[..., object] | str, *, input: object = None, instance_id: str | None = None
     ) -> str:
         name = orchestrator if isinstance(orchestrator, str) else orchestrator.__name__
-        instance_id = instance_id or f'run-{len(self.instances)}'
-        encoded = self._data_converter.serialize(input)
-        record = _Instance(name=name, input=encoded)
+        return self._start(name, self._data_converter.serialize(input), instance_id or f'run-{len(self.instances)}')
+
+    def _start(self, name: str, encoded: str | None, instance_id: str, *, parent: tuple[str, int] | None = None) -> str:
+        record = _Instance(name=name, input=encoded, parent=parent)
         record.new_events.append(ph.new_execution_started_event(name, instance_id, encoded))
         self.instances[instance_id] = record
         return instance_id
@@ -81,16 +93,23 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         return False
 
     def run_until_idle(self) -> None:
-        for _ in range(200):
-            if not self.step():
-                return
-        pytest.fail('Durable Task fixture did not become idle after 200 turns')  # pragma: no cover
+        # No excluded line here: on Python 3.11, coverage can file lines of the bridge's cleanup, run while a turn is
+        # in progress, under this module's line numbers, which flags an excluded line as covered.
+        turns = 0
+        while self.step():
+            turns += 1
+            assert turns < 200, 'Durable Task fixture did not become idle after 200 turns'
 
     def orchestration_turn(self, instance_id: str) -> None:
         record = self.instances[instance_id]
         events = [self.event(orchestratorStarted=pb.OrchestratorStartedEvent()), *record.new_events]
         record.new_events.clear()
-        executor = OrchestrationExecutor(self._registry, self._logger, data_converter=self._data_converter)
+        executor = OrchestrationExecutor(
+            self._registry,
+            self._logger,
+            data_converter=self._data_converter,
+            exception_properties_provider=self._exception_properties_provider,
+        )
         result = executor.execute(instance_id, record.history, events)
         record.history.extend(events)
         record.custom_status = result.encoded_custom_status
@@ -110,12 +129,23 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
             event.eventId = action.id
             record.history.append(event)
             self.timers.append((instance_id, action.id, action.createTimer))
+        elif action.HasField('createSubOrchestration'):
+            created = action.createSubOrchestration
+            event = self.event(
+                subOrchestrationInstanceCreated=pb.SubOrchestrationInstanceCreatedEvent(
+                    instanceId=created.instanceId, name=created.name, input=created.input
+                )
+            )
+            event.eventId = action.id
+            record.history.append(event)
+            encoded = created.input.value if created.HasField('input') else None
+            self._start(created.name, encoded, created.instanceId, parent=(instance_id, action.id))
         elif action.HasField('completeOrchestration'):
             completed = action.completeOrchestration
             if completed.orchestrationStatus == pb.ORCHESTRATION_STATUS_CONTINUED_AS_NEW:
-                self.schedule(
-                    record.name, input=self._data_converter.deserialize(completed.result.value), instance_id=instance_id
-                )
+                # A sub-orchestration that continues as new keeps its parent, which its final run reports to.
+                encoded = self._data_converter.serialize(self._data_converter.deserialize(completed.result.value))
+                self._start(record.name, encoded, instance_id, parent=record.parent)
                 self.instances[instance_id].new_events.extend(completed.carryoverEvents)
                 return
             record.output = completed.result.value
@@ -123,8 +153,10 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
                 record.status = client.OrchestrationStatus.COMPLETED
             else:
                 record.status = client.OrchestrationStatus.FAILED
-                details = completed.failureDetails
-                record.failure = task.FailureDetails(details.errorMessage, details.errorType, None)
+                # With its inner failures and exception properties, as the history and the client keep them.
+                record.failure = ph.failure_details_from_protobuf(completed.failureDetails)
+            if record.parent is not None:
+                self.end_sub_orchestration(record.parent, completed)
         else:  # pragma: no cover
             pytest.fail(f'Unsupported SDK action in fixture: {action}')
 
@@ -134,9 +166,11 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
         try:
             result = executor.execute(instance_id, name, task_id, encoded)
         except Exception as exc:
-            event = self.event(
-                taskFailed=pb.TaskFailedEvent(taskScheduledId=task_id, failureDetails=ph.new_failure_details(exc))
-            )
+            # As the SDK's worker builds them, with the exception properties its provider gives.
+            details = ph.new_failure_details(exc, self._exception_properties_provider, self._logger)
+            if self.tamper_failure is not None:
+                self.tamper_failure(name, details)
+            event = self.event(taskFailed=pb.TaskFailedEvent(taskScheduledId=task_id, failureDetails=details))
         else:
             if self.tamper_result is not None:
                 result = self.tamper_result(name, result)
@@ -144,6 +178,23 @@ class InMemoryWorker(worker.TaskHubGrpcWorker):
                 taskCompleted=pb.TaskCompletedEvent(taskScheduledId=task_id, result=ph.get_string_value(result))
             )
         self.instances[instance_id].new_events.append(event)
+
+    def end_sub_orchestration(self, parent: tuple[str, int], completed: pb.CompleteOrchestrationAction) -> None:
+        """Tell the parent orchestration how the sub-orchestration it started with task `parent[1]` ended."""
+        parent_id, task_id = parent
+        if completed.orchestrationStatus == pb.ORCHESTRATION_STATUS_COMPLETED:
+            event = self.event(
+                subOrchestrationInstanceCompleted=pb.SubOrchestrationInstanceCompletedEvent(
+                    taskScheduledId=task_id, result=completed.result
+                )
+            )
+        else:
+            event = self.event(
+                subOrchestrationInstanceFailed=pb.SubOrchestrationInstanceFailedEvent(
+                    taskScheduledId=task_id, failureDetails=completed.failureDetails
+                )
+            )
+        self.instances[parent_id].new_events.append(event)
 
     def fire_timers(self) -> None:
         deadline = min(timer.fireAt.ToDatetime() for _, _, timer in self.timers)

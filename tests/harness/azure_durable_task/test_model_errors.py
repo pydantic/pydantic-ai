@@ -77,7 +77,10 @@ class TestModelErrorsAcrossActivities:
         with registered_agent(durable_worker, agent):
             assert run_agent(durable_worker, agent, 'Hi', deps=None).output == _Out(x=1)
         history = durable_worker.instances[next(iter(durable_worker.instances))].history
-        assert any(event.HasField('taskFailed') for event in history)
+        failures = [event.taskFailed.failureDetails for event in history if event.HasField('taskFailed')]
+        assert failures
+        # A model activity's error crosses as itself, with no failed-unit side effects beside it.
+        assert all(not details.properties for details in failures)
 
     def test_rejected_request_is_not_retried(self, durable_worker: InMemoryWorker) -> None:
         calls: list[str] = []
