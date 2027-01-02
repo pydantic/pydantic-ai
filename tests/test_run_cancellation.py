@@ -27,7 +27,8 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callab
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC
-from typing import Any, Literal
+from importlib.util import find_spec
+from typing import Any, Literal, assert_never
 
 import anyio
 import pytest
@@ -490,6 +491,134 @@ async def test_pre_cancelled_token_does_not_start_run():
         await Agent(FunctionModel(model_function)).run('hello', cancellation_token=token)
     assert exc_info.value.all_messages() == []
     assert not called
+
+
+@dataclass
+class _RunHookRecorder(AbstractCapability[object]):
+    events: list[str] = field(default_factory=list[str])
+
+    async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        self.events.append('wrap_run:enter')
+        try:
+            return await handler()
+        finally:
+            self.events.append('wrap_run:exit')
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        self.events.append('before_run:enter')
+        await anyio.lowlevel.checkpoint()
+        self.events.append('before_run:exit')
+
+    async def after_run(self, ctx: RunContext[object], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        self.events.append('after_run')
+        return result
+
+    async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[Any]:
+        self.events.append('on_run_error')
+        raise error
+
+
+_ALL_RUN_HOOKS = ['wrap_run:enter', 'before_run:enter', 'before_run:exit', 'after_run', 'wrap_run:exit']
+
+
+@pytest.mark.parametrize('entrypoint', ['run', 'run_stream', 'run_stream_events', 'iter'])
+async def test_pre_cancelled_token_skips_run_hooks(
+    entrypoint: Literal['run', 'run_stream', 'run_stream_events', 'iter'],
+):
+    """A run that a cancelled token prevents from starting runs no run hooks; an uncancelled one runs them all.
+
+    Not a VCR test: the run is cancelled before any model request, and the control uses `TestModel`.
+    """
+    recorder = _RunHookRecorder()
+    agent = Agent(TestModel(), capabilities=[recorder])
+
+    async def drive(token: CancellationToken) -> None:
+        if entrypoint == 'run':
+            await agent.run('hello', cancellation_token=token)
+        elif entrypoint == 'run_stream':
+            async with agent.run_stream('hello', cancellation_token=token) as stream:
+                await stream.get_output()
+        elif entrypoint == 'run_stream_events':
+            async with agent.run_stream_events('hello', cancellation_token=token) as events:
+                async for _ in events:
+                    pass
+        elif entrypoint == 'iter':
+            async with agent.iter('hello', cancellation_token=token) as agent_run:
+                async for _ in agent_run:
+                    pass
+        else:
+            assert_never(entrypoint)
+
+    token = CancellationToken()
+    token.cancel()
+    with pytest.raises(RunCancelled) as exc_info:
+        await drive(token)
+    assert exc_info.value.all_messages() == []
+    assert recorder.events == []
+
+    await drive(CancellationToken())
+    assert recorder.events == _ALL_RUN_HOOKS
+
+
+def test_pre_cancelled_token_skips_run_hooks_run_sync():
+    """The same contract as `test_pre_cancelled_token_skips_run_hooks`, through `run_sync()`.
+
+    Not a VCR test: the run is cancelled before any model request, and the control uses `TestModel`.
+    """
+    recorder = _RunHookRecorder()
+    agent = Agent(TestModel(), capabilities=[recorder])
+
+    token = CancellationToken()
+    token.cancel()
+    with pytest.raises(RunCancelled) as exc_info:
+        agent.run_sync('hello', cancellation_token=token)
+    assert exc_info.value.all_messages() == []
+    assert recorder.events == []
+
+    agent.run_sync('hello', cancellation_token=CancellationToken())
+    assert recorder.events == _ALL_RUN_HOOKS
+
+
+@pytest.fixture(scope='module')
+def launched_dbos(tmp_path_factory: pytest.TempPathFactory) -> Generator[None]:
+    from dbos import DBOS
+
+    from tests.dbos_utils import launch_dbos
+
+    sqlite_file = tmp_path_factory.mktemp('dbos') / 'dbos.sqlite'
+    launch_dbos({'name': 'pydantic_ai_run_cancellation', 'system_database_url': f'sqlite:///{sqlite_file}'})
+    try:
+        yield
+    finally:
+        DBOS.destroy()
+
+
+@pytest.mark.skipif(find_spec('dbos') is None, reason='dbos not installed')
+@pytest.mark.xdist_group(name='dbos')
+async def test_pre_cancelled_token_in_dbos_workflow(launched_dbos: None):
+    """Inside a durable container a pre-cancelled run still ends in `RunCancelled`, with its run hooks started.
+
+    https://github.com/pydantic/pydantic-ai/issues/7234 tracks the hooks there.
+
+    Not a VCR test: the run is cancelled before any model request.
+    """
+    from dbos import DBOS
+
+    from pydantic_ai.durable_exec.dbos import DBOSDurability
+
+    recorder = _RunHookRecorder()
+    agent = Agent(TestModel(), name='pre_cancelled_durability', capabilities=[recorder, DBOSDurability()])
+    token = CancellationToken()
+    token.cancel()
+
+    @DBOS.workflow()
+    async def run_pre_cancelled_agent() -> None:
+        await agent.run('hello', cancellation_token=token)
+
+    with pytest.raises(RunCancelled) as exc_info:
+        await run_pre_cancelled_agent()
+    assert exc_info.value.all_messages() == []
+    assert recorder.events == ['wrap_run:enter', 'before_run:enter', 'wrap_run:exit']
 
 
 async def test_one_token_cancels_two_runs():

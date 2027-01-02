@@ -5954,6 +5954,14 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
         for built_model in self.run_built_models:
             await self.model_resources.enter_model(built_model)
 
+    async def _land_pre_cancellation(self) -> None:
+        """Land the cancel of an already-cancelled token, so a run that must not start runs no run hooks.
+
+        Registering such a token cancels this task, which takes effect at the next checkpoint.
+        """
+        if self.cancellation_token is not None and self.cancellation_token.cancelled:
+            await anyio.lowlevel.checkpoint()
+
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[AgentRun[_PreparedDepsT, _PreparedOutputT]]:  # noqa: C901
         graph_deps = self.graph_deps
@@ -6072,6 +6080,9 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Build RunContext for run lifecycle hooks
             run_ctx = _agent_graph.build_run_context(agent_run.ctx)
             if not run_ctx.in_durable_context:
+                # Not in a durable container, where landing the cancellation earlier would change which operations
+                # the engine records.
+                await self._land_pre_cancellation()
                 # A model the run uses without entering it keeps its HTTP client between runs, which needs replacing
                 # when this run is on another event loop. A durable run sends its requests from the engine's
                 # activities, steps or tasks instead, and a Temporal workflow's event loop isn't theirs.
