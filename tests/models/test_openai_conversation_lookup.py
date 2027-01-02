@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx2
 import pytest
+from pydantic import TypeAdapter
 
 from pydantic_ai import (
     Agent,
@@ -32,8 +33,18 @@ from pydantic_ai import (
     UsageLimitExceeded,
     capture_run_messages,
 )
+from pydantic_ai.messages import (
+    INTERRUPTED_TOOL_RETURN_CONTENT,
+    ModelMessage,
+    ModelRequest,
+    ModelRequestPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import snapshot
@@ -121,6 +132,63 @@ async def test_openai_conversation_id_continues_from_cut_off_response_the_conver
             {'role': 'user', 'content': 'Reply exactly: done'},
         ]
     )
+
+
+async def test_openai_conversation_id_answers_calls_the_history_lost(
+    allow_model_requests: None, openai_api_key: str, request_capture: RequestCapture
+):
+    """A run that stops reading its stream at the first of three parallel calls holds that one only, and OpenAI
+    refuses the continuation until the other two have outputs. It accepts the request sent once more with them.
+
+    While recording, the cassette reads the whole stream before the client sees it, so OpenAI completes the response.
+    """
+
+    async def stop_at_first_call(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for event in events:  # pragma: no branch
+            if isinstance(event, PartStartEvent) and isinstance(event.part, ToolCallPart):
+                raise _ToolCallStarted
+
+    async with AsyncOpenAI(api_key=openai_api_key, http_client=request_capture.client, max_retries=0) as client:
+        conversation_id = (await client.conversations.create()).id
+        try:
+            agent = Agent(
+                OpenAIResponsesModel('gpt-6-luna', provider=OpenAIProvider(openai_client=client)),
+                instructions='Look up alpha, beta and gamma with three `lookup` calls in parallel, before you answer.',
+                model_settings=OpenAIResponsesModelSettings(
+                    openai_conversation_id=conversation_id, openai_reasoning_effort='none'
+                ),
+            )
+
+            @agent.tool_plain
+            def lookup(name: str) -> str:
+                return 'known value'  # pragma: no cover
+
+            with capture_run_messages() as history, pytest.raises(_ToolCallStarted):
+                await agent.run('Look them up.', event_stream_handler=stop_at_first_call)
+
+            interrupted = message(history, ModelResponse, index=-1)
+            assert (interrupted.state, interrupted.finish_reason) == ('interrupted', None)
+            [call] = [part for part in interrupted.parts if isinstance(part, ToolCallPart)]
+
+            result = await agent.run(
+                'Reply exactly: done',
+                message_history=history,
+                # A new tool call would take a further request.
+                model_settings=OpenAIResponsesModelSettings(tool_choice='none'),
+            )
+        finally:
+            await client.conversations.delete(conversation_id)
+
+    assert result.output == snapshot('done')
+    assert request_capture.paths.count(f'/v1/conversations/{conversation_id}/items') == 2
+    assert request_capture.paths.count(f'/v1/responses/{interrupted.provider_response_id}') == 1
+    _, refused, resent = request_capture.bodies('/v1/responses')
+    returned, prompt = _ITEMS.validate_python(refused['input'])
+    first_output, *added_outputs, last = _ITEMS.validate_python(resent['input'])
+    assert (first_output, last) == (returned, prompt)
+    assert returned['call_id'] == call.tool_call_id
+    assert [item['output'] for item in added_outputs] == [INTERRUPTED_TOOL_RETURN_CONTENT] * 2
+    assert len({returned['call_id'], *(item['call_id'] for item in added_outputs)}) == 3
 
 
 async def test_openai_conversation_id_continues_after_usage_limit_without_lookup(
@@ -1464,8 +1532,8 @@ async def test_openai_previous_response_id_auto_continues_from_a_response_whose_
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 async def test_openai_conversation_id_sends_only_the_history_after_a_cut_off_response(allow_model_requests: None):
-    """A conversation that holds a cut-off response gets what the history holds: only the conversation's items are
-    looked up, the response itself isn't retrieved, and a refusal is raised.
+    """A conversation that holds a cut-off response gets what the history holds. Once refused, its items are listed
+    again, and with no call left to answer, the response itself isn't retrieved and the refusal is raised.
 
     A mock transport stands in for a cassette: no real provider drops a stream on demand.
     """
@@ -1497,7 +1565,10 @@ async def test_openai_conversation_id_sends_only_the_history_after_a_cut_off_res
 
     # The transport records every GET here, so this also shows that the response wasn't retrieved.
     assert transport.item_lookups == snapshot(
-        ['https://api.openai.com/v1/conversations/conv_1/items?limit=100&order=desc']
+        [
+            'https://api.openai.com/v1/conversations/conv_1/items?limit=100&order=desc',
+            'https://api.openai.com/v1/conversations/conv_1/items?limit=100&order=desc',
+        ]
     )
     assert len(transport.bodies) == 2
     assert transport.bodies[1]['input'] == [
@@ -1557,3 +1628,610 @@ async def test_openai_previous_response_id_auto_does_not_resend_for_other_interr
             await agent.run('Continue', message_history=[*history[:-1], marked])
 
     assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_001']
+
+
+_ITEM: TypeAdapter[dict[str, object]] = TypeAdapter(dict[str, object])
+_ITEMS: TypeAdapter[list[dict[str, object]]] = TypeAdapter(list[dict[str, object]])
+
+
+def call_item(call_id: str) -> dict[str, object]:
+    return {
+        'type': 'function_call',
+        'id': f'fc_{call_id}',
+        'call_id': call_id,
+        'name': 'lookup',
+        'arguments': '{}',
+        'status': 'completed',
+    }
+
+
+def _output_item(call_id: str) -> dict[str, object]:
+    return {
+        'type': 'function_call_output',
+        'id': f'fco_{call_id}',
+        'call_id': call_id,
+        'output': 'another client',
+        'status': 'completed',
+    }
+
+
+def _message_item(text: str, item_id: str = 'msg_final') -> dict[str, object]:
+    return {
+        'type': 'message',
+        'id': item_id,
+        'role': 'assistant',
+        'status': 'completed',
+        'content': [{'type': 'output_text', 'text': text, 'annotations': list[object]()}],
+    }
+
+
+_SEARCH_ITEM: dict[str, object] = {
+    'type': 'web_search_call',
+    'id': 'ws_1',
+    'status': 'completed',
+    'action': {'type': 'search', 'query': 'q'},
+}
+
+
+@dataclass
+class _Turn:
+    output: list[dict[str, object]]
+    response_id: str | None = None
+    read: int | None = None
+    """How many output items the client reads before the stream drops; `None` reads the whole response."""
+    stored: bool = True
+    """Whether the server completes the response and adds it to the conversation."""
+
+
+@dataclass
+class WaitingCallServer:
+    """The Responses and Conversations endpoints, keeping what each conversation holds.
+
+    A response's input and output join its conversation only once it completes. A request is refused with a 400 while
+    a function call of the conversation or the input has no output, unless `rejects_waiting_calls` is off.
+    """
+
+    rejects_waiting_calls: bool = True
+    turns: list[_Turn] = field(default_factory=list[_Turn])
+    conversations: dict[str, list[dict[str, object]]] = field(default_factory=dict[str, list[dict[str, object]]])
+    responses: dict[str, dict[str, object]] = field(default_factory=dict[str, dict[str, object]])
+    retrieve_reply: httpx2.Response | None = None
+    listing_reply_after_refusal: httpx2.Response | None = None
+    refuse_every_request: str | None = None
+    status_for_every_create: int | None = None
+    refusals: list[str] = field(default_factory=list[str])
+    requests: list[str] = field(default_factory=list[str])
+    bodies: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    response_count: int = 0
+
+    def client(self) -> AsyncOpenAI:
+        return AsyncOpenAI(
+            api_key='test',
+            base_url='https://api.openai.com/v1',
+            max_retries=0,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self.handle)),
+        )
+
+    def forget_requests(self) -> None:
+        self.requests.clear()
+        self.bodies.clear()
+        self.refusals.clear()
+
+    def _refuse(self, message: str) -> httpx2.Response:
+        self.refusals.append(message)
+        return httpx2.Response(400, json={'error': {'message': message, 'type': 'invalid_request_error'}})
+
+    async def handle(self, request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path
+        if request.method == 'GET':
+            return self._list(request) if '/conversations/' in path else self._retrieve(path.split('/')[-1])
+
+        body = _ITEM.validate_json(request.content)
+        self.bodies.append(body)
+        if path.endswith('/input_tokens'):
+            self.requests.append('count')
+            return httpx2.Response(200, json={'object': 'response.input_tokens', 'input_tokens': 7})
+        self.requests.append('create')
+        return self._create(body)
+
+    def _list(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append('list')
+        if self.refusals and self.listing_reply_after_refusal:
+            return self.listing_reply_after_refusal
+        items = list(reversed(self.conversations.get(request.url.path.split('/')[-2], [])))
+        limit = int(request.url.params['limit'])
+        page = {'object': 'list', 'data': items[:limit], 'first_id': None, 'last_id': None}
+        return httpx2.Response(200, json={**page, 'has_more': len(items) > limit})
+
+    def _retrieve(self, response_id: str) -> httpx2.Response:
+        self.requests.append('retrieve')
+        return self.retrieve_reply or httpx2.Response(200, json=self.responses[response_id])
+
+    def _refusal_message(self, everything: list[dict[str, object]]) -> str | None:
+        if self.refuse_every_request:
+            return self.refuse_every_request
+        answered = {item['call_id'] for item in everything if item.get('type') == 'function_call_output'}
+        for item in everything:
+            if self.rejects_waiting_calls and item.get('type') == 'function_call' and item['call_id'] not in answered:
+                return f'No tool output found for function call {item["call_id"]}.'
+        return None
+
+    def _create(self, body: dict[str, object]) -> httpx2.Response:
+        if self.status_for_every_create:
+            return httpx2.Response(self.status_for_every_create, json={'error': {'message': 'Rate limit reached'}})
+        conversation_id = body.get('conversation')
+        assert isinstance(conversation_id, str)
+        conversation = self.conversations.setdefault(conversation_id, [])
+        sent = _ITEMS.validate_python(body['input'])
+        if refusal := self._refusal_message([*conversation, *sent]):
+            return self._refuse(refusal)
+
+        turn = self.turns.pop(0) if self.turns else _Turn([_message_item('done')])
+        self.response_count += 1
+        response_id = turn.response_id or f'resp_{self.response_count}'
+        response: dict[str, object] = {
+            **_failed_response_json(None),
+            'id': response_id,
+            'status': 'completed',
+            'output': turn.output,
+            'conversation': {'id': conversation_id},
+        }
+        if turn.stored:
+            self.responses[response_id] = response
+            for index, item in enumerate(sent):
+                held = {'type': 'message', 'id': f'item_{self.response_count}_{index}', 'status': 'completed'}
+                conversation.append({**held, **item})
+            conversation.extend(turn.output)
+        if not body.get('stream'):
+            return httpx2.Response(200, json=response)
+        return _stream_turn(turn, response)
+
+
+def _stream_turn(turn: _Turn, response: dict[str, object]) -> httpx2.Response:
+    in_progress = {**response, 'status': 'in_progress', 'output': list[object]()}
+    events: list[dict[str, object]] = [{'type': 'response.created', 'response': in_progress}]
+    for index, item in enumerate(turn.output[: turn.read]):
+        added = item
+        if item['type'] == 'message':
+            added = {**item, 'content': list[object]()}
+        events.append({'type': 'response.output_item.added', 'output_index': index, 'item': added})
+        if item['type'] == 'message':
+            events.append(
+                {
+                    'type': 'response.output_text.delta',
+                    'output_index': index,
+                    'item_id': item['id'],
+                    'content_index': 0,
+                    'delta': 'done',
+                    'logprobs': list[object](),
+                }
+            )
+        events.append({'type': 'response.output_item.done', 'output_index': index, 'item': item})
+    headers = {'content-type': 'text/event-stream'}
+    if turn.read is None:
+        events.append({'type': 'response.completed', 'response': response})
+    content = _sse(*({**event, 'sequence_number': i} for i, event in enumerate(events)))
+    if turn.read is None:
+        return httpx2.Response(200, content=content, headers=headers)
+    return httpx2.Response(200, stream=_DroppedStream(content), headers=headers)
+
+
+_CONVERSATION: OpenAIResponsesModelSettings = {'openai_conversation_id': 'conv_1'}
+_LOOKUP_PARAMETERS = ModelRequestParameters(function_tools=[ToolDefinition(name='lookup')])
+
+
+def _server_model(client: AsyncOpenAI, profile: OpenAIModelProfile | None = None) -> OpenAIResponsesModel:
+    return OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=client), profile=profile)
+
+
+def _lookup_agent(model: OpenAIResponsesModel | FallbackModel) -> Agent[None, str]:
+    agent = Agent(model, model_settings=_CONVERSATION)
+
+    @agent.tool_plain
+    def lookup() -> str:
+        return 'known value'
+
+    return agent
+
+
+async def cut_off_history(
+    server: WaitingCallServer,
+    model: OpenAIResponsesModel,
+    *output: dict[str, object],
+    read: int = 1,
+    response_id: str = 'resp_cut',
+    stored: bool = True,
+    history: list[ModelMessage] | None = None,
+) -> list[ModelMessage]:
+    """A history whose last response's stream dropped after `read` items, while the server got `output` whole."""
+    server.turns.append(_Turn(list(output), response_id=response_id, read=read, stored=stored))
+    with capture_run_messages() as messages, pytest.raises(ModelAPIError):
+        async with _lookup_agent(model).run_stream('Look up a value', message_history=history) as result:
+            await result.get_output()  # pragma: no cover
+    server.forget_requests()
+    return list(messages)
+
+
+def _returned(call_id: str, content: str = INTERRUPTED_TOOL_RETURN_CONTENT) -> ToolReturnPart:
+    return ToolReturnPart(tool_name='lookup', content=content, tool_call_id=call_id)
+
+
+def _continue(*parts: ModelRequestPart) -> ModelRequest:
+    return ModelRequest(parts=[*parts, UserPromptPart('Continue')])
+
+
+def _sent(body: dict[str, object]) -> list[str]:
+    """Each input item of a request in short: `call:`, `out:` with `=real` unless interrupted, or a role."""
+    summary: list[str] = []
+    for item in _ITEMS.validate_python(body['input']):
+        if item.get('type') == 'function_call_output':
+            real = '' if item['output'] == INTERRUPTED_TOOL_RETURN_CONTENT else '=real'
+            summary.append(f'out:{item["call_id"]}{real}')
+        elif item.get('type') == 'function_call':
+            summary.append(f'call:{item["call_id"]}')
+        else:
+            summary.append(str(item['role']))
+    return summary
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('how', ['run', 'run-stream', 'auto', 'request'])
+@pytest.mark.parametrize('rejects_waiting_calls', [True, False], ids=['rejecting-server', 'accepting-server'])
+async def test_openai_conversation_id_answers_calls_the_history_lacks(
+    allow_model_requests: None, rejects_waiting_calls: bool, how: str
+):
+    """OpenAI finished the cut-off response with more calls than the history holds. Once it refuses the continuation,
+    those calls are answered as interrupted and the request is sent once more. A server that accepts the request gets
+    it as before.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer(rejects_waiting_calls=rejects_waiting_calls)
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'), call_item('call_3'))
+        agent = _lookup_agent(model)
+        if how == 'run':
+            result = await agent.run('Continue', message_history=history)
+            assert (result.output, result.usage.requests) == ('done', 1)
+        elif how == 'run-stream':
+            server.turns.append(_Turn([_message_item('done')]))
+            async with agent.run_stream('Continue', message_history=history) as streamed:
+                assert await streamed.get_output() == 'done'
+        elif how == 'auto':
+            settings = OpenAIResponsesModelSettings(openai_conversation_id='auto')
+            assert (await agent.run('Continue', message_history=history, model_settings=settings)).output == 'done'
+        else:
+            await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    unchanged = ['out:call_1', 'user']
+    if rejects_waiting_calls:
+        assert server.requests == ['list', 'create', 'list', 'retrieve', 'create']
+        assert [_sent(body) for body in server.bodies] == [
+            unchanged,
+            ['out:call_1', 'out:call_2', 'out:call_3', 'user'],
+        ]
+    else:
+        assert server.requests == ['list', 'create']
+        assert [_sent(body) for body in server.bodies] == [unchanged]
+
+
+@dataclass(frozen=True)
+class _LostCalls:
+    output: list[dict[str, object]]
+    expected: list[str]
+    read: int = 1
+    returned: Sequence[str] = ('call_1',)
+    deleted: str | None = None
+    added: Sequence[dict[str, object]] = ()
+    status: str | None = None
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize(
+    'case',
+    [
+        pytest.param(
+            _LostCalls(
+                [call_item(f'call_{i}') for i in range(1, 8)],
+                read=2,
+                returned=('call_1', 'call_2'),
+                expected=['out:call_1', 'out:call_2', *(f'out:call_{i}' for i in range(3, 8)), 'user'],
+            ),
+            id='five-of-seven',
+        ),
+        pytest.param(
+            _LostCalls(
+                [_message_item('Looking', 'msg_pre'), call_item('call_1'), call_item('call_2')],
+                returned=(),
+                expected=['out:call_1', 'out:call_2', 'user'],
+            ),
+            id='cut-before-first-call',
+        ),
+        pytest.param(
+            _LostCalls(
+                [call_item('call_1'), _SEARCH_ITEM, call_item('call_2')],
+                expected=['out:call_1', 'out:call_2', 'user'],
+            ),
+            id='native-tool-item',
+        ),
+        pytest.param(
+            _LostCalls(
+                [call_item('call_1'), call_item('call_2'), call_item('call_3')],
+                deleted='call_3',
+                expected=['out:call_1', 'out:call_2', 'user'],
+            ),
+            id='sibling-deleted',
+        ),
+        pytest.param(
+            _LostCalls(
+                [call_item('call_1'), call_item('call_2'), call_item('call_3')],
+                added=[_output_item('call_2')],
+                expected=['out:call_1', 'out:call_3', 'user'],
+            ),
+            id='another-client-answered-one',
+        ),
+        pytest.param(
+            _LostCalls(
+                [call_item('call_1'), call_item('call_2')],
+                status='incomplete',
+                expected=['out:call_1', 'out:call_2', 'user'],
+            ),
+            id='retrieved-as-incomplete',
+        ),
+    ],
+)
+async def test_openai_conversation_id_answers_the_waiting_calls_of_the_cut_off_response(
+    allow_model_requests: None, case: _LostCalls
+):
+    """Each call of the cut-off response that still waits is answered, after the results sent for its own calls.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await cut_off_history(server, model, *case.output, read=case.read)
+        conversation = server.conversations['conv_1']
+        conversation[:] = [item for item in conversation if case.deleted is None or item.get('call_id') != case.deleted]
+        conversation.extend(case.added)
+        if case.status:
+            server.responses['resp_cut']['status'] = case.status
+        request = _continue(*(_returned(call_id) for call_id in case.returned))
+        await model.request([*history, request], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert _sent(server.bodies[-1]) == case.expected
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('known_output_held', [False, True], ids=['sent', 'held'])
+async def test_openai_conversation_id_answers_calls_behind_a_later_cut_off_response(
+    allow_model_requests: None, known_output_held: bool
+):
+    """A later response the conversation lacks is sent again, and the lost call of the earlier one is answered after
+    that one's own result, ahead of the replayed turn.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer(rejects_waiting_calls=False)
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        history = await cut_off_history(
+            server,
+            model,
+            call_item('call_9'),
+            response_id='resp_later',
+            stored=False,
+            history=[*history, ModelRequest(parts=[_returned('call_1')])],
+        )
+        if known_output_held:
+            server.conversations['conv_1'].append(_output_item('call_1'))
+        server.rejects_waiting_calls = True
+        await model.request([*history, _continue(_returned('call_9'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert _sent(server.bodies[-1]) == ['out:call_1', 'out:call_2', 'user', 'call:call_9', 'out:call_9', 'user']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize(
+    'shape',
+    ['not-stored', 'no-more-calls', 'answered-by-another-client', 'later-return', 'later-retry', 'native-item-only'],
+)
+async def test_openai_conversation_id_leaves_an_accepted_request_as_it_is(allow_model_requests: None, shape: str):
+    """A request OpenAI accepts after a cut-off response is sent once, with nothing retrieved.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+    output = [call_item('call_1'), call_item('call_2')]
+    if shape in ('not-stored', 'no-more-calls'):
+        output = [call_item('call_1')]
+    elif shape == 'native-item-only':
+        output = [call_item('call_1'), _SEARCH_ITEM]
+    parts: list[ModelRequestPart] = [_returned('call_1')]
+    if shape == 'later-return':
+        parts.append(_returned('call_2', 'late result'))
+    elif shape == 'later-retry':
+        parts.append(ToolReturnPart('lookup', 'try again', 'call_2', outcome='retried'))
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await cut_off_history(server, model, *output, stored=shape != 'not-stored')
+        if shape == 'answered-by-another-client':
+            server.conversations['conv_1'].append(_output_item('call_2'))
+        await model.request([*history, _continue(*parts)], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert server.requests == ['list', 'create']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_count_tokens_adds_no_outputs(allow_model_requests: None):
+    """Token counting is left as it is: nothing is retrieved, and no output is added.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        await model.count_tokens([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert server.requests == ['list', 'count']
+    assert _sent(server.bodies[0]) == ['out:call_1', 'user']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('shape', ['incomplete', 'websocket', 'background', 'gate-off', 'no-cut-off', 'not-a-400'])
+async def test_openai_conversation_id_raises_a_refusal_it_does_not_recover_from(allow_model_requests: None, shape: str):
+    """Outside an HTTP stream that was cut off, on a profile with the gate off, or for another status, the failure is
+    raised with no further request.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+    profile = OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=shape != 'gate-off')
+    async with server.client() as client:
+        model = _server_model(client, profile)
+        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        cut_off = message(history, ModelResponse, index=-1)
+        details = cut_off.provider_details or {}
+        if shape == 'incomplete':
+            history[-1] = replace(cut_off, state='incomplete')
+        elif shape == 'websocket':
+            history[-1] = replace(cut_off, provider_details={**details, 'transport': 'websocket', 'store': True})
+        elif shape == 'background':
+            history[-1] = replace(cut_off, provider_details={**details, 'background': True})
+        elif shape == 'no-cut-off':
+            history[-1] = replace(cut_off, state='complete', finish_reason='tool_call')
+        elif shape == 'not-a-400':
+            server.status_for_every_create = 429
+        request = _continue(_returned('call_1'))
+        with pytest.raises(ModelHTTPError):
+            await model.request([*history, request], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert server.requests.count('create') == 1
+    assert 'retrieve' not in server.requests
+    assert server.requests.count('list') <= 1
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize(
+    'failure',
+    [
+        'retrieve-not-found',
+        'retrieve-text',
+        'retrieve-no-output',
+        'listing-fails',
+        'unrelated-refusal',
+        'another-clients-call-waits',
+        'resend-refused',
+    ],
+)
+async def test_openai_conversation_id_raises_the_first_refusal_when_recovery_fails(
+    allow_model_requests: None, failure: str
+):
+    """Whatever stops the recovery, the caller gets the refusal of the request they made.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+    output = [call_item('call_1'), call_item('call_2')]
+    if failure in ('unrelated-refusal', 'another-clients-call-waits'):
+        output = [call_item('call_1')]
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await cut_off_history(server, model, *output)
+        if failure == 'retrieve-not-found':
+            server.retrieve_reply = httpx2.Response(404, json={'error': {'message': 'Response not found.'}})
+        elif failure == 'retrieve-text':
+            server.retrieve_reply = httpx2.Response(200, text='hi', headers={'content-type': 'text/plain'})
+        elif failure == 'retrieve-no-output':
+            server.retrieve_reply = httpx2.Response(200, json={**server.responses['resp_cut'], 'output': None})
+        elif failure == 'listing-fails':
+            server.listing_reply_after_refusal = httpx2.Response(500, json={'error': {'message': 'Server error'}})
+        elif failure == 'unrelated-refusal':
+            server.refuse_every_request = 'Unsupported parameter.'
+        elif failure in ('another-clients-call-waits', 'resend-refused'):
+            server.conversations['conv_1'].append(call_item('call_other'))
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert exc_info.value.body == {'message': server.refusals[0], 'type': 'invalid_request_error'}
+    assert server.requests.count('create') == (2 if failure == 'resend-refused' else 1)
+
+
+@pytest.mark.vcr(ignore_hosts=['test.openai.azure.com'])
+async def test_openai_conversation_id_raises_the_first_refusal_when_azure_filters_the_resend(
+    allow_model_requests: None,
+):
+    """A profile can turn the gate on for an Azure client, whose content filter answers with a response rather than
+    an error. The caller still gets the first refusal.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+
+    async def filter_the_resend(request: httpx2.Request) -> httpx2.Response:
+        if request.method == 'POST' and len(server.refusals) == 1:
+            server.requests.append('create')
+            return httpx2.Response(400, json={'error': {'code': 'content_filter', 'message': 'Filtered'}})
+        return await server.handle(request)
+
+    async with AsyncAzureOpenAI(
+        api_key='test',
+        api_version='2025-03-01-preview',
+        azure_endpoint='https://test.openai.azure.com',
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(filter_the_resend)),
+    ) as client:
+        model = _server_model(client, OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=True))
+        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert exc_info.value.body == {'message': server.refusals[0], 'type': 'invalid_request_error'}
+    assert server.requests.count('create') == 2
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_recovery_keeps_a_fallback_model_on_the_first_model(allow_model_requests: None):
+    """`FallbackModel` sees the outcome of the resend, not the refusal before it.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        agent = _lookup_agent(FallbackModel(model, TestModel(custom_output_text='from the fallback')))
+        result = await agent.run('Continue', message_history=history)
+
+    assert result.output == 'done'
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_recovered_run_can_pause_for_approval(allow_model_requests: None):
+    """The recovered request's own call can wait for approval, and the resumed run continues.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client)
+        history = await cut_off_history(server, model, call_item('call_1'), call_item('call_2'))
+        agent = Agent(model, model_settings=_CONVERSATION, output_type=[str, DeferredToolRequests])
+
+        @agent.tool_plain(requires_approval=True)
+        def lookup() -> str:
+            return 'approved value'
+
+        server.turns.append(_Turn([call_item('call_7')]))
+        paused = await agent.run('Continue', message_history=history)
+        assert isinstance(paused.output, DeferredToolRequests)
+        resumed = await agent.run(
+            message_history=paused.all_messages(),
+            deferred_tool_results=DeferredToolResults(approvals={'call_7': True}),
+        )
+
+    assert resumed.output == 'done'
+    assert _sent(server.bodies[-1]) == ['out:call_7=real']

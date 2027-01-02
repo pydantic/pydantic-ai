@@ -763,7 +763,11 @@ class OpenAIModelProfile(ModelProfile, total=False):
     Muse models reached through `OpenAIProvider`, turn it off, and `OpenAIResponsesModel` turns it off for an Azure
     OpenAI client. `openai_model_profile` leaves it off. The refusal was reproduced on the OpenAI API only.
     `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to OpenAI should; to raise the refusal instead, pass
-    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)`."""
+    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)`.
+
+    It also covers a request in an `openai_conversation_id` conversation refused with a 400 after a cut-off response:
+    the function calls of that response that the history lacks are answered as interrupted, and the request is sent
+    once more."""
 
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.

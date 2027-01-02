@@ -406,6 +406,11 @@ class OpenAIResponsesModelSettings(OpenAIChatModelSettings, total=False):
     or the response has none, that response is sent again, with the messages since the last response the
     conversation holds. Counting tokens for such a request makes the same check, so it counts the same input.
 
+    If OpenAI completed it with more function calls than the history holds, it refuses the request: on models whose
+    profile sets
+    [`openai_responses_rejects_cut_off_previous_response`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_rejects_cut_off_previous_response],
+    those calls are then answered as interrupted and the request is sent once more.
+
     `'auto'` trusts the message history for this ID, which
     [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] keeps as sent. With history from a client, pass a
     conversation ID you saved on your server instead; see

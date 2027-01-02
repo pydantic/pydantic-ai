@@ -1363,6 +1363,41 @@ async def test_error_frame_evicts_the_lane_response(allow_model_requests: None, 
     ]
 
 
+async def test_refused_conversation_continuation_is_raised_over_the_socket(
+    allow_model_requests: None, sockets: SocketHarness, http: HTTPResponses
+):
+    """A conversation request refused over an open socket is raised as it is: nothing is looked up to answer the
+    calls of a cut-off response, and it isn't sent again.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    socket = sockets.pending[0]
+    error: Frame = {
+        'type': 'error',
+        'status': 400,
+        'error': {'type': 'invalid_request_error', 'message': 'No tool output found for function call call_2.'},
+    }
+    socket.responses = deque([[error]])
+    http.replies.append(httpx2.Response(200, json={'object': 'list', 'data': [{'id': 'fc_1'}], 'has_more': False}))
+    cut_off = ModelResponse(
+        parts=[ToolCallPart('lookup', '{}', 'call_1', id='fc_1')],
+        provider_name='openai',
+        provider_url='https://api.openai.com/v1/',
+        provider_response_id='resp_cut',
+        provider_details={'conversation_id': 'conv_1'},
+        state='interrupted',
+    )
+    request = ModelRequest(parts=[ToolReturnPart('lookup', 'known value', 'call_1')])
+    model = websocket_model(http.provider(), settings={'openai_conversation_id': 'conv_1'})
+
+    async with Agent(model):
+        with pytest.raises(ModelHTTPError, match='No tool output found'):
+            await model.request([*user_prompt('Look up a value'), cut_off, request], None, ModelRequestParameters())
+
+    assert len(socket.sent) == 1
+    assert [sent.method for sent in http.requests] == ['GET']
+
+
 async def test_closing_a_response_after_its_terminal_was_routed_frees_its_lane(
     allow_model_requests: None, sockets: SocketHarness
 ):

@@ -203,9 +203,10 @@ except ImportError:  # pragma: lax no cover
     pytest.skip('mcp not installed', allow_module_level=True)
 
 try:
-    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIResponsesModelSettings
     from pydantic_ai.providers.openai import OpenAIProvider
 
+    from ..models.test_openai_conversation_lookup import WaitingCallServer, call_item, cut_off_history
     from .responses_websocket import ScriptedSocket, responses_reply, text_events, websocket_model
 except ImportError:  # pragma: lax no cover
     pytest.skip('openai not installed', allow_module_level=True)
@@ -11976,3 +11977,38 @@ async def test_dbos_replay_patch_hook_is_applied_outside_a_workflow(dbos: DBOS) 
     _asks_replay_patch.answers.clear()
     assert (await _replay_patch_agent.run('Ask.')).output == 'done'
     assert _asks_replay_patch.answers == [('run', True), ('unit', True)]
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_dbos_durability_replays_a_recovered_openai_conversation_request(
+    allow_model_requests: None, dbos: DBOS
+) -> None:
+    """The refused request, the lookups and the resend all happen inside the model step, so replaying it sends none.
+
+    Not a VCR test: no provider drops a stream on demand.
+    """
+    server = WaitingCallServer()
+    async with server.client() as client:
+        openai_model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=client))
+        history = await cut_off_history(server, openai_model, call_item('call_1'), call_item('call_2'))
+        agent = Agent(
+            openai_model,
+            name='durability_lost_calls',
+            model_settings=OpenAIResponsesModelSettings(openai_conversation_id='conv_1'),
+            capabilities=[DBOSDurability()],
+        )
+
+        @DBOS.workflow()
+        async def run_recovered_agent() -> str:
+            return (await agent.run('Continue', message_history=history)).output
+
+        wfid = str(uuid.uuid4())
+        with SetWorkflowID(wfid):
+            assert await run_recovered_agent() == 'done'
+        recorded = list(server.requests)
+        steps = await dbos.list_workflow_steps_async(wfid)
+        fork = await dbos.fork_workflow_async(wfid, max(step['function_id'] for step in steps) + 1)
+        assert await fork.get_result() == 'done'
+
+    assert recorded == ['list', 'create', 'list', 'retrieve', 'create']
+    assert server.requests == recorded
