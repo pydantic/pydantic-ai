@@ -299,11 +299,17 @@ class FunctionParam:
     type: TypeExpr
     default: str | None = None
     description: str | None = None
-    kind: Literal['param'] = 'param'
+    kind: Literal['param', 'variadic'] = 'param'
+    """Whether this entry is a named schema property (`'param'`) or the schema's top-level
+    `additionalProperties` (`'variadic'`). For `'variadic'`, `type` is the type of each extra value
+    and its key in `FunctionSignature.params` is its Python `name` rather than a
+    schema property name. Code walking `params` distinguishes the two by this `kind`."""
 
     def __str__(self) -> str:
         """Render this parameter as a function parameter string."""
         type_str = str(self.type)
+        if self.kind == 'variadic':
+            return f'**{self.name}: {type_str}'
         if self.default is not None:
             return f'{self.name}: {type_str} = {self.default}'
         return f'{self.name}: {type_str}'
@@ -322,7 +328,8 @@ class FunctionSignature:
     description: str | None = None
     params: dict[str, FunctionParam] = field(default_factory=dict[str, FunctionParam])
     """Function parameters keyed by JSON schema property name, all rendered as keyword-only (JSON schema doesn't
-    distinguish positional/keyword)."""
+    distinguish positional/keyword). A `'variadic'` entry for top-level `additionalProperties` is keyed by its
+    Python name instead of a schema property name, and renders as `**name`."""
 
     return_type: TypeExpr
     """The return type expression."""
@@ -366,6 +373,15 @@ class FunctionSignature:
         finally:
             _type_name_overrides.reset(token)
 
+    def _signature_line(self, prefix: str, name: str, return_str: str) -> str:
+        params_str = ', '.join(str(p) for p in self.params.values())
+        if not params_str:
+            return f'{prefix} {name}() -> {return_str}:'
+        # Force keyword-only params so LLMs always use named arguments; a variadic-only
+        # signature cannot follow a bare *, so it renders without one.
+        bare_star = '*, ' if any(p.kind != 'variadic' for p in self.params.values()) else ''
+        return f'{prefix} {name}({bare_star}{params_str}) -> {return_str}:'
+
     def _render(
         self,
         body: str,
@@ -376,14 +392,9 @@ class FunctionSignature:
     ) -> str:
         async_flag = is_async if is_async is not None else self.is_async
         prefix = 'async def' if async_flag else 'def'
-        params_str = ', '.join(str(p) for p in self.params.values())
 
         return_str = str(self.return_type)
-        if params_str:
-            # Force keyword-only params so LLMs always use named arguments
-            parts = [f'{prefix} {name}(*, {params_str}) -> {return_str}:']
-        else:
-            parts = [f'{prefix} {name}() -> {return_str}:']
+        parts = [self._signature_line(prefix, name, return_str)]
 
         description_sections = [description] if description else []
 
@@ -713,33 +724,85 @@ def _build_params_from_schema(
     optional_params: dict[str, FunctionParam] = {}
 
     for prop_name, prop_schema_raw in properties.items():
-        prop_schema = _normalize_schema_node(prop_schema_raw)
-        type_expr = _schema_to_type_expr(prop_schema, defs, referenced_types, tool_name, prop_name)
-        description = prop_schema.get('description', '') or None
-        param_name = param_names[prop_name]
-
-        if 'default' in prop_schema:
-            default_str = repr(prop_schema['default'])
-            optional_params[prop_name] = FunctionParam(
-                name=param_name, type=type_expr, default=default_str, description=description
-            )
-        elif prop_name in required:
-            required_params[prop_name] = FunctionParam(
-                name=param_name, type=type_expr, default=None, description=description
-            )
+        param, is_required = _param_for_property(
+            prop_name=prop_name,
+            prop_schema_raw=prop_schema_raw,
+            defs=defs,
+            referenced_types=referenced_types,
+            tool_name=tool_name,
+            param_names=param_names,
+            required=required,
+        )
+        if is_required:
+            required_params[prop_name] = param
         else:
-            # Optional without default — add | None
-            if _schema_allows_null(prop_schema):
-                optional_params[prop_name] = FunctionParam(
-                    name=param_name, type=type_expr, default='None', description=description
-                )
-            else:
-                nullable_expr = UnionTypeExpr(members=[type_expr, _NONE])
-                optional_params[prop_name] = FunctionParam(
-                    name=param_name, type=nullable_expr, default='None', description=description
-                )
+            optional_params[prop_name] = param
 
-    return {**required_params, **optional_params}
+    additional_properties = schema.get('additionalProperties')
+    if additional_properties is None or additional_properties is False:
+        return {**required_params, **optional_params}
+
+    # True and {} both normalize to {} here, which the walker renders as _ANY.
+    # `patternProperties` assigns its own schema to the keys it matches, so no single type fits every extra value.
+    if 'patternProperties' in schema:
+        kwargs_type: TypeExpr = _ANY
+    else:
+        # A type's name is its identity in `referenced_types`, and a `$ref` finds its def by name. The extra values
+        # are walked from a path whose type name starts no name taken so far, so a type generated for them is never
+        # taken for one a named property generated. The new path has one more `2` than the longest run of leading
+        # digits after the prefix in any taken name, so it cannot prefix any taken name.
+        path = 'additionalProperties'
+        prefix = _path_to_typename(tool_name, path)
+        tails = [name[len(prefix) :] for name in (*referenced_types, *defs) if name.startswith(prefix)]
+        digits = max((len(tail) - len(tail.lstrip('0123456789')) for tail in tails), default=-1) + 1
+        kwargs_type = _schema_to_type_expr(
+            _normalize_schema_node(additional_properties), defs, referenced_types, tool_name, path + '2' * digits
+        )
+
+    taken_names = {param.name for params in (required_params, optional_params) for param in params.values()}
+    kwargs_name = 'kwargs'
+    while kwargs_name in taken_names:
+        kwargs_name += '_'
+    return {
+        **required_params,
+        **optional_params,
+        kwargs_name: FunctionParam(name=kwargs_name, type=kwargs_type, kind='variadic'),
+    }
+
+
+def _param_for_property(
+    prop_name: str,
+    prop_schema_raw: dict[str, Any] | bool,
+    defs: dict[str, dict[str, Any]],
+    referenced_types: dict[str, TypeSignature],
+    tool_name: str,
+    param_names: dict[str, str],
+    required: set[str],
+) -> tuple[FunctionParam, bool]:
+    """Build the FunctionParam for a single schema property, plus whether it is required with no default."""
+    prop_schema = _normalize_schema_node(prop_schema_raw)
+    type_expr = _schema_to_type_expr(prop_schema, defs, referenced_types, tool_name, prop_name)
+    description = prop_schema.get('description', '') or None
+    param_name = param_names[prop_name]
+
+    if 'default' in prop_schema:
+        return (
+            FunctionParam(
+                name=param_name, type=type_expr, default=repr(prop_schema['default']), description=description
+            ),
+            False,
+        )
+    if prop_name in required:
+        return FunctionParam(name=param_name, type=type_expr, default=None, description=description), True
+    # Optional without default — add | None
+    if _schema_allows_null(prop_schema):
+        return FunctionParam(name=param_name, type=type_expr, default='None', description=description), False
+    return (
+        FunctionParam(
+            name=param_name, type=UnionTypeExpr(members=[type_expr, _NONE]), default='None', description=description
+        ),
+        False,
+    )
 
 
 def _python_param_names(property_names: Iterable[str]) -> dict[str, str]:
