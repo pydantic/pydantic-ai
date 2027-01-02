@@ -9770,3 +9770,239 @@ async def test_tool_search_tools_selected_tool_is_discovered_and_called():
             ['load_capability', 'search_tools', 'weather_report'],
         ]
     )
+
+
+async def test_tool_search_keyword_index_incremental_patch_and_full_rebuild():
+    """Incremental posting patches (<=6.25% changed) and full rebuilds match fresh keyword search ranking.
+
+    Not a VCR test: exercises `ToolSearchToolset._run_keywords_search` index synchronization directly.
+    """
+    from pydantic_core import SchemaValidator, core_schema
+
+    from pydantic_ai.toolsets.abstract import ToolsetTool
+
+    descriptions = {f'tool_{i}': f'Shared keyword alpha item {i}' for i in range(25)}
+    validator = SchemaValidator(core_schema.any_schema())
+
+    class _MutableToolset(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            return {
+                name: ToolsetTool[None](
+                    toolset=self,
+                    tool_def=ToolDefinition(name=name, description=desc, defer_loading=True),
+                    max_retries=1,
+                    args_validator=validator,
+                    args_validator_func=None,
+                )
+                for name, desc in descriptions.items()
+            }
+
+    ts = ToolSearchToolset(_MutableToolset(), max_results=30)
+
+    async def run_search(queries: list[str], discovered: set[str] | None = None) -> list[str]:
+        ctx = RunContext[None](
+            deps=None,
+            model=cast(Any, None),
+            usage=RunUsage(),
+            discovered_tool_names=discovered or set(),
+        )
+        tools = await ts.get_tools(ctx)
+        search_tool = tools['search_tools']
+        res = await ts.call_tool('search_tools', {'queries': queries}, ctx, search_tool)
+        return [item['name'] for item in res['discovered_tools']]
+
+    assert await run_search(['unique_token']) == []
+
+    # 1-tool edit (incremental patch path): add unique_token to tool_5 and drop 'alpha' from it.
+    descriptions['tool_5'] = 'Now carries unique_token only'
+    assert await run_search(['unique_token']) == ['tool_5']
+    assert await run_search(['alpha']) == [f'tool_{i}' for i in range(25) if i != 5]
+
+    # 1-tool removal (incremental patch path): evict empty posting list for unique_token.
+    descriptions['tool_5'] = 'Plain gamma description'
+    assert await run_search(['unique_token']) == []
+    assert await run_search(['gamma']) == ['tool_5']
+
+    # Tie-breaking with discovered vs undiscovered on single-term & multi-term queries.
+    descriptions['tool_10'] = 'Also carries unique_token beta'
+    descriptions['tool_20'] = 'Also carries unique_token beta'
+    assert await run_search(['unique_token', 'beta'], discovered={'tool_10'}) == ['tool_20', 'tool_10']
+    assert await run_search(['unique_token'], discovered={'tool_10'}) == ['tool_20', 'tool_10']
+
+    # Bulk change (>6.25% of corpus): takes full rebuild path and preserves corpus order.
+    for i in range(6):
+        descriptions[f'tool_{i}'] = f'Rewritten bulktoken entry {i}'
+    assert await run_search(['bulktoken']) == [f'tool_{i}' for i in range(6)]
+
+
+async def test_tool_search_keywords_max_results_zero_and_negative_semantics():
+    """Verify `_empty_return()` vs `_build_return([])` semantics for `max_results == 0` and `max_results < 0`.
+
+    Not a VCR test: exercises `ToolSearchToolset._run_keywords_search` boundary slicing directly.
+    """
+    from pydantic_core import SchemaValidator, core_schema
+
+    from pydantic_ai.toolsets._tool_search import _NO_MATCHES_MESSAGE  # pyright: ignore[reportPrivateUsage]
+    from pydantic_ai.toolsets.abstract import ToolsetTool
+
+    descriptions = {
+        't0': 'First alpha beta',
+        't1': 'Second alpha beta',
+        't2': 'Third alpha beta',
+        't3': 'Fourth gamma',
+        't4': 'Fifth gamma only',
+    }
+    validator = SchemaValidator(core_schema.any_schema())
+
+    class _StaticToolset(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            return {
+                name: ToolsetTool[None](
+                    toolset=self,
+                    tool_def=ToolDefinition(name=name, description=desc, defer_loading=True),
+                    max_retries=1,
+                    args_validator=validator,
+                    args_validator_func=None,
+                )
+                for name, desc in descriptions.items()
+            }
+
+    async def search_with(max_results: int, queries: list[str], discovered: set[str] | None = None) -> dict[str, Any]:
+        ts = ToolSearchToolset(_StaticToolset(), max_results=max_results)
+        ctx = RunContext[None](
+            deps=None,
+            model=cast(Any, None),
+            usage=RunUsage(),
+            discovered_tool_names=discovered or set(),
+        )
+        tools = await ts.get_tools(ctx)
+        return await ts.call_tool('search_tools', {'queries': queries}, ctx, tools['search_tools'])
+
+    # `max_results == 0`: zero matches returns `_empty_return()` (with message), >=1 matches returns `_build_return([])`.
+    assert await search_with(0, ['missing_term']) == {'discovered_tools': [], 'message': _NO_MATCHES_MESSAGE}
+    assert await search_with(0, ['missing_one', 'missing_two']) == {
+        'discovered_tools': [],
+        'message': _NO_MATCHES_MESSAGE,
+    }
+    assert await search_with(0, ['alpha']) == {'discovered_tools': []}
+    assert await search_with(0, ['alpha'], discovered={'t0'}) == {'discovered_tools': []}
+    assert await search_with(0, ['alpha', 'beta']) == {'discovered_tools': []}
+    assert await search_with(0, ['alpha', 'beta'], discovered={'t0', 't1'}) == {'discovered_tools': []}
+
+    # `max_results == -2`: 0 matches -> `_empty_return()`, 1 or 2 matches -> `_build_return([])`, 3 matches -> 1 tool.
+    assert await search_with(-2, ['missing_term']) == {'discovered_tools': [], 'message': _NO_MATCHES_MESSAGE}
+    assert await search_with(-2, ['missing_one', 'missing_two']) == {
+        'discovered_tools': [],
+        'message': _NO_MATCHES_MESSAGE,
+    }
+    # 1 match (`t4`) -> `[: -2]` is `[]` without `_empty_return()` message.
+    assert await search_with(-2, ['only']) == {'discovered_tools': []}
+    assert await search_with(-2, ['only'], discovered={'t4'}) == {'discovered_tools': []}
+    assert await search_with(-2, ['only', 'fifth']) == {'discovered_tools': []}
+    # 2 matches (`t3`, `t4`) -> `[: -2]` is `[]` without `_empty_return()` message.
+    assert await search_with(-2, ['gamma']) == {'discovered_tools': []}
+    assert await search_with(-2, ['gamma', 'only']) == {'discovered_tools': []}
+    assert await search_with(-2, ['gamma', 'only'], discovered={'t4'}) == {'discovered_tools': []}
+    # 3 matches (`t0`, `t1`, `t2`) -> `[: -2]` leaves the single best-ranked tool.
+    assert await search_with(-2, ['alpha']) == {'discovered_tools': [{'name': 't0'}]}
+    assert await search_with(-2, ['alpha', 'third']) == {'discovered_tools': [{'name': 't2'}]}
+    assert await search_with(-2, ['alpha', 'third'], discovered={'t2'}) == {'discovered_tools': [{'name': 't0'}]}
+    assert await search_with(-2, ['alpha', 'beta']) == {'discovered_tools': [{'name': 't0'}]}
+    assert await search_with(-2, ['first', 'second', 'third']) == {'discovered_tools': [{'name': 't0'}]}
+
+
+async def test_tool_search_keyword_index_5pct_incremental_patch_cow_and_8192():
+    """5% corpus mutations use incremental diff-based patching without mutating prior posting snapshots.
+
+    Not a VCR test: exercises `_try_patch_keyword_index` copy-on-write semantics and 400/8192 (~4.9%) patching.
+    """
+    from pydantic_core import SchemaValidator, core_schema
+
+    from pydantic_ai.toolsets.abstract import ToolsetTool
+
+    validator = SchemaValidator(core_schema.any_schema())
+
+    def make_toolset(descs: dict[str, str], *, max_results: int = 20) -> ToolSearchToolset[None]:
+        class _DynToolset(FunctionToolset[None]):
+            async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+                return {
+                    name: ToolsetTool[None](
+                        toolset=self,
+                        tool_def=ToolDefinition(name=name, description=desc, defer_loading=True),
+                        max_retries=1,
+                        args_validator=validator,
+                        args_validator_func=None,
+                    )
+                    for name, desc in descs.items()
+                }
+
+        return ToolSearchToolset(_DynToolset(), max_results=max_results)
+
+    # 100-tool corpus, 5 tools changed (5% < 6.25%): tests add, remove, empty eviction, swap, and case-only no-op.
+    descriptions = {
+        f'tool_{i}': f'Common catalog service {i} tok{chr(97 + i // 26)}{chr(97 + i % 26)}' for i in range(100)
+    }
+    # Give tool_10 an extra unique single-word token that will move to tool_50.
+    descriptions['tool_10'] = 'Common catalog service 10 movabletoken'
+    ts = make_toolset(descriptions, max_results=120)
+    ctx = RunContext[None](deps=None, model=cast(Any, None), usage=RunUsage())
+    tools = await ts.get_tools(ctx)
+    await ts.call_tool('search_tools', {'queries': ['common']}, ctx, tools['search_tools'])
+    prev_postings = {term: list(ids) for term, ids in ts._keyword_postings.items()}  # pyright: ignore[reportPrivateUsage]
+    prev_list_refs = dict(ts._keyword_postings)  # pyright: ignore[reportPrivateUsage]
+
+    descriptions['tool_10'] = 'Uniquezeta replacement sharednew'
+    descriptions['tool_20'] = 'Catalog service 20 swappedword sharednew'
+    descriptions['tool_30'] = 'Common catalog service 30 swappedword'
+    descriptions['tool_40'] = descriptions['tool_40'].upper() + '!!!'  # case/punctuation change -> identical token set
+    # Move `movabletoken` from tool_10 to tool_50 so its posting list stays non-empty while moving corpus index.
+    descriptions['tool_50'] = 'Common catalog service 50 movabletoken'
+
+    tools2 = await ts.get_tools(ctx)
+    res_zeta = await ts.call_tool('search_tools', {'queries': ['uniquezeta']}, ctx, tools2['search_tools'])
+    assert res_zeta == {'discovered_tools': [{'name': 'tool_10'}]}
+    res_tok10 = await ts.call_tool('search_tools', {'queries': ['movabletoken']}, ctx, tools2['search_tools'])
+    assert res_tok10 == {'discovered_tools': [{'name': 'tool_50'}]}
+    res_swapped = await ts.call_tool('search_tools', {'queries': ['swappedword']}, ctx, tools2['search_tools'])
+    assert res_swapped == {'discovered_tools': [{'name': 'tool_20'}, {'name': 'tool_30'}]}
+    res_shared_new = await ts.call_tool('search_tools', {'queries': ['sharednew']}, ctx, tools2['search_tools'])
+    assert res_shared_new == {'discovered_tools': [{'name': 'tool_10'}, {'name': 'tool_20'}]}
+    res_dropped_common = await ts.call_tool('search_tools', {'queries': ['common']}, ctx, tools2['search_tools'])
+    assert 'tool_10' not in [item['name'] for item in res_dropped_common['discovered_tools']]
+    assert 'tool_20' not in [item['name'] for item in res_dropped_common['discovered_tools']]
+
+    # Copy-on-write check: previously published posting list objects were never mutated in place.
+    for term, old_list in prev_list_refs.items():
+        assert old_list == prev_postings[term]
+
+    # Verify patched index matches a freshly constructed index for single-term, multi-term, and discovered queries.
+    fresh_ts = make_toolset(descriptions, max_results=120)
+    fresh_tools = await fresh_ts.get_tools(ctx)
+    for queries in (['common'], ['uniquezeta'], ['swappedword', 'common'], ['movabletoken']):
+        ctx_d = RunContext[None](deps=None, model=cast(Any, None), usage=RunUsage(), discovered_tool_names={'tool_20'})
+        assert await ts.call_tool('search_tools', {'queries': queries}, ctx_d, tools2['search_tools']) == (
+            await fresh_ts.call_tool('search_tools', {'queries': queries}, ctx_d, fresh_tools['search_tools'])
+        )
+
+    # 8,192-tool corpus with 400 changed tools (4.88% < 6.25%): incremental patch succeeds and matches fresh search.
+    large_descs = {f'lookup_{i}': f'Account service {i % 8} shard_{i % 64}' for i in range(8192)}
+    large_ts = make_toolset(large_descs, max_results=20)
+    large_tools = await large_ts.get_tools(ctx)
+    await large_ts.call_tool('search_tools', {'queries': ['account']}, ctx, large_tools['search_tools'])
+    for i in range(400):
+        large_descs[f'lookup_{i * 20}'] = f'Updated billing_portal_{i % 10} record'
+    large_tools2 = await large_ts.get_tools(ctx)
+    prev_corpus = large_ts._keyword_corpus  # pyright: ignore[reportPrivateUsage]
+    assert prev_corpus is not None
+    search_tool_2: Any = large_tools2['search_tools']
+    new_corpus: list[tuple[str, str | None]] = [(t.name, t.description) for t in search_tool_2.corpus]
+    patched_postings = large_ts._try_patch_keyword_index(new_corpus)  # pyright: ignore[reportPrivateUsage]
+    assert patched_postings is not None
+    assert large_ts._keyword_postings is patched_postings  # pyright: ignore[reportPrivateUsage]
+    assert large_ts._keyword_corpus is new_corpus  # pyright: ignore[reportPrivateUsage]
+    fresh_large = make_toolset(large_descs, max_results=20)
+    fresh_large_tools = await fresh_large.get_tools(ctx)
+    for queries in (['billing', 'portal', '5'], ['account', 'billing'], ['billing']):
+        assert await large_ts.call_tool('search_tools', {'queries': queries}, ctx, large_tools2['search_tools']) == (
+            await fresh_large.call_tool('search_tools', {'queries': queries}, ctx, fresh_large_tools['search_tools'])
+        )

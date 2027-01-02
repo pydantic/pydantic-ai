@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import datetime
 import importlib.util
@@ -9,15 +10,18 @@ import py_compile
 import re
 import runpy
 import sys
+import textwrap
 import threading
 import time
 import types
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable
-from dataclasses import dataclass, replace
+from dataclasses import InitVar, dataclass, field, fields, replace
 from enum import Enum
+from functools import cached_property
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional, Self, Union, cast
+from unittest.mock import patch
 
 import anyio
 import pydantic_core
@@ -8578,3 +8582,556 @@ async def test_args_validator_with_unreadable_signature_is_called_as_before():
     toolset = FunctionToolset([Tool(sum_all, args_validator=Unreadable())])
     assert await _run_validated_call(toolset, 'sum_all', {'nums': [1, 2]}) == 3
     assert received == [{'nums': [1, 2]}]
+
+
+def test_copy_tool_def_fast_paths_match_replace_semantics():
+    """Fast `ToolDefinition` cloners preserve declaration order, drop cached/dynamic attrs, normalize kinds, and preserve subclasses.
+
+    Not a VCR test: verifies internal cloning helpers directly against `dataclasses.replace`.
+    """
+    from pydantic_ai.messages import ToolKind
+    from pydantic_ai.tools import (
+        ToolDefinition,
+        _copy_tool_def_resolved,
+        _copy_tool_def_with,
+        _copy_tool_def_with_native,
+        _replace_tool_def,
+    )
+
+    expected_keys = [f.name for f in fields(ToolDefinition)]
+    kind = ToolKind('fast_copy_kind', 'ns')
+    kind2 = ToolKind('second_kind', 'ns')
+    base = ToolDefinition(
+        name='orig_tool',
+        description='Original description',
+        parameters_json_schema={'type': 'object', 'properties': {'a': {'type': 'integer'}}},
+        return_schema={'type': 'string'},
+        tool_kind=kind,
+        unless_tool_kind=kind,
+    )
+    # Prime cached_property on source to verify clones drop it.
+    assert 'orig_tool' in base.function_signature.render('def orig_tool(): ...')
+
+    # Exercise every inline field handled by `_copy_tool_def_with` plus the fallback field path.
+    inline_updates: list[tuple[str, Any]] = [
+        ('with_native', 'tool_search'),
+        ('return_schema', {'type': 'integer'}),
+        ('toolset_id', 'ts_1'),
+        ('defer_loading', True),
+        ('tool_kind', kind2),
+        ('unless_tool_kind', kind2),
+        ('capability_id', 'cap_1'),
+        ('description_authority', 'user'),
+        ('name', 'renamed_tool'),
+    ]
+    for field_name, value in inline_updates:
+        cloned = _copy_tool_def_with(base, field_name, value)
+        expected = replace(base, **{field_name: value})
+        assert cloned == expected
+        assert list(cloned.__dict__.keys()) == expected_keys
+        assert 'function_signature' not in cloned.__dict__
+    assert base.name == 'orig_tool'
+    assert base.with_native is None
+    assert base.defer_loading is False
+    assert base.capability_id is None
+    assert base.description_authority == 'operator'
+
+    c_native = _copy_tool_def_with_native(base, 'tool_search')
+    assert c_native == replace(base, with_native='tool_search')
+    assert list(c_native.__dict__.keys()) == expected_keys
+    assert 'function_signature' not in c_native.__dict__
+
+    c_resolved = _copy_tool_def_resolved(base, 'Updated', None, 'tool_search')
+    assert c_resolved == replace(base, description='Updated', return_schema=None, with_native='tool_search')
+    assert list(c_resolved.__dict__.keys()) == expected_keys
+    assert 'function_signature' not in c_resolved.__dict__
+
+    c_replaced_empty = _replace_tool_def(base)
+    assert c_replaced_empty == replace(base)
+    assert list(c_replaced_empty.__dict__.keys()) == expected_keys
+    assert 'function_signature' not in c_replaced_empty.__dict__
+
+    c_replaced = _replace_tool_def(base, name='replaced_tool', tool_kind=kind2)
+    assert c_replaced == replace(base, name='replaced_tool', tool_kind=kind2)
+    assert list(c_replaced.__dict__.keys()) == expected_keys
+    assert 'function_signature' not in c_replaced.__dict__
+
+    # Dynamic attributes and unnormalized kinds on the source are normalized/dropped just like `dataclasses.replace`.
+    unnormalized = ToolDefinition(name='unnormalized')
+    object.__setattr__(unnormalized, 'tool_kind', kind)
+    object.__setattr__(unnormalized, 'unless_tool_kind', kind2)
+    unnormalized.__dict__['ad_hoc_extra'] = 'drop_me'
+    assert replace(unnormalized) == _replace_tool_def(unnormalized)
+    c_norm = _replace_tool_def(unnormalized, description='updated')
+    assert c_norm.tool_kind == 'fast_copy_kind.ns'
+    assert c_norm.unless_tool_kind == 'second_kind.ns'
+    assert not hasattr(c_norm, 'ad_hoc_extra')
+    assert list(c_norm.__dict__.keys()) == expected_keys
+
+    # Unknown field names raise `TypeError` like `dataclasses.replace`.
+    with pytest.raises(TypeError, match='Invalid field name'):
+        _replace_tool_def(base, nonexistent_field=123)
+    with pytest.raises(TypeError, match='Invalid field name'):
+        _copy_tool_def_with(base, 'nonexistent_field', 123)
+
+    # `Tool._build_tool_def` assigns all fields in exact `ToolDefinition` declaration order.
+    def _sample() -> str:
+        return 'ok'
+
+    built_def = Tool(_sample, name='built_tool', tool_kind=kind).tool_def
+    assert list(built_def.__dict__.keys()) == expected_keys
+
+    @dataclass
+    class CustomToolDef(ToolDefinition):
+        tag: str = 'default'
+
+    sub = CustomToolDef(name='sub_tool', tag='custom')
+    cloned_sub_with = _copy_tool_def_with(sub, 'with_native', 'tool_search')
+    assert isinstance(cloned_sub_with, CustomToolDef)
+    assert cloned_sub_with.tag == 'custom'
+    cloned_sub_native = _copy_tool_def_with_native(sub, 'tool_search')
+    assert isinstance(cloned_sub_native, CustomToolDef)
+    assert cloned_sub_native.tag == 'custom'
+    cloned_sub_resolved = _copy_tool_def_resolved(sub, 'd', None, None)
+    assert isinstance(cloned_sub_resolved, CustomToolDef)
+    assert cloned_sub_resolved.tag == 'custom'
+    cloned_sub_replaced = _replace_tool_def(sub, description='d')
+    assert isinstance(cloned_sub_replaced, CustomToolDef)
+    assert cloned_sub_replaced.tag == 'custom'
+
+
+def test_inline_cloners_cover_all_dataclass_fields_in_declaration_order():
+    """Guard against silent field drift in PEP 412 inline constructors and cloners.
+
+    Not a VCR test: inspects AST attribute stores of all inline cloners against `dataclasses.fields()`.
+    """
+    from pydantic_ai.tools import (
+        Tool,
+        ToolDefinition,
+        _copy_tool_def_resolved,
+        _copy_tool_def_with,
+        _copy_tool_def_with_native,
+    )
+    from pydantic_ai.toolsets._tool_search import ToolSearchToolset
+    from pydantic_ai.toolsets.abstract import ToolsetTool, _clone_toolset_tool
+    from pydantic_ai.toolsets.combined import (
+        CombinedToolset,
+        _clone_combined_toolset_tool,
+        _CombinedToolsetTool,
+    )
+    from pydantic_ai.toolsets.function import (
+        FunctionToolset,
+        FunctionToolsetTool,
+        _build_function_toolset_tool,
+        _clone_function_toolset_tool,
+    )
+
+    def assigned_attr_order(fn: Any, target_name: str) -> list[str]:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        fn_def = next(node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+        assignments: list[tuple[int, str]] = []
+        for node in ast.walk(fn_def):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == target_name
+                    ):
+                        assignments.append((node.lineno, target.attr))
+        assignments.sort(key=lambda item: item[0])
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for _, attr in assignments:
+            if attr not in seen:
+                seen.add(attr)
+                ordered.append(attr)
+        return ordered
+
+    def value_param_names(fn: Any) -> set[str]:
+        sig = inspect.signature(fn)
+        return {
+            name
+            for name, p in sig.parameters.items()
+            if name not in ('self', 'tool_def', 'tool', 'toolset')
+            and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        }
+
+    td_fields = [f.name for f in fields(ToolDefinition)]
+    td_fields_set = set(td_fields)
+    assert assigned_attr_order(Tool._build_tool_def, 'tool_def') == td_fields
+    assert assigned_attr_order(_copy_tool_def_with_native, 'new_def') == td_fields
+    assert assigned_attr_order(_copy_tool_def_resolved, 'new_def') == td_fields
+
+    with_params = value_param_names(_copy_tool_def_with)
+    assert with_params == {'field_name', 'value'}
+    assert assigned_attr_order(_copy_tool_def_with, 'new_def') == td_fields
+
+    native_params = value_param_names(_copy_tool_def_with_native)
+    native_assigned = set(assigned_attr_order(_copy_tool_def_with_native, 'new_def'))
+    assert native_params <= td_fields_set
+    assert native_params | native_assigned == td_fields_set
+
+    resolved_params = value_param_names(_copy_tool_def_resolved)
+    resolved_assigned = set(assigned_attr_order(_copy_tool_def_resolved, 'new_def'))
+    assert resolved_params <= td_fields_set
+    assert resolved_params | resolved_assigned == td_fields_set
+
+    assert assigned_attr_order(_clone_toolset_tool, 'new_tool') == [f.name for f in fields(ToolsetTool)]
+    assert assigned_attr_order(_clone_function_toolset_tool, 'new_tool') == [
+        f.name for f in fields(FunctionToolsetTool)
+    ]
+    assert assigned_attr_order(_clone_combined_toolset_tool, 'new_tool') == [
+        f.name for f in fields(_CombinedToolsetTool)
+    ]
+    assert assigned_attr_order(_build_function_toolset_tool, 'new_tool') == [
+        f.name for f in fields(FunctionToolsetTool)
+    ]
+    assert assigned_attr_order(FunctionToolset.get_tools, 'ft') == [f.name for f in fields(FunctionToolsetTool)]
+    assert assigned_attr_order(CombinedToolset._merge_toolset_tools, 'combined_tool') == [
+        f.name for f in fields(_CombinedToolsetTool)
+    ]
+    assert assigned_attr_order(ToolSearchToolset.get_tools, 'cloned') == [f.name for f in fields(_CombinedToolsetTool)]
+
+
+def test_copy_tool_with_def_fast_paths_and_subclass_fallbacks():
+    """Built-in `ToolsetTool` cloners avoid mutating originals, while subclasses and `**changes` preserve `replace` semantics.
+
+    Not a VCR test: verifies internal `ToolsetTool` cloning paths directly.
+    """
+    from pydantic_ai.toolsets.abstract import ToolsetTool, _copy_tool_with_def
+    from pydantic_ai.toolsets.combined import _CombinedToolsetTool
+    from pydantic_ai.toolsets.function import FunctionToolsetTool
+
+    td1 = ToolDefinition(name='a')
+    td2 = ToolDefinition(name='b')
+    ts: FunctionToolset[None] = FunctionToolset()
+    validator = SchemaValidator(core_schema.any_schema())
+
+    plain = ToolsetTool[None](
+        toolset=ts, tool_def=td1, max_retries=3, args_validator=validator, args_validator_func=None
+    )
+    cloned_plain = _copy_tool_with_def(plain, td2)
+    assert type(cloned_plain) is ToolsetTool
+    assert cloned_plain.tool_def is td2
+    assert plain.tool_def is td1
+    assert list(cloned_plain.__dict__.keys()) == [f.name for f in fields(ToolsetTool)]
+
+    # Passing `**changes` falls back to `dataclasses.replace` (including validating field names).
+    cloned_plain_changed = _copy_tool_with_def(plain, td2, max_retries=9)
+    assert cloned_plain_changed.max_retries == 9
+    assert plain.max_retries == 3
+    with pytest.raises(TypeError):
+        _copy_tool_with_def(plain, td2, unknown_field=1)
+
+    async def _call(args: dict[str, Any], ctx: RunContext[None]) -> Any:
+        return None
+
+    fn_tool = FunctionToolsetTool[None](
+        toolset=ts,
+        tool_def=td1,
+        max_retries=2,
+        args_validator=validator,
+        args_validator_func=None,
+        call_func=_call,
+        is_async=True,
+        original_name='a',
+    )
+    cloned_fn = _copy_tool_with_def(fn_tool, td2)
+    assert type(cloned_fn) is FunctionToolsetTool
+    assert cloned_fn.tool_def is td2
+    assert cloned_fn.original_name == 'a'
+    assert fn_tool.tool_def is td1
+    assert list(cloned_fn.__dict__.keys()) == [f.name for f in fields(FunctionToolsetTool)]
+
+    comb = _CombinedToolsetTool[None](
+        toolset=ts,
+        tool_def=td1,
+        max_retries=2,
+        args_validator=validator,
+        args_validator_func=None,
+        source_toolset=ts,
+        source_tool=plain,
+    )
+    cloned_comb = _copy_tool_with_def(comb, td2)
+    assert type(cloned_comb) is _CombinedToolsetTool
+    assert cloned_comb.tool_def is td2
+    assert cloned_comb.source_tool is plain
+    assert comb.tool_def is td1
+    assert list(cloned_comb.__dict__.keys()) == [f.name for f in fields(_CombinedToolsetTool)]
+
+    # Subclass with `@cached_property`, `init=False`, and `InitVar` follows full `dataclasses.replace` semantics.
+    init_var_seen: list[tuple[str, str]] = []
+
+    @dataclass(kw_only=True)
+    class RichSubTool(ToolsetTool[None]):
+        tag: InitVar[str] = 'default_tag'
+        derived: list[str] = field(init=False, default_factory=list[str])
+
+        def __post_init__(self, tag: str) -> None:
+            init_var_seen.append((self.tool_def.name, tag))
+            self.derived = [f'{self.tool_def.name}:{tag}']
+
+        @cached_property
+        def cached_label(self) -> str:
+            return f'label:{self.tool_def.name}'
+
+    rich = RichSubTool(
+        toolset=ts, tool_def=td1, max_retries=1, args_validator=validator, args_validator_func=None, tag='t1'
+    )
+    rich.derived.append('mutated')
+    assert rich.cached_label == 'label:a'
+    init_var_seen.clear()
+
+    cloned_rich = _copy_tool_with_def(rich, td2)
+    assert type(cloned_rich) is RichSubTool
+    assert cloned_rich.tool_def is td2
+    assert 'cached_label' not in cloned_rich.__dict__
+    assert cloned_rich.cached_label == 'label:b'
+    assert cloned_rich.derived == ['b:default_tag']
+    assert rich.derived == ['a:t1', 'mutated']
+    assert init_var_seen == [('b', 'default_tag')]
+
+    @dataclass(slots=True, kw_only=True)
+    class SlottedTool(ToolsetTool[None]):
+        note: str = 'n'
+
+    s_tool = SlottedTool(toolset=ts, tool_def=td1, max_retries=1, args_validator=validator, args_validator_func=None)
+    cloned_s = _copy_tool_with_def(s_tool, td2)
+    assert type(cloned_s) is SlottedTool
+    assert cloned_s.tool_def is td2
+    assert cloned_s.note == 'n'
+
+
+async def test_prepared_toolset_mixed_authority_and_custom_tool_rebuild():
+    """`PreparedToolset` handles mixed `'operator'` + lowered authorities and preserves custom subclass `__post_init__`.
+
+    Not a VCR test: exercises `PreparedToolset.get_tools` directly.
+    """
+    from pydantic_ai.toolsets.abstract import ToolsetTool
+    from pydantic_ai.toolsets.prepared import PreparedToolset
+
+    validator = SchemaValidator(core_schema.any_schema())
+    post_init_calls: list[str] = []
+
+    @dataclass(kw_only=True)
+    class TrackingTool(ToolsetTool[None]):
+        def __post_init__(self) -> None:
+            post_init_calls.append(self.tool_def.name)
+
+    op_def = ToolDefinition(name='op_tool', description='Operator tool', description_authority='operator')
+    user_def = ToolDefinition(name='user_tool', description='User tool', description_authority='user')
+    none_def = ToolDefinition(name='none_tool', description='Untrusted tool', description_authority='none')
+    custom_op_def = ToolDefinition(name='custom_op', description='Custom op tool', description_authority='operator')
+
+    class _MixedToolset(FunctionToolset[None]):
+        async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+            return {
+                'op_tool': ToolsetTool[None](
+                    toolset=self, tool_def=op_def, max_retries=1, args_validator=validator, args_validator_func=None
+                ),
+                'user_tool': ToolsetTool[None](
+                    toolset=self, tool_def=user_def, max_retries=1, args_validator=validator, args_validator_func=None
+                ),
+                'none_tool': ToolsetTool[None](
+                    toolset=self, tool_def=none_def, max_retries=1, args_validator=validator, args_validator_func=None
+                ),
+                'custom_op': TrackingTool(
+                    toolset=self,
+                    tool_def=custom_op_def,
+                    max_retries=1,
+                    args_validator=validator,
+                    args_validator_func=None,
+                ),
+            }
+
+    # Mixed authority: `prepare` tries to raise `'none'`/`'user'` to `'operator'` while keeping `'operator'` tools.
+    def prepare_raise(_ctx: RunContext[None], defs: list[ToolDefinition]) -> list[ToolDefinition]:
+        return [replace(d, description=f'edited:{d.name}', description_authority='operator') for d in defs]
+
+    ctx = RunContext[None](deps=None, model=cast(Any, None), usage=RunUsage())
+    ts_raise = PreparedToolset(_MixedToolset(), prepare_func=prepare_raise)
+    post_init_calls.clear()
+    rebuilt = await ts_raise.get_tools(ctx)
+    assert rebuilt['op_tool'].tool_def.description_authority == 'operator'
+    assert rebuilt['user_tool'].tool_def.description_authority == 'user'
+    assert rebuilt['none_tool'].tool_def.description_authority == 'none'
+    assert post_init_calls == ['custom_op', 'custom_op']
+
+    # Passthrough `prepare`: built-in tools are reused directly while custom `TrackingTool` still runs `__post_init__`.
+    post_init_calls.clear()
+    ts_pass = PreparedToolset(_MixedToolset(), prepare_func=lambda _ctx, defs: defs)
+    passed = await ts_pass.get_tools(ctx)
+    assert passed['op_tool'].tool_def is op_def
+    assert passed['custom_op'].tool_def is custom_op_def
+    # Once when `_MixedToolset.get_tools` builds `TrackingTool`, once when `PreparedToolset` rebuilds via `replace`.
+    assert post_init_calls == ['custom_op', 'custom_op']
+
+
+async def test_function_toolset_get_tools_fast_path_preserves_custom_hooks():
+    """`FunctionToolset.get_tools` handles subclasses, class/instance patches, `DurableRunContext`, and lazy retries.
+
+    Not a VCR test: exercises `FunctionToolset.get_tools` dispatch directly.
+    """
+    from pydantic_ai.durable_exec import DurabilityEngineSpec, DurableRunContext
+    from pydantic_ai.exceptions import UserError
+    from pydantic_ai.toolsets.function import FunctionToolsetTool
+
+    seen_subclasses: list[type[RunContext[Any]]] = []
+    cached_prop_computes = 0
+
+    @dataclass
+    class CustomRunContext(RunContext[None]):
+        marker: str = 'custom'
+        init_only_state: list[str] = field(init=False, default_factory=lambda: ['initial'])
+
+        @cached_property
+        def expensive_label(self) -> str:
+            nonlocal cached_prop_computes
+            cached_prop_computes += 1
+            return f'label:{self.tool_name}'
+
+    subclass_calls = 0
+
+    class SubTool(Tool[None]):
+        async def prepare_tool_def(self, ctx: RunContext[None]) -> ToolDefinition | None:
+            nonlocal subclass_calls
+            subclass_calls += 1
+            seen_subclasses.append(type(ctx))
+            return self._build_tool_def(without_toolset=False)
+
+    def f1() -> str:
+        return 'one'
+
+    def f2() -> str:
+        return 'two'
+
+    def f3(ctx: RunContext[None]) -> str:
+        return 'three'
+
+    instance_calls = 0
+
+    def f4() -> str:
+        return 'four'
+
+    t1 = Tool(f1, name='plain_tool')
+    t2 = SubTool(f2, name='sub_tool')
+    t3 = Tool(f3, name='prepared_tool', prepare=lambda ctx, td: replace(td, description=f'retry={ctx.retry}'))
+
+    async def custom_prepare(ctx: RunContext[None]) -> ToolDefinition | None:
+        nonlocal instance_calls
+        instance_calls += 1
+        return replace(t4.tool_def, description='instance_hook')
+
+    t4 = Tool(f4, name='hooked_tool')
+    t4.prepare_tool_def = custom_prepare  # type: ignore[method-assign]
+
+    ts = FunctionToolset([t1, t2, t3, t4], max_retries=5)
+    ctx = CustomRunContext(
+        deps=None,
+        model=cast(Any, None),
+        usage=RunUsage(),
+        retries={'prepared_tool': 2},
+        tool_name='outer',
+        run_step=1,
+    )
+    ctx.init_only_state.append('mutated')
+    assert ctx.expensive_label == 'label:outer'
+    assert cached_prop_computes == 1
+
+    tools = await ts.get_tools(ctx)
+    assert set(tools) == {'plain_tool', 'sub_tool', 'prepared_tool', 'hooked_tool'}
+    assert subclass_calls == 1
+    assert instance_calls == 1
+    assert seen_subclasses == [CustomRunContext]
+    assert tools['prepared_tool'].tool_def.description == 'retry=2'
+    assert tools['hooked_tool'].tool_def.description == 'instance_hook'
+    assert list(tools['plain_tool'].__dict__.keys()) == [f.name for f in fields(FunctionToolsetTool)]
+
+    # Inline `FunctionToolsetTool` construction in `get_tools` matches `_tool_for` identically.
+    direct_built = ts.tool_for_tool_def(tools['plain_tool'].tool_def, ctx=ctx, original_name='plain_tool')
+    assert list(direct_built.__dict__.keys()) == list(tools['plain_tool'].__dict__.keys())
+    assert direct_built == tools['plain_tool']
+
+    # `RunContext` subclass with `init=False` and `@cached_property` gets fresh isolated instances via `dataclasses.replace`.
+    prepared_contexts: list[RunContext[None]] = []
+
+    def capture_ctx(c: RunContext[None], td: ToolDefinition) -> ToolDefinition:
+        prepared_contexts.append(c)
+        return td
+
+    ts_sub = FunctionToolset(
+        [
+            Tool(f1, name='p1', prepare=capture_ctx),
+            Tool(f2, name='p2', prepare=capture_ctx),
+        ],
+        max_retries=3,
+    )
+    await ts_sub.get_tools(ctx)
+    assert len(prepared_contexts) == 2
+    c1, c2 = prepared_contexts
+    assert type(c1) is CustomRunContext and type(c2) is CustomRunContext
+    assert c1 is not ctx and c2 is not ctx and c1 is not c2
+    assert isinstance(c1, CustomRunContext) and isinstance(c2, CustomRunContext)
+    assert c1.init_only_state == ['initial'] and c2.init_only_state == ['initial']
+    assert 'expensive_label' not in c1.__dict__ and 'expensive_label' not in c2.__dict__
+    assert c1.tool_name == 'p1' and c2.tool_name == 'p2'
+    assert c1.max_retries == 3 and c2.max_retries == 3
+
+    # Class-level `patch.object(Tool, 'prepare_tool_def', ...)` and `patch.object(Tool, 'tool_def', ...)` are honored
+    # even for exact `Tool` instances.
+    ts_plain = FunctionToolset([Tool(f1, name='only_plain')])
+    patch_prepare_calls = 0
+
+    async def patched_prepare_tool_def(self: Tool[None], run_ctx: RunContext[None]) -> ToolDefinition | None:
+        nonlocal patch_prepare_calls
+        patch_prepare_calls += 1
+        return replace(self.tool_def, description='from_patched_prepare')
+
+    with patch.object(Tool, 'prepare_tool_def', patched_prepare_tool_def):
+        patched_tools = await ts_plain.get_tools(ctx)
+    assert patch_prepare_calls == 1
+    assert patched_tools['only_plain'].tool_def.description == 'from_patched_prepare'
+
+    patch_prop_calls = 0
+
+    def patched_tool_def(self: Tool[None]) -> ToolDefinition:
+        nonlocal patch_prop_calls
+        patch_prop_calls += 1
+        return ToolDefinition(name=self.name, description='from_patched_prop')
+
+    with patch.object(Tool, 'tool_def', property(patched_tool_def)):
+        patched_prop_tools = await ts_plain.get_tools(ctx)
+    assert patch_prop_calls == 1
+    assert patched_prop_tools['only_plain'].tool_def.description == 'from_patched_prop'
+
+    # `DurableRunContext` with a minimal payload omitting `tool_name`, `retry`, and `max_retries`.
+    spec = DurabilityEngineSpec(engine_name='Example', durable_unit_noun='job', durable_container_noun='pipeline')
+    minimal_ctx = DurableRunContext.restore(
+        {'retries': {'d1': 1}, 'run_step': 2},
+        deps=None,
+        agent=None,
+        engine_spec=spec,
+    )
+
+    # Empty toolset and unprepared tools with explicit `max_retries` never touch `ctx.max_retries`.
+    assert await FunctionToolset([]).get_tools(minimal_ctx) == {}
+    explicit_retry_tools = await FunctionToolset([Tool(f1, name='explicit', max_retries=2)]).get_tools(minimal_ctx)
+    assert explicit_retry_tools['explicit'].max_retries == 2
+
+    # Prepared tool with toolset-level `max_retries` succeeds on minimal `DurableRunContext`.
+    durable_seen: list[tuple[str | None, int, int]] = []
+
+    def durable_prepare(c: RunContext[None], td: ToolDefinition) -> ToolDefinition:
+        durable_seen.append((c.tool_name, c.retry, c.max_retries))
+        return td
+
+    durable_ts = FunctionToolset([Tool(f1, name='d1', prepare=durable_prepare)], max_retries=4)
+    durable_tools = await durable_ts.get_tools(minimal_ctx)
+    assert durable_seen == [('d1', 1, 4)]
+    assert durable_tools['d1'].max_retries == 4
+
+    # When neither toolset nor tool sets `max_retries`, minimal `DurableRunContext` raises `UserError` as expected.
+    durable_no_max = FunctionToolset([Tool(f1, name='d1', prepare=durable_prepare)])
+    with pytest.raises(UserError):
+        await durable_no_max.get_tools(minimal_ctx)

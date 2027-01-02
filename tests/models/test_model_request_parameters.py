@@ -1,13 +1,15 @@
 """`ModelRequestParameters` is built locally before any provider request, so these are unit tests: no recording can reach it."""
 
 from dataclasses import replace
-from typing import Literal
+from typing import Any, Literal
+from unittest.mock import patch
 
 import pytest
 from pydantic import TypeAdapter
 
-from pydantic_ai.messages import ToolKind
-from pydantic_ai.models import ModelRequestParameters, ToolDefinition
+from pydantic_ai._parts_manager import tool_def_ui_visibility, ui_visibility_stamps
+from pydantic_ai.messages import ModelMessage, ToolKind
+from pydantic_ai.models import Model, ModelRequestParameters, ToolDefinition, ToolVisibility
 from pydantic_ai.native_tools import (
     AbstractNativeTool,
     AdvisorTool,
@@ -20,7 +22,10 @@ from pydantic_ai.native_tools import (
     WebSearchTool,
     WebSearchUserLocation,
 )
+from pydantic_ai.native_tools._tool_search import ToolSearchTool
 from pydantic_ai.output import StructuredOutputMode
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings
 
 from .._inline_snapshot import snapshot
 
@@ -389,3 +394,318 @@ def test_declared_tool_defs_never_drops_an_output_tool():
     )
     assert params.declared_function_tools == []
     assert params.declared_tool_defs == {'final_result': output_tool}
+
+
+def test_prepare_request_fused_and_custom_resolve_request_tools():
+    """`Model.prepare_request` fuses return-schema and tool resolution while preserving subclass/instance overrides."""
+
+    class DummyModel(Model):
+        @property
+        def system(self) -> str:
+            return 'test'
+
+        @property
+        def model_name(self) -> str:
+            return 'dummy'
+
+        @property
+        def base_url(self) -> str | None:
+            return None
+
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> Any:
+            raise NotImplementedError
+
+        @classmethod
+        def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
+            return frozenset({ToolSearchTool})
+
+        @property
+        def tool_deferral_mode(self) -> Literal['standalone', 'with_tool_search'] | None:
+            return 'with_tool_search'
+
+    params = ModelRequestParameters(
+        function_tools=[
+            ToolDefinition(
+                name='searchable',
+                description='Find records',
+                defer_loading=True,
+                with_native='tool_search',
+                return_schema={'type': 'string'},
+                include_return_schema=False,
+            ),
+            ToolDefinition(
+                name='fallback',
+                description='Local search',
+                unless_native='tool_search',
+                return_schema={'type': 'integer'},
+                include_return_schema=True,
+            ),
+            ToolDefinition(
+                name='plain_inject',
+                description='Compute',
+                return_schema={'type': 'integer'},
+                include_return_schema=True,
+            ),
+        ],
+        native_tools=[ToolSearchTool(optional=True)],
+    )
+
+    model = DummyModel(profile=ModelProfile(supports_tool_return_schema=False))
+    _, prepared = model.prepare_request(None, params)
+    by_name = {t.name: t for t in prepared.function_tools}
+    assert set(by_name) == {'searchable', 'plain_inject'}
+    assert by_name['searchable'].return_schema is None
+    assert by_name['searchable'].with_native == 'tool_search'
+    assert by_name['plain_inject'].return_schema is None
+    assert by_name['plain_inject'].description is not None
+    assert 'Return schema:' in by_name['plain_inject'].description
+    assert prepared.tool_visibility == {'searchable': 'deferred', 'plain_inject': 'visible'}
+
+    seen_return_schemas: list[dict[str, Any] | None] = []
+
+    class CustomResolveModel(DummyModel):
+        def _resolve_request_tools(self, params: ModelRequestParameters) -> ModelRequestParameters:
+            seen_return_schemas.extend(t.return_schema for t in params.function_tools)
+            return super()._resolve_request_tools(params)
+
+    custom_model = CustomResolveModel(profile=ModelProfile(supports_tool_return_schema=False))
+    _, custom_prepared = custom_model.prepare_request(None, params)
+    # Subclass override receives params after `prepare_return_schemas` already ran.
+    assert seen_return_schemas == [None, None, None]
+    assert {t.name: t for t in custom_prepared.function_tools} == {t.name: t for t in prepared.function_tools}
+
+
+def test_declared_function_tools_matches_visibility_of_fallbacks():
+    """`declared_function_tools` matches `visibility_of` when `tool_visibility` is `None`, empty, or partial."""
+    visible = ToolDefinition(name='visible_tool', defer_loading=False)
+    deferred = ToolDefinition(name='deferred_tool', defer_loading=True)
+    withheld = ToolDefinition(name='withheld_tool', defer_loading=True)
+    via_history = ToolDefinition(name='history_tool', defer_loading=True)
+    unlisted_plain = ToolDefinition(name='unlisted_plain', defer_loading=False)
+    unlisted_deferred = ToolDefinition(name='unlisted_deferred', defer_loading=True)
+    all_tools = [visible, deferred, withheld, via_history, unlisted_plain, unlisted_deferred]
+
+    visibility_cases: tuple[dict[str, ToolVisibility] | None, ...] = (
+        None,
+        {},
+        {
+            'visible_tool': 'visible',
+            'deferred_tool': 'deferred',
+            'withheld_tool': 'withheld',
+            'history_tool': 'via_history',
+        },
+    )
+    for visibility in visibility_cases:
+        params = ModelRequestParameters(function_tools=all_tools, tool_visibility=visibility)
+        expected = [t for t in all_tools if params.visibility_of(t.name) not in ('withheld', 'via_history')]
+        assert params.declared_function_tools == expected
+
+
+def test_ui_visibility_stamps_includes_non_declared_and_output_tool_override():
+    """`ui_visibility_stamps` covers `via_history`/`withheld` tools and respects output tool name shadowing."""
+    params = ModelRequestParameters(
+        function_tools=[
+            ToolDefinition(name='revealed_private', defer_loading=True, ui_visibility='private'),
+            ToolDefinition(name='withheld_redacted', defer_loading=True, ui_visibility='redacted'),
+            ToolDefinition(
+                name='withheld_unapproved_private',
+                defer_loading=True,
+                kind='unapproved',
+                ui_visibility='private',
+            ),
+            ToolDefinition(name='shadowed_by_output', ui_visibility='private'),
+            ToolDefinition(name='overridden_by_output', ui_visibility='private'),
+        ],
+        output_tools=[
+            ToolDefinition(name='shadowed_by_output', kind='output', ui_visibility=None),
+            ToolDefinition(name='overridden_by_output', kind='output', ui_visibility='private'),
+        ],
+        tool_visibility={
+            'revealed_private': 'via_history',
+            'withheld_redacted': 'withheld',
+            'withheld_unapproved_private': 'withheld',
+            'shadowed_by_output': 'visible',
+            'overridden_by_output': 'visible',
+        },
+    )
+
+    assert ui_visibility_stamps(params) == {
+        'revealed_private': 'private',
+        'withheld_redacted': 'redacted',
+        'withheld_unapproved_private': 'redacted',
+        'overridden_by_output': 'public',
+    }
+    assert 'declared_function_tools' not in params.__dict__
+    expected_from_tool_defs = {
+        name: visibility
+        for name, tool_def in params.tool_defs.items()
+        if (visibility := tool_def_ui_visibility(tool_def)) is not None
+    }
+    assert ui_visibility_stamps(params) == expected_from_tool_defs
+
+
+def test_prepare_request_warns_for_dropped_unless_native_without_return_schema():
+    """Dropped `unless_native` fallbacks still emit the `include_return_schema` warning on fused and two-step paths."""
+
+    class DummyModel(Model):
+        @property
+        def system(self) -> str:
+            return 'test'
+
+        @property
+        def model_name(self) -> str:
+            return 'dummy'
+
+        @property
+        def base_url(self) -> str | None:
+            return None
+
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> Any:
+            raise NotImplementedError
+
+        @classmethod
+        def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
+            return frozenset({ToolSearchTool})
+
+        @property
+        def tool_deferral_mode(self) -> Literal['standalone', 'with_tool_search'] | None:
+            return 'with_tool_search'
+
+    params = ModelRequestParameters(
+        function_tools=[
+            ToolDefinition(
+                name='fallback_none',
+                description='Local search',
+                unless_native='tool_search',
+                return_schema=None,
+                include_return_schema=True,
+            ),
+            ToolDefinition(
+                name='fallback_empty',
+                description='Local search 2',
+                unless_native='tool_search',
+                return_schema={},
+                include_return_schema=True,
+            ),
+        ],
+        native_tools=[ToolSearchTool()],
+    )
+
+    model = DummyModel(profile=ModelProfile(supports_tool_return_schema=False))
+    with pytest.warns(UserWarning, match='has `include_return_schema` enabled but no meaningful return schema') as rec:
+        _, fused = model.prepare_request(None, params)
+    assert len(rec) == 2
+    assert fused.function_tools == []
+
+    class CustomResolveModel(DummyModel):
+        def _resolve_request_tools(self, params: ModelRequestParameters) -> ModelRequestParameters:
+            return super()._resolve_request_tools(params)
+
+    custom_model = CustomResolveModel(profile=ModelProfile(supports_tool_return_schema=False))
+    with pytest.warns(UserWarning, match='has `include_return_schema` enabled but no meaningful return schema') as rec2:
+        _, two_step = custom_model.prepare_request(None, params)
+    assert [str(w.message) for w in rec2] == [str(w.message) for w in rec]
+    assert two_step.function_tools == []
+
+
+def test_prepare_request_patch_instance_override_and_deferred_unresolved():
+    """Class-level patch, instance override, and mid-prepare drop of tool resolution preserve return-schema handling."""
+
+    class DummyModel(Model):
+        @property
+        def system(self) -> str:
+            return 'test'
+
+        @property
+        def model_name(self) -> str:
+            return 'dummy'
+
+        @property
+        def base_url(self) -> str | None:
+            return None
+
+        async def request(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> Any:
+            raise NotImplementedError
+
+        @classmethod
+        def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
+            return frozenset({ToolSearchTool})
+
+        @property
+        def tool_deferral_mode(self) -> Literal['standalone', 'with_tool_search'] | None:
+            return 'with_tool_search'
+
+    params = ModelRequestParameters(
+        function_tools=[
+            ToolDefinition(
+                name='searchable',
+                description='Find records',
+                defer_loading=True,
+                with_native='tool_search',
+                return_schema={'type': 'string'},
+                include_return_schema=False,
+            ),
+            ToolDefinition(
+                name='plain_inject',
+                description='Compute',
+                return_schema={'type': 'integer'},
+                include_return_schema=True,
+            ),
+        ],
+        native_tools=[ToolSearchTool(optional=True)],
+    )
+
+    model = DummyModel(profile=ModelProfile(supports_tool_return_schema=False))
+
+    seen_patch: list[dict[str, Any] | None] = []
+    orig_resolve = Model._resolve_request_tools  # pyright: ignore[reportPrivateUsage]
+
+    def patched_resolve(self: Model, p: ModelRequestParameters) -> ModelRequestParameters:
+        seen_patch.extend(t.return_schema for t in p.function_tools)
+        return orig_resolve(self, p)
+
+    with patch.object(Model, '_resolve_request_tools', patched_resolve):
+        _, patched_prepared = model.prepare_request(None, params)
+    assert seen_patch == [None, None]
+    assert patched_prepared.tool_visibility == {'searchable': 'deferred', 'plain_inject': 'visible'}
+
+    seen_instance: list[dict[str, Any] | None] = []
+
+    def instance_resolve(params: ModelRequestParameters) -> ModelRequestParameters:
+        seen_instance.extend(t.return_schema for t in params.function_tools)
+        return orig_resolve(model, params)
+
+    model._resolve_request_tools = instance_resolve  # pyright: ignore[reportPrivateUsage]
+    _, inst_prepared = model.prepare_request(None, params)
+    assert seen_instance == [None, None]
+    assert inst_prepared.tool_visibility == {'searchable': 'deferred', 'plain_inject': 'visible'}
+
+    # If tool resolution becomes unnecessary between `_prepare_early_return_schemas` and the end of
+    # `prepare_request`, the deferred `prepare_return_schemas` still runs on the unresolved path.
+    class DroppingCacheModel(DummyModel):
+        def _resolve_cache(
+            self, model_settings: ModelSettings | None, params: ModelRequestParameters
+        ) -> tuple[ModelSettings | None, ModelRequestParameters]:
+            return model_settings, replace(params, native_tools=[], function_tools=[params.function_tools[1]])
+
+    dropping_model = DroppingCacheModel(profile=ModelProfile(supports_tool_return_schema=False))
+    _, dropped_prepared = dropping_model.prepare_request(None, params)
+    assert dropped_prepared.tool_visibility == {'plain_inject': 'visible'}
+    assert dropped_prepared.function_tools[0].return_schema is None
+    assert dropped_prepared.function_tools[0].description is not None
+    assert 'Return schema:' in dropped_prepared.function_tools[0].description

@@ -258,7 +258,11 @@ from ..settings import (
     ThinkingLevel,
     merge_model_settings,
 )
-from ..tools import ToolDefinition
+from ..tools import (
+    ToolDefinition,
+    _copy_tool_def_resolved,  # pyright: ignore[reportPrivateUsage]
+    _copy_tool_def_with,  # pyright: ignore[reportPrivateUsage]
+)
 from ..usage import RequestUsage
 from ._abstract import AbstractModel as AbstractModel
 from ._known_model_names import KnownModelName as KnownModelName
@@ -676,8 +680,14 @@ class ModelRequestParameters:
     @cached_property
     def declared_function_tools(self) -> list[ToolDefinition]:
         """Function tools represented in the provider's ordinary `tools` collection."""
+        tool_visibility = self.tool_visibility
+        if not tool_visibility:
+            return [tool for tool in self.function_tools if not tool.defer_loading]
         return [
-            tool for tool in self.function_tools if self.visibility_of(tool.name) not in ('withheld', 'via_history')
+            tool
+            for tool in self.function_tools
+            if (tool_visibility.get(tool.name) or ('withheld' if tool.defer_loading else 'visible'))
+            not in ('withheld', 'via_history')
         ]
 
     @cached_property
@@ -2295,9 +2305,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             ),
             _telemetry_mcp_url_tool_names=tool_names,
         )
-        params = prepare_return_schemas(
-            params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)
-        )
+        params, defer_return_schemas = self._prepare_early_return_schemas(params)
 
         # Resolve unified thinking setting and strip from model_settings.
         if model_settings and 'thinking' in model_settings:
@@ -2375,15 +2383,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         # native tool's corpus, so a run whose deferred tools are all capability-gated reaches this
         # point with neither a native tool nor a `with_native` between them.
         if _needs_tool_resolution(params):
-            params = self._resolve_request_tools(params)
+            params = self._prepare_resolved_request_tools(params, defer_return_schemas=defer_return_schemas)
         else:
-            # Nothing native and nothing deferred: every function tool is plainly visible. Stamped
-            # unconditionally so `tool_visibility` is a dict — `None` means unresolved — after
-            # `prepare_request` on this path too, not only when the full swap resolution runs.
-            params = replace(
-                params,
-                tool_visibility={t.name: 'visible' for t in params.function_tools},
-            )
+            params = self._prepare_unresolved_request_tools(params, defer_return_schemas=defer_return_schemas)
         # Checked once tools are resolved: a deferred tool that's withheld or sent through history isn't in `tools`.
         _check_profile_supports_tools(self.model_name, self.profile, params)
 
@@ -3530,6 +3532,59 @@ class Model(AbstractModel, Generic[InterfaceClient]):
             tool_addition_mode=self.tool_addition_mode,
         )
 
+    def _prepare_early_return_schemas(self, params: ModelRequestParameters) -> tuple[ModelRequestParameters, bool]:
+        if (
+            type(self)._resolve_request_tools is _DEFAULT_RESOLVE_REQUEST_TOOLS
+            and '_resolve_request_tools' not in self.__dict__
+            and _needs_tool_resolution(params)
+        ):
+            return params, True
+        return (
+            prepare_return_schemas(
+                params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)
+            ),
+            False,
+        )
+
+    def _prepare_unresolved_request_tools(
+        self, params: ModelRequestParameters, *, defer_return_schemas: bool
+    ) -> ModelRequestParameters:
+        # Nothing native and nothing deferred: every function tool is plainly visible. Stamped
+        # unconditionally so `tool_visibility` is a dict — `None` means unresolved — after
+        # `prepare_request` on this path too, not only when the full swap resolution runs.
+        if defer_return_schemas:
+            params = prepare_return_schemas(
+                params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)
+            )
+        return replace(
+            params,
+            tool_visibility={t.name: 'visible' for t in params.function_tools},
+        )
+
+    def _prepare_resolved_request_tools(
+        self, params: ModelRequestParameters, *, defer_return_schemas: bool
+    ) -> ModelRequestParameters:
+        if (
+            defer_return_schemas
+            and type(self)._resolve_request_tools is _DEFAULT_RESOLVE_REQUEST_TOOLS
+            and '_resolve_request_tools' not in self.__dict__
+        ):
+            return _prepare_and_resolve_request_tools(
+                params,
+                supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False),
+                supported_native_tools=self.profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS),
+                unsupported_settings=self.unsupported_native_tool_settings,
+                can_withhold_tool_schemas=self._can_withhold_tool_schemas,
+                tool_addition_mode=self.tool_addition_mode,
+            )
+        if defer_return_schemas:
+            return self._resolve_request_tools(
+                prepare_return_schemas(
+                    params, supports_tool_return_schema=self.profile.get('supports_tool_return_schema', False)
+                )
+            )
+        return self._resolve_request_tools(params)
+
     def _can_withhold_tool_schemas(self, native_tools: Sequence[AbstractNativeTool]) -> bool:
         """Whether this request can declare a function tool while withholding its schema.
 
@@ -3811,6 +3866,9 @@ class Model(AbstractModel, Generic[InterfaceClient]):
         )
         parts = [announcement, *first_request.parts]
         return [*messages[:first_request_idx], replace(first_request, parts=parts), *messages[first_request_idx + 1 :]]
+
+
+_DEFAULT_RESOLVE_REQUEST_TOOLS = Model._resolve_request_tools  # pyright: ignore[reportPrivateUsage]
 
 
 def _with_framing_announcement(
@@ -5424,7 +5482,22 @@ def _supported_native_tools(
         else:
             supported_natives.append(native_tool)
 
-    unsupported_ids = {t.unique_id for t in unsupported_natives}
+    if unsupported_natives:
+        unsupported_ids = {t.unique_id for t in unsupported_natives}
+        _raise_for_unsupported_native_tools(
+            params, supported_types, unsupported_natives, unsupported_ids, unapplied_settings
+        )
+
+    return supported_natives
+
+
+def _raise_for_unsupported_native_tools(
+    params: ModelRequestParameters,
+    supported_types: frozenset[type[AbstractNativeTool]],
+    unsupported_natives: list[AbstractNativeTool],
+    unsupported_ids: set[str],
+    unapplied_settings: dict[str, frozenset[str]],
+) -> None:
     optional_ids = {t.unique_id for t in unsupported_natives if t.optional}
     fallback_ids = {t.unless_native for t in params.function_tools if t.unless_native}
 
@@ -5447,23 +5520,52 @@ def _supported_native_tools(
             f'(e.g. `pip install "pydantic-ai-slim[mcp]"` for MCP).'
         )
     if without_fallback:
-        unapplied = ', '.join(
-            f'`{type(t).__name__}.{name}`'
-            for t in unsupported_natives
-            if t.unique_id in without_fallback
-            for name in sorted(unapplied_settings[t.unique_id])
-        )
-        raise UserError(
-            f'Native tool setting(s) {unapplied} not supported by this model. '
-            f'Sending the tool without them would drop the restriction they set. '
-            f'Remove the settings, use a model that supports them, or provide a local fallback that applies them '
-            "itself (e.g. `WebFetch(allowed_domains=[...], local=True)`). `WebSearch`'s own constraint fields "
-            'disable its `local` fallback, '
-            'so for a search fallback put them on the native tool: '
-            '`WebSearch(native=WebSearchTool(allowed_domains=[...]), local=...)`.'
-        )
+        _raise_for_unapplied_native_tool_settings(unsupported_natives, without_fallback, unapplied_settings)
 
-    return supported_natives
+
+def _raise_for_unapplied_native_tool_settings(
+    unsupported_natives: list[AbstractNativeTool],
+    without_fallback: set[str],
+    unapplied_settings: dict[str, frozenset[str]],
+) -> None:
+    unapplied = ', '.join(
+        f'`{type(t).__name__}.{name}`'
+        for t in unsupported_natives
+        if t.unique_id in without_fallback
+        for name in sorted(unapplied_settings[t.unique_id])
+    )
+    raise UserError(
+        f'Native tool setting(s) {unapplied} not supported by this model. '
+        f'Sending the tool without them would drop the restriction they set. '
+        f'Remove the settings, use a model that supports them, or provide a local fallback that applies them '
+        "itself (e.g. `WebFetch(allowed_domains=[...], local=True)`). `WebSearch`'s own constraint fields "
+        'disable its `local` fallback, '
+        'so for a search fallback put them on the native tool: '
+        '`WebSearch(native=WebSearchTool(allowed_domains=[...]), local=...)`.'
+    )
+
+
+def _filter_supported_native_tools(
+    params: ModelRequestParameters,
+    supported_natives: list[AbstractNativeTool],
+) -> list[AbstractNativeTool]:
+    if not supported_natives:
+        return supported_natives
+    # Drop an optional `ToolSearchTool` with nothing to search. `ToolSearchToolset` marks only
+    # the searchable deferred tools as corpus members, so a run whose deferred tools are all
+    # gated by on-demand capabilities arrives here with an empty corpus and no search surface
+    # is sent at all. The `isinstance` check confines this to `ToolSearchTool`: other native
+    # tools don't carry a corpus, so making `optional` a base-class field doesn't accidentally
+    # drop e.g. `WebSearchTool(optional=True)` here on absence of dependents.
+    if any(isinstance(t, ToolSearchTool) and t.optional for t in supported_natives):
+        corpus_ids = {t.with_native for t in params.function_tools if t.with_native}
+        supported_natives = [
+            t
+            for t in supported_natives
+            if not (isinstance(t, ToolSearchTool) and t.optional) or t.unique_id in corpus_ids
+        ]
+    # After the tool search drop, so a tool kept because tool search isn't sent can run a `ComputerTool`'s calls.
+    return _drop_unrunnable_computer_tool(params, supported_natives)
 
 
 def resolve_request_tools(
@@ -5514,18 +5616,9 @@ def resolve_request_tools(
     """
     supported_natives = _supported_native_tools(params, supported_types, unsupported_settings)
 
-    # Drop an optional `ToolSearchTool` with nothing to search. `ToolSearchToolset` marks only
-    # the searchable deferred tools as corpus members, so a run whose deferred tools are all
-    # gated by on-demand capabilities arrives here with an empty corpus and no search surface
-    # is sent at all. The `isinstance` check confines this to `ToolSearchTool`: other native
-    # tools don't carry a corpus, so making `optional` a base-class field doesn't accidentally
-    # drop e.g. `WebSearchTool(optional=True)` here on absence of dependents.
-    corpus_ids = {t.with_native for t in params.function_tools if t.with_native}
-    supported_natives = [
-        t for t in supported_natives if not (isinstance(t, ToolSearchTool) and t.optional) or t.unique_id in corpus_ids
-    ]
-    # After the tool search drop, so a tool kept because tool search isn't sent can run a `ComputerTool`'s calls.
-    supported_natives = _drop_unrunnable_computer_tool(params, supported_natives)
+    # Drop an optional `ToolSearchTool` with nothing to search, then any optional `ComputerTool`
+    # with no tool to run its calls. Both run only when the model supports at least one native tool.
+    supported_natives = _filter_supported_native_tools(params, supported_natives)
 
     # Computed after the drop above so it names the native tools this request really sends:
     # rule 1 must not drop a local fallback for a native tool that just left.
@@ -5536,59 +5629,183 @@ def resolve_request_tools(
 
     function_tools: list[ToolDefinition] = []
     visibility_by_name: dict[str, ToolVisibility] = {}
+    introduced_tool_names = params.introduced_tool_names
+    revealed_tool_names = params.revealed_tool_names
     for t in params.function_tools:
         # Rule 1: drop local fallback when the native tool is supported.
         if t.unless_native and t.unless_native in supported_ids:
             continue
         # Rule 2: a corpus member whose native tool is unsupported can't be paired with it here.
         if t.with_native and t.with_native not in supported_ids:
-            t = replace(t, with_native=None)
+            t = _copy_tool_def_with(t, 'with_native', None)
         # A mid-run newcomer resolves like a revealed deferred tool, but only once its delta is on the
         # outgoing history: it is callable from the moment it exists, so without the delta it stays in
         # `tools`.
-        revealed_newcomer = t.name in params.introduced_tool_names and t.name in params.revealed_tool_names
-        if not (t.defer_loading or revealed_newcomer):
-            visibility = 'visible'
-        else:
-            revealed = t.name in params.revealed_tool_names
-            corpus_member = t.with_native is not None and t.with_native in supported_ids
-            if corpus_member and can_defer:
-                visibility = 'deferred'
-            elif revealed:
-                if tool_addition_mode == 'with_definitions':
-                    visibility = 'via_history'
-                elif can_defer:
-                    visibility = 'deferred'
-                else:
-                    visibility = 'visible'
-            elif corpus_member:
-                visibility = 'withheld'
-            elif tool_search_on_wire:
-                # A hidden non-corpus tool must stay off any wire carrying a search surface,
-                # since server-side search indexes the request's deferred tool declarations.
-                visibility = 'withheld'
-            elif tool_addition_mode == 'with_definitions':
-                visibility = 'withheld'
-            elif can_defer:
-                # Capability-only Anthropic runs pre-advertise from turn one: with no search
-                # surface there is nothing that can leak the hidden tool, and the stable
-                # declaration avoids a reveal-time deferred-preamble transition.
-                visibility = 'deferred'
-            else:
-                visibility = 'withheld'
+        visibility = _resolve_tool_visibility(
+            t,
+            t.with_native,
+            supported_ids,
+            can_defer,
+            tool_search_on_wire,
+            tool_addition_mode,
+            introduced_tool_names,
+            revealed_tool_names,
+        )
         function_tools.append(t)
         visibility_by_name[t.name] = visibility
 
     # The agent graph makes the same call when recording a newcomer, but only resolution knows which native
     # tools survive for this model: an unsupported `optional` one the graph counted is left out here.
-    return _declare_lone_newcomers(
-        replace(
-            params,
-            native_tools=supported_natives,
-            function_tools=function_tools,
-            tool_visibility=visibility_by_name,
-        )
+    resolved = replace(
+        params,
+        native_tools=supported_natives,
+        function_tools=function_tools,
+        tool_visibility=visibility_by_name,
     )
+    return _declare_lone_newcomers(resolved) if introduced_tool_names else resolved
+
+
+def _resolve_tool_return_schema(td: ToolDefinition, *, inject: bool) -> tuple[str | None, dict[str, Any] | None, bool]:
+    return_schema = td.return_schema
+    description = td.description
+    if not td.include_return_schema and return_schema is not None:
+        return description, None, True
+    if td.include_return_schema and not return_schema:
+        warnings.warn(
+            f'Tool {td.name!r} has `include_return_schema` enabled but no meaningful return schema'
+            f' was generated. Set `include_return_schema=False` on this tool to suppress this warning.',
+            UserWarning,
+            stacklevel=1,
+        )
+        return description, None, True
+    if inject and return_schema:
+        parts: list[str] = []
+        if description:
+            parts.append(description)
+        parts.append('Return schema:')
+        parts.append(json.dumps(return_schema, indent=2))
+        return '\n\n'.join(parts), None, True
+    return description, return_schema, False
+
+
+def _resolve_tool_visibility(
+    t: ToolDefinition,
+    with_native: str | None,
+    supported_ids: set[str],
+    can_defer: bool,
+    tool_search_on_wire: bool,
+    tool_addition_mode: ToolAdditionMode | None,
+    introduced_tool_names: set[str],
+    revealed_tool_names: set[str],
+) -> ToolVisibility:
+    if not t.defer_loading and (
+        not introduced_tool_names or t.name not in introduced_tool_names or t.name not in revealed_tool_names
+    ):
+        return 'visible'
+    name = t.name
+    revealed = name in revealed_tool_names
+    corpus_member = with_native is not None and with_native in supported_ids
+    if corpus_member and can_defer:
+        return 'deferred'
+    if revealed:
+        if tool_addition_mode == 'with_definitions':
+            return 'via_history'
+        if can_defer:
+            return 'deferred'
+        return 'visible'
+    if corpus_member or tool_search_on_wire or tool_addition_mode == 'with_definitions':
+        return 'withheld'
+    if can_defer:
+        return 'deferred'
+    return 'withheld'
+
+
+def _append_resolved_tool(
+    t: ToolDefinition,
+    function_tools: list[ToolDefinition],
+    visibility_by_name: dict[str, ToolVisibility],
+    supported_ids: set[str],
+    inject: bool,
+    can_defer: bool,
+    tool_search_on_wire: bool,
+    tool_addition_mode: ToolAdditionMode | None,
+    introduced_tool_names: set[str],
+    revealed_tool_names: set[str],
+) -> None:
+    if t.unless_native and t.unless_native in supported_ids:
+        if t.include_return_schema and not t.return_schema:
+            warnings.warn(
+                f'Tool {t.name!r} has `include_return_schema` enabled but no meaningful return schema'
+                f' was generated. Set `include_return_schema=False` on this tool to suppress this warning.',
+                UserWarning,
+                stacklevel=1,
+            )
+        return
+    orig_with_native = t.with_native
+    with_native = None if (orig_with_native and orig_with_native not in supported_ids) else orig_with_native
+    description, return_schema, return_changed = (
+        _resolve_tool_return_schema(t, inject=inject)
+        if (t.return_schema is not None or t.include_return_schema)
+        else (t.description, t.return_schema, False)
+    )
+    if return_changed or with_native is not orig_with_native:
+        t = _copy_tool_def_resolved(t, description, return_schema, with_native)
+    visibility = _resolve_tool_visibility(
+        t,
+        with_native,
+        supported_ids,
+        can_defer,
+        tool_search_on_wire,
+        tool_addition_mode,
+        introduced_tool_names,
+        revealed_tool_names,
+    )
+    function_tools.append(t)
+    visibility_by_name[t.name] = visibility
+
+
+def _prepare_and_resolve_request_tools(
+    params: ModelRequestParameters,
+    *,
+    supports_tool_return_schema: bool,
+    supported_native_tools: frozenset[type[AbstractNativeTool]],
+    unsupported_settings: Callable[[AbstractNativeTool], frozenset[str]] | None = None,
+    can_withhold_tool_schemas: Callable[[Sequence[AbstractNativeTool]], bool] | None = None,
+    tool_addition_mode: ToolAdditionMode | None = None,
+) -> ModelRequestParameters:
+    """Fused single-pass `prepare_return_schemas` + `resolve_request_tools` for `Model.prepare_request`."""
+    supported_natives = _supported_native_tools(params, supported_native_tools, unsupported_settings)
+    supported_natives = _filter_supported_native_tools(params, supported_natives)
+    supported_ids = {t.unique_id for t in supported_natives}
+    can_defer = can_withhold_tool_schemas(supported_natives) if can_withhold_tool_schemas is not None else False
+    tool_search_on_wire = any(isinstance(native, ToolSearchTool) for native in supported_natives)
+    inject = not supports_tool_return_schema
+    introduced_tool_names = params.introduced_tool_names
+    revealed_tool_names = params.revealed_tool_names
+
+    function_tools: list[ToolDefinition] = []
+    visibility_by_name: dict[str, ToolVisibility] = {}
+    for t in params.function_tools:
+        _append_resolved_tool(
+            t,
+            function_tools,
+            visibility_by_name,
+            supported_ids,
+            inject,
+            can_defer,
+            tool_search_on_wire,
+            tool_addition_mode,
+            introduced_tool_names,
+            revealed_tool_names,
+        )
+
+    resolved = replace(
+        params,
+        native_tools=supported_natives,
+        function_tools=function_tools,
+        tool_visibility=visibility_by_name,
+    )
+    return _declare_lone_newcomers(resolved) if introduced_tool_names else resolved
 
 
 def _declare_lone_newcomers(
@@ -5646,7 +5863,7 @@ def prepare_return_schemas(
     changed = False
     for td in params.function_tools:
         if not td.include_return_schema and td.return_schema is not None:
-            td = replace(td, return_schema=None)
+            td = _copy_tool_def_with(td, 'return_schema', None)
             changed = True
         elif td.include_return_schema and not td.return_schema:
             warnings.warn(
@@ -5655,7 +5872,7 @@ def prepare_return_schemas(
                 UserWarning,
                 stacklevel=1,
             )
-            td = replace(td, return_schema=None)
+            td = _copy_tool_def_with(td, 'return_schema', None)
             changed = True
         elif inject and td.return_schema:
             parts: list[str] = []
@@ -5663,7 +5880,7 @@ def prepare_return_schemas(
                 parts.append(td.description)
             parts.append('Return schema:')
             parts.append(json.dumps(td.return_schema, indent=2))
-            td = replace(td, description='\n\n'.join(parts), return_schema=None)
+            td = _copy_tool_def_resolved(td, '\n\n'.join(parts), None, td.with_native)
             changed = True
         resolved.append(td)
     if changed:

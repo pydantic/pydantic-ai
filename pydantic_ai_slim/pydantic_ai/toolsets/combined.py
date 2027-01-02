@@ -9,9 +9,14 @@ from .._run_context import AgentDepsT, RunContext
 from .._utils import gather
 from ..exceptions import UserError
 from ..messages import InstructionPart
-from ..tools import ToolDefinition
+from ..tools import ToolDefinition, _copy_tool_def_with  # pyright: ignore[reportPrivateUsage]
 from ._instruction_collection import flatten_instruction_contributions
-from .abstract import AbstractToolset, ToolsetTool
+from .abstract import (
+    _OBJECT_NEW,  # pyright: ignore[reportPrivateUsage]
+    _PLAIN_TOOLSET_TOOL_CLONERS,  # pyright: ignore[reportPrivateUsage]
+    AbstractToolset,
+    ToolsetTool,
+)
 
 
 @dataclass(kw_only=True)
@@ -20,6 +25,25 @@ class _CombinedToolsetTool(ToolsetTool[AgentDepsT]):
 
     source_toolset: AbstractToolset[AgentDepsT]
     source_tool: ToolsetTool[AgentDepsT]
+
+
+def _new_combined_toolset_tool() -> _CombinedToolsetTool[Any]:
+    return _OBJECT_NEW(_CombinedToolsetTool)
+
+
+def _clone_combined_toolset_tool(
+    new_tool: _CombinedToolsetTool[Any], tool: _CombinedToolsetTool[Any], tool_def: ToolDefinition
+) -> None:
+    new_tool.toolset = tool.toolset
+    new_tool.tool_def = tool_def
+    new_tool.max_retries = tool.max_retries
+    new_tool.args_validator = tool.args_validator
+    new_tool.args_validator_func = tool.args_validator_func
+    new_tool.source_toolset = tool.source_toolset
+    new_tool.source_tool = tool.source_tool
+
+
+_PLAIN_TOOLSET_TOOL_CLONERS[_CombinedToolsetTool] = (_new_combined_toolset_tool, _clone_combined_toolset_tool)
 
 
 @dataclass
@@ -84,32 +108,57 @@ class CombinedToolset(AbstractToolset[AgentDepsT]):
     ) -> dict[str, ToolsetTool[AgentDepsT]]:
         """Merge each of `toolsets`' tools, in the same order, into one set of this toolset's tools."""
         all_tools: dict[str, ToolsetTool[AgentDepsT]] = {}
+        last_toolset: AbstractToolset[AgentDepsT] | None = None
+        last_explicit_id: str | None = None
 
         for toolset, tools in zip(toolsets, toolsets_tools):
-            for name, tool in tools.items():
-                tool_toolset = tool.toolset
-                if existing_tool := all_tools.get(name):
-                    capitalized_toolset_label = tool_toolset.label[0].upper() + tool_toolset.label[1:]
-                    raise UserError(
-                        f'{capitalized_toolset_label} defines a tool whose name conflicts with existing tool from {existing_tool.toolset.label}: {name!r}. {toolset.tool_name_conflict_hint}'
-                    )
-
-                tool_def = tool.tool_def
-                # Only an `id` chosen for the toolset is stamped: a hostname-derived one would change tool
-                # definitions that durable engines hash and serialize, and that telemetry exports.
-                if tool_def.toolset_id is None and (toolset_id := tool_toolset._explicit_id) is not None:
-                    tool_def = replace(tool_def, toolset_id=toolset_id)
-
-                all_tools[name] = _CombinedToolsetTool(
-                    toolset=tool_toolset,
-                    tool_def=tool_def,
-                    max_retries=tool.max_retries,
-                    args_validator=tool.args_validator,
-                    args_validator_func=tool.args_validator_func,
-                    source_toolset=toolset,
-                    source_tool=tool,
-                )
+            if not tools:
+                continue
+            last_toolset, last_explicit_id = self._merge_toolset_tools(
+                all_tools, toolset, tools, last_toolset, last_explicit_id
+            )
         return all_tools
+
+    @staticmethod
+    def _merge_toolset_tools(
+        all_tools: dict[str, ToolsetTool[AgentDepsT]],
+        toolset: AbstractToolset[AgentDepsT],
+        tools: dict[str, ToolsetTool[AgentDepsT]],
+        last_toolset: AbstractToolset[AgentDepsT] | None,
+        last_explicit_id: str | None,
+    ) -> tuple[AbstractToolset[AgentDepsT] | None, str | None]:
+        new_combined = _new_combined_toolset_tool
+        copy_tool_def_with = _copy_tool_def_with
+        for name, tool in tools.items():
+            if name in all_tools:
+                existing_tool = all_tools[name]
+                tool_toolset = tool.toolset
+                capitalized_toolset_label = tool_toolset.label[0].upper() + tool_toolset.label[1:]
+                raise UserError(
+                    f'{capitalized_toolset_label} defines a tool whose name conflicts with existing tool from {existing_tool.toolset.label}: {name!r}. {toolset.tool_name_conflict_hint}'
+                )
+
+            tool_def = tool.tool_def
+            tool_toolset = tool.toolset
+            # Only an `id` chosen for the toolset is stamped: a hostname-derived one would change tool
+            # definitions that durable engines hash and serialize, and that telemetry exports.
+            if tool_def.toolset_id is None:
+                if tool_toolset is not last_toolset:
+                    last_toolset = tool_toolset
+                    last_explicit_id = tool_toolset._explicit_id
+                if last_explicit_id is not None:
+                    tool_def = copy_tool_def_with(tool_def, 'toolset_id', last_explicit_id)
+
+            combined_tool: _CombinedToolsetTool[AgentDepsT] = new_combined()
+            combined_tool.toolset = tool_toolset
+            combined_tool.tool_def = tool_def
+            combined_tool.max_retries = tool.max_retries
+            combined_tool.args_validator = tool.args_validator
+            combined_tool.args_validator_func = tool.args_validator_func
+            combined_tool.source_toolset = toolset
+            combined_tool.source_tool = tool
+            all_tools[name] = combined_tool
+        return last_toolset, last_explicit_id
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]

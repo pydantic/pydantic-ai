@@ -20,6 +20,8 @@ from .._run_context import AgentDepsT, RunContext, ToolNamePath, tool_function_s
 from ..exceptions import ModelRetry, UserError
 from ..messages import InstructionChangePolicy, InstructionPart, ToolKind, ToolKindLike, ToolPartKind, ToolUIVisibility
 from ..tools import (
+    _DEFAULT_PREPARE_TOOL_DEF,  # pyright: ignore[reportPrivateUsage]
+    _DEFAULT_TOOL_DEF_PROP,  # pyright: ignore[reportPrivateUsage]
     ArgsValidatorFunc,
     DocstringFormat,
     GenerateToolJsonSchema,
@@ -37,8 +39,14 @@ from ..tools import (
     ToolPrepareFunc,
     _validate_max_retries,  # pyright: ignore[reportPrivateUsage]
     _validate_timeout,  # pyright: ignore[reportPrivateUsage]
+    _without_toolset_sequential_defer_loading,  # pyright: ignore[reportPrivateUsage]
 )
-from .abstract import AbstractToolset, ToolsetTool
+from .abstract import (
+    _OBJECT_NEW,  # pyright: ignore[reportPrivateUsage]
+    _PLAIN_TOOLSET_TOOL_CLONERS,  # pyright: ignore[reportPrivateUsage]
+    AbstractToolset,
+    ToolsetTool,
+)
 
 
 @dataclass(kw_only=True)
@@ -57,6 +65,51 @@ class FunctionToolsetTool(ToolsetTool[AgentDepsT]):
 
     `None` if it's unknown, in which case `tool_def.name` is the toolset's name for the tool as well.
     """
+
+
+def _new_function_toolset_tool() -> FunctionToolsetTool[Any]:
+    return _OBJECT_NEW(FunctionToolsetTool)
+
+
+def _clone_function_toolset_tool(
+    new_tool: FunctionToolsetTool[Any], tool: FunctionToolsetTool[Any], tool_def: ToolDefinition
+) -> None:
+    new_tool.toolset = tool.toolset
+    new_tool.tool_def = tool_def
+    new_tool.max_retries = tool.max_retries
+    new_tool.args_validator = tool.args_validator
+    new_tool.args_validator_func = tool.args_validator_func
+    new_tool.call_func = tool.call_func
+    new_tool.is_async = tool.is_async
+    new_tool.timeout = tool.timeout
+    new_tool.original_name = tool.original_name
+
+
+_PLAIN_TOOLSET_TOOL_CLONERS[FunctionToolsetTool] = (_new_function_toolset_tool, _clone_function_toolset_tool)
+
+
+def _build_function_toolset_tool(
+    toolset: FunctionToolset[AgentDepsT],
+    tool: Tool[AgentDepsT],
+    tool_def: ToolDefinition,
+    max_retries: int,
+    original_name: str,
+) -> FunctionToolsetTool[AgentDepsT]:
+    function_schema = tool.function_schema
+    args_validator = tool.args_validator
+    new_tool: FunctionToolsetTool[AgentDepsT] = _new_function_toolset_tool()
+    new_tool.toolset = toolset
+    new_tool.tool_def = tool_def
+    new_tool.max_retries = max_retries
+    new_tool.args_validator = function_schema.validator
+    new_tool.args_validator_func = (
+        function_schema.adapt_args_validator(args_validator) if args_validator is not None else None
+    )
+    new_tool.call_func = function_schema.call
+    new_tool.is_async = function_schema.is_async
+    new_tool.timeout = tool_def.timeout
+    new_tool.original_name = original_name
+    return new_tool
 
 
 class FunctionToolset(AbstractToolset[AgentDepsT]):
@@ -872,39 +925,54 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
         return parts or None
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
+        if not self.tools:
+            return {}
         tools: dict[str, ToolsetTool[AgentDepsT]] = {}
+        default_retries = _DefaultMaxRetries(ctx, self.max_retries)
+        use_default_tool_hooks = _use_default_tool_hooks()
+        without_toolset = _without_toolset_sequential_defer_loading.get()
+        ctx_state: _PrepareCtxState | None = None
+        new_ft = _new_function_toolset_tool
         for original_name, tool in self.tools.items():
-            max_retries = tool.max_retries if tool.max_retries is not None else self.max_retries
-            if max_retries is None:
-                max_retries = ctx.max_retries
-            # `retries` is keyed by the name the model calls the tool by, computed here by applying
-            # the layers `PrefixedToolset` and `RenamedToolset` pushed, innermost first, the way they
-            # name the tools they list. That name is wrong when the tool's own `prepare` renames it,
-            # or when a wrapper other than `PrefixedToolset` and `RenamedToolset` renames tools,
-            # nested inside or around them, whether or not it calls `super().get_tools()`. If it
-            # then names an unrelated tool, `prepare` reads that tool's count.
-            exposed = _exposed_tool_name(original_name, ctx._tool_name_path)  # pyright: ignore[reportPrivateUsage]
-            run_context = replace(
-                ctx,
-                tool_name=original_name,
-                retry=ctx.retries.get(exposed, 0),
-                max_retries=max_retries,
-                _tool_name_path=(),
-                # A listing nested in a tool call must not inherit that call's tool manager name.
-                _dispatched_tool_name=None,
-            )
-            tool_def = await tool.prepare_tool_def(run_context)
+            max_retries = default_retries.get() if tool.max_retries is None else tool.max_retries
+            if (
+                use_default_tool_hooks
+                and tool.prepare is None
+                and type(tool) is Tool
+                and 'prepare_tool_def' not in tool.__dict__
+                and 'tool_def' not in tool.__dict__
+            ):
+                tool_def: ToolDefinition | None = tool._build_tool_def(without_toolset=without_toolset)  # pyright: ignore[reportPrivateUsage]
+            elif _has_no_prepare(tool, use_default_tool_hooks):
+                tool_def = _build_unprepared_tool_def(tool, without_toolset, use_default_tool_hooks)
+            else:
+                ctx_state = _get_prepare_ctx_state(ctx, ctx_state)
+                run_context = ctx_state.for_tool(original_name, max_retries)
+                tool_def = await tool.prepare_tool_def(run_context)
             if not tool_def:
                 continue
 
             new_name = tool_def.name
             if new_name in tools:
-                if new_name != original_name:
-                    raise UserError(f'Renaming tool {original_name!r} to {new_name!r} conflicts with existing tool.')
-                else:
-                    raise UserError(f'Tool name conflicts with previously renamed tool: {new_name!r}.')
+                _raise_tool_name_conflict(new_name, original_name)
 
-            tools[new_name] = self._tool_for(tool, tool_def, max_retries, original_name)
+            # Keep inline `FunctionToolsetTool` population in sync with `_build_function_toolset_tool`
+            # and `FunctionToolsetTool` dataclass field declaration order.
+            function_schema = tool.function_schema
+            args_validator = tool.args_validator
+            ft: FunctionToolsetTool[AgentDepsT] = new_ft()
+            ft.toolset = self
+            ft.tool_def = tool_def
+            ft.max_retries = max_retries
+            ft.args_validator = function_schema.validator
+            ft.args_validator_func = (
+                function_schema.adapt_args_validator(args_validator) if args_validator is not None else None
+            )
+            ft.call_func = function_schema.call
+            ft.is_async = function_schema.is_async
+            ft.timeout = tool_def.timeout
+            ft.original_name = original_name
+            tools[new_name] = ft
         return tools
 
     def tool_for_tool_def(
@@ -939,17 +1007,7 @@ class FunctionToolset(AbstractToolset[AgentDepsT]):
     def _tool_for(
         self, tool: Tool[AgentDepsT], tool_def: ToolDefinition, max_retries: int, original_name: str
     ) -> FunctionToolsetTool[AgentDepsT]:
-        return FunctionToolsetTool(
-            toolset=self,
-            tool_def=tool_def,
-            max_retries=max_retries,
-            args_validator=tool.function_schema.validator,
-            args_validator_func=tool.function_schema.adapt_args_validator(tool.args_validator),
-            call_func=tool.function_schema.call,
-            is_async=tool.function_schema.is_async,
-            timeout=tool_def.timeout,
-            original_name=original_name,
-        )
+        return _build_function_toolset_tool(self, tool, tool_def, max_retries, original_name)
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[AgentDepsT], tool: ToolsetTool[AgentDepsT]
@@ -977,3 +1035,88 @@ def _exposed_tool_name(original_name: str, tool_name_path: ToolNamePath) -> str:
     for layer in reversed(tool_name_path):
         exposed = f'{layer}_{exposed}' if isinstance(layer, str) else layer.get(exposed) or exposed
     return exposed
+
+
+class _DefaultMaxRetries:
+    """Lazily reads `ctx.max_retries` only if a tool actually falls back to it."""
+
+    __slots__ = ('_ctx', '_value')
+
+    def __init__(self, ctx: RunContext[Any], value: int | None) -> None:
+        self._ctx = ctx
+        self._value = value
+
+    def get(self) -> int:
+        if self._value is None:
+            self._value = self._ctx.max_retries
+        return self._value
+
+
+def _use_default_tool_hooks() -> bool:
+    return Tool.prepare_tool_def is _DEFAULT_PREPARE_TOOL_DEF and Tool.tool_def is _DEFAULT_TOOL_DEF_PROP
+
+
+def _get_prepare_ctx_state(ctx: RunContext[Any], ctx_state: _PrepareCtxState | None) -> _PrepareCtxState:
+    return _PrepareCtxState(ctx) if ctx_state is None else ctx_state
+
+
+def _has_no_prepare(tool: Tool[Any], use_default_tool_hooks: bool) -> bool:
+    return (
+        use_default_tool_hooks
+        and tool.prepare is None
+        and type(tool).prepare_tool_def is _DEFAULT_PREPARE_TOOL_DEF
+        and 'prepare_tool_def' not in tool.__dict__
+    )
+
+
+def _build_unprepared_tool_def(tool: Tool[Any], without_toolset: bool, use_default_tool_hooks: bool) -> ToolDefinition:
+    if use_default_tool_hooks and type(tool).tool_def is _DEFAULT_TOOL_DEF_PROP and 'tool_def' not in tool.__dict__:
+        return tool._build_tool_def(without_toolset=without_toolset)  # pyright: ignore[reportPrivateUsage]
+    return tool.tool_def
+
+
+def _raise_tool_name_conflict(new_name: str, original_name: str) -> None:
+    if new_name != original_name:
+        raise UserError(f'Renaming tool {original_name!r} to {new_name!r} conflicts with existing tool.')
+    raise UserError(f'Tool name conflicts with previously renamed tool: {new_name!r}.')
+
+
+class _PrepareCtxState:
+    """Cached per-loop state for building a tool's `RunContext` inside `FunctionToolset.get_tools`."""
+
+    __slots__ = ('_ctx', '_dict', '_retries', '_tool_name_path')
+
+    def __init__(self, ctx: RunContext[Any]) -> None:
+        self._ctx = ctx
+        self._dict: dict[str, Any] | None = ctx.__dict__ if type(ctx) is RunContext else None
+        self._retries = ctx.retries
+        self._tool_name_path = ctx._tool_name_path  # pyright: ignore[reportPrivateUsage]
+
+    def for_tool(self, original_name: str, max_retries: int) -> RunContext[Any]:
+        # `retries` is keyed by the name the model calls the tool by, computed here by applying
+        # the layers `PrefixedToolset` and `RenamedToolset` pushed, innermost first, the way they
+        # name the tools they list. That name is wrong when the tool's own `prepare` renames it,
+        # or when a wrapper other than `PrefixedToolset` and `RenamedToolset` renames tools,
+        # nested inside or around them, whether or not it calls `super().get_tools()`. If it
+        # then names an unrelated tool, `prepare` reads that tool's count.
+        exposed = _exposed_tool_name(original_name, self._tool_name_path) if self._tool_name_path else original_name
+        retry = self._retries.get(exposed, 0)
+        if self._dict is not None:
+            run_context: RunContext[Any] = _OBJECT_NEW(RunContext)
+            data = self._dict.copy()
+            data['tool_name'] = original_name
+            data['retry'] = retry
+            data['max_retries'] = max_retries
+            data['_tool_name_path'] = ()
+            # A listing nested in a tool call must not inherit that call's tool manager name.
+            data['_dispatched_tool_name'] = None
+            run_context.__dict__ = data
+            return run_context
+        return replace(
+            self._ctx,
+            tool_name=original_name,
+            retry=retry,
+            max_retries=max_retries,
+            _tool_name_path=(),
+            _dispatched_tool_name=None,
+        )

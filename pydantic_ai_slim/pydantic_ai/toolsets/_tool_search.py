@@ -37,12 +37,13 @@ from __future__ import annotations
 
 import inspect
 import re
+from bisect import bisect_left, insort
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cache
-from heapq import nsmallest
+from heapq import nlargest
 from typing import Annotated, Any, assert_never
 
 from pydantic import Field, TypeAdapter, ValidationError
@@ -75,10 +76,13 @@ from ..tools import (
     ToolAnnotations,
     ToolDefinition,
     ToolSelector,
+    _copy_tool_def_with,  # pyright: ignore[reportPrivateUsage]
+    _copy_tool_def_with_native,  # pyright: ignore[reportPrivateUsage]
     matches_tool_selector,
 )
 from ._capability_owned import is_gated_by_deferred_capability
-from .abstract import ToolsetTool
+from .abstract import ToolsetTool, _copy_tool_with_def  # pyright: ignore[reportPrivateUsage]
+from .combined import _CombinedToolsetTool, _new_combined_toolset_tool  # pyright: ignore[reportPrivateUsage]
 from .wrapper import WrapperToolset
 
 _SEARCH_TOOLS_NAME = TOOL_SEARCH_FUNCTION_TOOL_NAME
@@ -388,42 +392,22 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
     keyword algorithm; and on providers that DO support it, only the native tool reaches
     the wire (no redundant `search_tools` slot that could confuse the model)."""
 
-    _keyword_corpus: tuple[tuple[str, str | None], ...] | None = field(
-        default=None, init=False, repr=False, compare=False
-    )
+    _keyword_corpus: list[tuple[str, str | None]] | None = field(default=None, init=False, repr=False, compare=False)
     _keyword_postings: dict[str, list[int]] = field(
         default_factory=dict[str, list[int]], init=False, repr=False, compare=False
     )
 
     async def get_tools(self, ctx: RunContext[AgentDepsT]) -> dict[str, ToolsetTool[AgentDepsT]]:
         all_tools = await self.wrapped.get_tools(ctx)
+        visible, deferred_names, deferred_tools = await self._partition_tools(ctx, all_tools)
 
-        deferred: dict[str, ToolsetTool[AgentDepsT]] = {}
-        visible: dict[str, ToolsetTool[AgentDepsT]] = {}
-        for name, tool in all_tools.items():
-            if tool.tool_def.description_authority != 'operator' and not is_gated_by_deferred_capability(
-                ctx, tool.tool_def
-            ):
-                # The gate's catalog lists a tool below `'operator'` whether or not it's deferred, and its definition
-                # never reaches the native search corpus, so only the local `search_tools`, which steps aside for
-                # native search, could reveal it. It's offered from the start instead, through its gate tool.
-                visible[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=False))
-            elif tool.tool_def.defer_loading:
-                deferred[name] = tool
-            elif await self._selects(ctx, tool.tool_def):
-                deferred[name] = replace(tool, tool_def=replace(tool.tool_def, defer_loading=True))
-            else:
-                visible[name] = tool
-
-        if not deferred:
+        if not deferred_tools:
             return visible
 
         if _SEARCH_TOOLS_NAME in all_tools:
             raise UserError(
                 f"Tool name '{_SEARCH_TOOLS_NAME}' is reserved for tool search. Rename your tool to avoid conflicts."
             )
-
-        result: dict[str, ToolsetTool[AgentDepsT]] = dict(visible)
 
         # Every deferred tool is hidden until something reveals it — that's `defer_loading`, which
         # stays set across the run as the author wrote it, with current visibility travelling
@@ -432,13 +416,32 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
         # never by querying for it, so marking it a corpus member would claim a searchability it
         # doesn't have — and each adapter would then have to subtract it again on its own terms.
         # `with_native` therefore means corpus membership and nothing else.
-        searchable: dict[str, ToolsetTool[AgentDepsT]] = {}
-        for name, tool in deferred.items():
-            if is_gated_by_deferred_capability(ctx, tool.tool_def):
-                result[name] = tool
+        enable_fallback = self.enable_fallback
+        corpus: list[ToolDefinition] = []
+        copy_with_native = _copy_tool_def_with_native
+        copy_tool_with_def = _copy_tool_with_def
+        new_combined = _new_combined_toolset_tool
+        builtin_id = _TOOL_SEARCH_BUILTIN_ID
+        for index, tool in enumerate(deferred_tools):
+            tool_def = tool.tool_def
+            if tool_def.capability_id is not None and is_gated_by_deferred_capability(ctx, tool_def):
+                visible[deferred_names[index]] = tool
+                continue
+            new_def = copy_with_native(tool_def, builtin_id)
+            if type(tool) is _CombinedToolsetTool:
+                cloned: _CombinedToolsetTool[AgentDepsT] = new_combined()
+                cloned.toolset = tool.toolset
+                cloned.tool_def = new_def
+                cloned.max_retries = tool.max_retries
+                cloned.args_validator = tool.args_validator
+                cloned.args_validator_func = tool.args_validator_func
+                cloned.source_toolset = tool.source_toolset
+                cloned.source_tool = tool.source_tool
+                visible[deferred_names[index]] = cloned
             else:
-                searchable[name] = tool
-                result[name] = replace(tool, tool_def=replace(tool.tool_def, with_native=_TOOL_SEARCH_BUILTIN_ID))
+                visible[deferred_names[index]] = copy_tool_with_def(tool, new_def)
+            if enable_fallback:
+                corpus.append(tool_def)
 
         # Emit `search_tools` whenever the searchable corpus is non-empty and a local fallback is
         # enabled. It carries `unless_native='tool_search'` so the adapter drops it on
@@ -456,10 +459,36 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
         # it would both register a phantom fallback that suppresses the
         # "unsupported builtin" raise AND leave a redundant function tool on the wire
         # alongside the native builtin on providers that DO support it.
-        if self.enable_fallback and searchable:
-            result[_SEARCH_TOOLS_NAME] = self._build_search_tool(ctx, searchable)
+        if corpus:
+            visible[_SEARCH_TOOLS_NAME] = self._build_search_tool(ctx, corpus)
 
-        return result
+        return visible
+
+    async def _partition_tools(
+        self, ctx: RunContext[AgentDepsT], all_tools: dict[str, ToolsetTool[AgentDepsT]]
+    ) -> tuple[dict[str, ToolsetTool[AgentDepsT]], list[str], list[ToolsetTool[AgentDepsT]]]:
+        deferred_names: list[str] = []
+        deferred_tools: list[ToolsetTool[AgentDepsT]] = []
+        visible: dict[str, ToolsetTool[AgentDepsT]] = {}
+        tools_selector = self.tools
+        copy_tool_with_def = _copy_tool_with_def
+        copy_tool_def_with = _copy_tool_def_with
+        for name, tool in all_tools.items():
+            tool_def = tool.tool_def
+            if tool_def.description_authority != 'operator' and not is_gated_by_deferred_capability(ctx, tool_def):
+                # The gate's catalog lists a tool below `'operator'` whether or not it's deferred, and its definition
+                # never reaches the native search corpus, so only the local `search_tools`, which steps aside for
+                # native search, could reveal it. It's offered from the start instead, through its gate tool.
+                visible[name] = copy_tool_with_def(tool, copy_tool_def_with(tool_def, 'defer_loading', False))
+            elif tool_def.defer_loading:
+                deferred_names.append(name)
+                deferred_tools.append(tool)
+            elif tools_selector is not None and await self._selects(ctx, tool_def):
+                deferred_names.append(name)
+                deferred_tools.append(copy_tool_with_def(tool, copy_tool_def_with(tool_def, 'defer_loading', True)))
+            else:
+                visible[name] = tool
+        return visible, deferred_names, deferred_tools
 
     async def _selects(self, ctx: RunContext[AgentDepsT], tool_def: ToolDefinition) -> bool:
         """Whether `tools` defers this tool, which isn't marked `defer_loading` itself."""
@@ -473,15 +502,14 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
     def _build_search_tool(
         self,
         ctx: RunContext[AgentDepsT],
-        searchable: dict[str, ToolsetTool[AgentDepsT]],
+        corpus: list[ToolDefinition],
     ) -> _SearchTool[AgentDepsT]:
         parameter_description = self.parameter_description or _DEFAULT_PARAMETER_DESCRIPTION
         schema, args_validator = _build_search_args_schema(parameter_description)
 
         # Real `ToolDefinition`s for every searchable tool — what the user's
         # search function sees, and what the local keywords search indexes. Capability-gated
-        # tools never get here: they aren't searchable, so they aren't in `searchable`.
-        corpus = [tool.tool_def for tool in searchable.values()]
+        # tools never get here: they aren't searchable, so they aren't in `corpus`.
 
         # `unless_native` tells the adapter to drop this function tool when the native
         # builtin is supported. That's what we want for server-side strategies (the
@@ -546,32 +574,139 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
         if not terms:
             raise ModelRetry('Please provide at least one non-empty search query.')
 
-        corpus = tuple((tool.name, tool.description) for tool in search_tool.corpus)
-        if corpus != self._keyword_corpus:
-            postings: dict[str, list[int]] = {}
-            for index, (name, description) in enumerate(corpus):
-                for term in _tokenize(f'{name} {description or ""}'):
-                    postings.setdefault(term, []).append(index)
-            self._keyword_corpus = corpus
-            self._keyword_postings = postings
+        corpus = [(tool.name, tool.description) for tool in search_tool.corpus]
+        if corpus == self._keyword_corpus:
+            postings = self._keyword_postings
+        else:
+            postings = self._update_keyword_index(corpus)
 
+        indices = self._rank_keyword_matches(terms, corpus, search_tool.discovered_tool_names, postings)
+        if indices is None:
+            return self._empty_return()
+        return self._build_return([{'name': corpus[index][0]} for index in indices])
+
+    def _update_keyword_index(self, corpus: list[tuple[str, str | None]]) -> dict[str, list[int]]:
+        patched = self._try_patch_keyword_index(corpus)
+        if patched is not None:
+            return patched
+        return self._rebuild_keyword_index(corpus)
+
+    def _try_patch_keyword_index(self, corpus: list[tuple[str, str | None]]) -> dict[str, list[int]] | None:
+        prev_corpus = self._keyword_corpus
+        if prev_corpus is None or len(corpus) != len(prev_corpus):
+            return None
+        changed = [index for index, (cur, prev) in enumerate(zip(corpus, prev_corpus)) if cur != prev]
+        if not changed or len(changed) * 16 > len(corpus):
+            return None
+        postings = self._keyword_postings.copy()
+        removals: dict[str, list[int]] = {}
+        additions: dict[str, list[int]] = {}
+        for index in changed:
+            prev_name, prev_description = prev_corpus[index]
+            name, description = corpus[index]
+            old_terms = _tokenize(f'{prev_name} {prev_description or ""}')
+            new_terms = _tokenize(f'{name} {description or ""}')
+            for term in old_terms - new_terms:
+                removals.setdefault(term, []).append(index)
+            for term in new_terms - old_terms:
+                additions.setdefault(term, []).append(index)
+        _apply_posting_removals(postings, removals)
+        _apply_posting_additions(postings, additions)
+        self._keyword_corpus = corpus
+        self._keyword_postings = postings
+        return postings
+
+    def _rebuild_keyword_index(self, corpus: list[tuple[str, str | None]]) -> dict[str, list[int]]:
+        postings: dict[str, list[int]] = {}
+        for index, (name, description) in enumerate(corpus):
+            for term in _tokenize(f'{name} {description or ""}'):
+                postings.setdefault(term, []).append(index)
+        self._keyword_corpus = corpus
+        self._keyword_postings = postings
+        return postings
+
+    def _rank_keyword_matches(
+        self,
+        terms: set[str],
+        corpus: list[tuple[str, str | None]],
+        discovered_tool_names: set[str],
+        postings: dict[str, list[int]],
+    ) -> list[int] | None:
+        if len(terms) == 1:
+            return self._rank_single_term_matches(next(iter(terms)), corpus, discovered_tool_names, postings)
+        return self._rank_multi_term_matches(terms, corpus, discovered_tool_names, postings)
+
+    def _rank_single_term_matches(
+        self,
+        term: str,
+        corpus: list[tuple[str, str | None]],
+        discovered_tool_names: set[str],
+        postings: dict[str, list[int]],
+    ) -> list[int] | None:
+        posting = postings.get(term)
+        if not posting:
+            return None
+        max_results = self.max_results
+        if not discovered_tool_names:
+            return posting[:max_results]
+        undiscovered: list[int] = []
+        discovered: list[int] = []
+        limit = len(posting) if max_results < 0 else max_results
+        if limit > 0:
+            for index in posting:
+                target = discovered if corpus[index][0] in discovered_tool_names else undiscovered
+                if len(target) < limit:
+                    target.append(index)
+        if max_results < 0:
+            return (undiscovered + discovered)[:max_results]
+        need = max_results - len(undiscovered)
+        return undiscovered + (discovered[:need] if need > 0 else [])
+
+    def _rank_multi_term_matches(
+        self,
+        terms: set[str],
+        corpus: list[tuple[str, str | None]],
+        discovered_tool_names: set[str],
+        postings: dict[str, list[int]],
+    ) -> list[int] | None:
         scores: Counter[int] = Counter()
         for term in terms:
-            scores.update(self._keyword_postings.get(term, ()))
+            scores.update(postings.get(term, ()))
         if not scores:
-            return self._empty_return()
+            return None
 
         # Undiscovered-first is the PRIMARY key, relevance the tiebreak: an already-discovered
         # tool must never displace an undiscovered match when `max_results` trims — it only
         # fills whatever slots are left over. Corpus order breaks remaining ties.
-        # A negative `max_results` keeps its slice semantics (drop that many from the end), so it
-        # ranks every match before slicing.
-        indices = nsmallest(
-            len(scores) if self.max_results < 0 else self.max_results,
-            scores,
-            key=lambda index: (corpus[index][0] in search_tool.discovered_tool_names, -scores[index], index),
-        )[: self.max_results]
-        return self._build_return([{'name': corpus[index][0]} for index in indices])
+        # `ordered` is in ascending corpus-index order, which `nlargest` preserves on score ties.
+        # A negative `max_results` keeps its slice semantics (drop that many from the end).
+        max_results = self.max_results
+        if max_results == 0:
+            return []
+        limit = len(scores) if max_results < 0 else max_results
+        ordered = sorted(scores)
+        if not discovered_tool_names:
+            return nlargest(limit, ordered, key=scores.__getitem__)[:max_results]
+
+        undiscovered = nlargest(
+            limit, (index for index in ordered if corpus[index][0] not in discovered_tool_names), key=scores.__getitem__
+        )
+        if max_results < 0:
+            discovered = nlargest(
+                limit,
+                (index for index in ordered if corpus[index][0] in discovered_tool_names),
+                key=scores.__getitem__,
+            )
+            return (undiscovered + discovered)[:max_results]
+        need = max_results - len(undiscovered)
+        if need <= 0:
+            return undiscovered
+        discovered = nlargest(
+            need,
+            (index for index in ordered if corpus[index][0] in discovered_tool_names),
+            key=scores.__getitem__,
+        )
+        return undiscovered + discovered
 
     async def _run_search_fn(
         self,
@@ -615,3 +750,46 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
     def _build_return(matches: list[ToolSearchMatch]) -> ToolSearchReturnContent:
         """Shaped matches return: typed [`ToolSearchReturnContent`][pydantic_ai.messages.ToolSearchReturnContent]."""
         return {'discovered_tools': matches}
+
+
+def _remove_single_term_index(postings: dict[str, list[int]], term: str, ids: list[int], index: int) -> None:
+    pos = bisect_left(ids, index)
+    if pos >= len(ids) or ids[pos] != index:
+        return
+    if len(ids) == 1:
+        del postings[term]
+        return
+    updated_ids = ids.copy()
+    del updated_ids[pos]
+    postings[term] = updated_ids
+
+
+def _apply_posting_removals(postings: dict[str, list[int]], removals: dict[str, list[int]]) -> None:
+    for term, rem_ids in removals.items():
+        ids = postings.get(term)
+        if ids is None:
+            continue
+        if len(rem_ids) == 1:
+            _remove_single_term_index(postings, term, ids, rem_ids[0])
+            continue
+        rem_set = set(rem_ids)
+        updated = [doc_id for doc_id in ids if doc_id not in rem_set]
+        if updated:
+            postings[term] = updated
+        else:
+            del postings[term]
+
+
+def _apply_posting_additions(postings: dict[str, list[int]], additions: dict[str, list[int]]) -> None:
+    for term, add_ids in additions.items():
+        ids = postings.get(term)
+        if ids is None:
+            postings[term] = add_ids
+        elif len(add_ids) == 1:
+            updated_ids = ids.copy()
+            insort(updated_ids, add_ids[0])
+            postings[term] = updated_ids
+        else:
+            updated_ids = ids + add_ids
+            updated_ids.sort()
+            postings[term] = updated_ids

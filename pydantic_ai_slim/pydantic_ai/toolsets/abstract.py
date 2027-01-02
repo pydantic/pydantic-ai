@@ -82,6 +82,46 @@ class ToolsetTool(Generic[AgentDepsT]):
     """
 
 
+_OBJECT_NEW = object.__new__
+
+
+def _new_toolset_tool() -> ToolsetTool[Any]:
+    return _OBJECT_NEW(ToolsetTool)
+
+
+def _clone_toolset_tool(new_tool: ToolsetTool[Any], tool: ToolsetTool[Any], tool_def: ToolDefinition) -> None:
+    new_tool.toolset = tool.toolset
+    new_tool.tool_def = tool_def
+    new_tool.max_retries = tool.max_retries
+    new_tool.args_validator = tool.args_validator
+    new_tool.args_validator_func = tool.args_validator_func
+
+
+_PLAIN_TOOLSET_TOOL_CLONERS: dict[
+    type[ToolsetTool[Any]],
+    tuple[Callable[[], ToolsetTool[Any]], Callable[[Any, Any, ToolDefinition], None]],
+] = {
+    ToolsetTool: (_new_toolset_tool, _clone_toolset_tool),
+}
+
+
+def _copy_tool_with_def(  # pyright: ignore[reportUnusedFunction]
+    tool: ToolsetTool[AgentDepsT], tool_def: ToolDefinition, /, **changes: Any
+) -> ToolsetTool[AgentDepsT]:
+    """Shallow-copy a `ToolsetTool` with `tool_def` (and optional field overrides).
+
+    Built-in toolset tool types clone via direct PEP 412 inline attribute stores when no extra
+    `changes` are passed; all other subclasses or calls with `changes` fall back directly to
+    `dataclasses.replace` to preserve full dataclass semantics.
+    """
+    if not changes and (cloner := _PLAIN_TOOLSET_TOOL_CLONERS.get(type(tool))) is not None:
+        new_obj, populate = cloner
+        new_tool: ToolsetTool[AgentDepsT] = new_obj()
+        populate(new_tool, tool, tool_def)
+        return new_tool
+    return replace(tool, tool_def=tool_def, **changes)
+
+
 class AbstractToolset(ABC, Generic[AgentDepsT]):
     """A toolset is a collection of tools that can be used by an agent.
 

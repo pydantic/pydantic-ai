@@ -102,7 +102,9 @@ def _check_tool_kinds(tools: Mapping[str, ToolsetTool[Any]]) -> None:
     stored by durable execution still loads after the module defining its kind is gone.
     """
     for tool in tools.values():
-        _check_tool_definition_kind(tool.tool_def)
+        tool_def = tool.tool_def
+        if tool_def.tool_kind is not None:
+            _check_tool_definition_kind(tool_def)
 
 
 def _check_tool_definition_kind(tool_def: ToolDefinition) -> None:
@@ -183,6 +185,8 @@ def _suppliers_of_named_kinds(
             names_by_kind.setdefault(kind, []).append(name)
     for name, kind in unloaded.items():
         names_by_kind.setdefault(kind, []).append(name)
+    if not names_by_kind:
+        return {}
 
     suppliers: dict[str, list[str]] = {}
     for name, tool in tools.items():

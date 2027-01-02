@@ -82,11 +82,16 @@ def output_tool_part_kinds(model_request_parameters: ModelRequestParameters) -> 
 
 def ui_visibility_stamps(model_request_parameters: ModelRequestParameters) -> dict[str, ToolUIVisibility]:
     """The `ui_visibility` a call to each function or output tool is stamped with, for the tools that set one."""
-    return {
-        name: visibility
-        for name, tool_def in model_request_parameters.tool_defs.items()
-        if (visibility := tool_def_ui_visibility(tool_def)) is not None
-    }
+    stamps: dict[str, ToolUIVisibility] = {}
+    for tool_def in model_request_parameters.function_tools:
+        if tool_def.ui_visibility is not None and (visibility := tool_def_ui_visibility(tool_def)) is not None:
+            stamps[tool_def.name] = visibility
+    for tool_def in model_request_parameters.output_tools:
+        if (visibility := tool_def_ui_visibility(tool_def)) is not None:
+            stamps[tool_def.name] = visibility
+        else:
+            stamps.pop(tool_def.name, None)
+    return stamps
 
 
 def stamp_and_type_call_part(

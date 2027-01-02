@@ -5,9 +5,10 @@ import warnings
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
-from functools import cached_property
+from functools import cached_property, partial
+from operator import attrgetter
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -722,24 +723,37 @@ class Tool(Generic[ToolAgentDepsT]):
     def tool_def(self) -> ToolDefinition:
         # Set while Temporal and DBOS list tools for a workflow started before `FunctionToolset` applied its
         # `sequential` and `defer_loading` to `Tool` instances: drop those, so `prepare` sees what it saw then.
-        without_toolset = _without_toolset_sequential_defer_loading.get()
-        return ToolDefinition(
-            name=self.name,
-            description=self.description,
-            parameters_json_schema=self.function_schema.json_schema,
-            strict=self.strict,
-            sequential=self.sequential and not (without_toolset and self._sequential_from_toolset),
-            metadata=self.metadata,
-            tool_kind=self.tool_kind,
-            annotations=self.annotations,
-            timeout=self.timeout,
-            durable=self.durable,
-            ui_visibility=self.ui_visibility,
-            defer_loading=self.defer_loading and not (without_toolset and self._defer_loading_from_toolset),
-            kind='unapproved' if self.requires_approval else 'function',
-            return_schema=self.function_schema.return_schema,
-            include_return_schema=self.include_return_schema,
-        )
+        return self._build_tool_def(without_toolset=_without_toolset_sequential_defer_loading.get())
+
+    def _build_tool_def(self, *, without_toolset: bool) -> ToolDefinition:
+        function_schema = self.function_schema
+        tool_kind = self.tool_kind
+        if tool_kind is not None and tool_kind.__class__ is not str:
+            tool_kind = _tool_kind_id(tool_kind)
+        tool_def: ToolDefinition = _NEW_TOOL_DEF()
+        tool_def.name = self.name
+        tool_def.parameters_json_schema = function_schema.json_schema
+        tool_def.description = self.description
+        tool_def.outer_typed_dict_key = None
+        tool_def.strict = self.strict
+        tool_def.sequential = self.sequential and not (without_toolset and self._sequential_from_toolset)
+        tool_def.kind = 'unapproved' if self.requires_approval else 'function'
+        tool_def.metadata = self.metadata
+        tool_def.annotations = self.annotations
+        tool_def.timeout = self.timeout
+        tool_def.durable = self.durable
+        tool_def.ui_visibility = self.ui_visibility
+        tool_def.defer_loading = self.defer_loading and not (without_toolset and self._defer_loading_from_toolset)
+        tool_def.unless_native = None
+        tool_def.with_native = None
+        tool_def.tool_kind = tool_kind
+        tool_def.unless_tool_kind = None
+        tool_def.return_schema = function_schema.return_schema
+        tool_def.include_return_schema = self.include_return_schema
+        tool_def.toolset_id = None
+        tool_def.capability_id = None
+        tool_def.description_authority = 'operator'
+        return tool_def
 
     async def prepare_tool_def(self, ctx: RunContext[ToolAgentDepsT]) -> ToolDefinition | None:
         """Get the tool definition.
@@ -759,6 +773,10 @@ class Tool(Generic[ToolAgentDepsT]):
             return result
         else:
             return tool_def
+
+
+_DEFAULT_PREPARE_TOOL_DEF = Tool.prepare_tool_def
+_DEFAULT_TOOL_DEF_PROP = Tool.tool_def
 
 
 ObjectJsonSchema: TypeAlias = dict[str, Any]
@@ -1211,6 +1229,169 @@ class ToolDefinition:
         return self.kind in ('external', 'unapproved')
 
     __repr__ = _utils.dataclasses_no_defaults_repr
+
+
+_OBJECT_NEW = object.__new__
+_NEW_TOOL_DEF = partial(object.__new__, ToolDefinition)
+
+_TOOL_DEF_FIELD_NAMES: frozenset[str] = frozenset(f.name for f in fields(ToolDefinition))
+_TOOL_DEF_FIELD_GETTERS: tuple[tuple[str, Callable[[ToolDefinition], Any]], ...] = tuple(
+    (f.name, attrgetter(f.name)) for f in fields(ToolDefinition)
+)
+
+_COPY_TOOL_DEF_INLINE_FIELDS = frozenset(
+    {
+        'with_native',
+        'return_schema',
+        'toolset_id',
+        'defer_loading',
+        'tool_kind',
+        'unless_tool_kind',
+        'capability_id',
+        'description_authority',
+    }
+)
+
+
+def _normalize_tool_kind_field(value: Any) -> ToolPartKind | None:
+    if value is None or value.__class__ is str:
+        return value
+    return _tool_kind_id(value)
+
+
+def _copy_tool_def_with(tool_def: ToolDefinition, field_name: str, value: Any) -> ToolDefinition:  # pyright: ignore[reportUnusedFunction]
+    """Shallow-copy an exact `ToolDefinition` with a single field updated, keeping PEP 412 inline values.
+
+    Preserves `dataclasses.replace` semantics: subclasses fall back to `dataclasses.replace`,
+    the `function_signature` cached property is dropped, and `tool_kind` / `unless_tool_kind`
+    values are normalized to their string ids.
+    """
+    if type(tool_def) is not ToolDefinition:
+        return replace(tool_def, **{field_name: value})
+    if field_name not in _COPY_TOOL_DEF_INLINE_FIELDS:
+        return _replace_tool_def(tool_def, **{field_name: value})
+    tool_kind = _normalize_tool_kind_field(value if field_name == 'tool_kind' else tool_def.tool_kind)
+    unless_tool_kind = _normalize_tool_kind_field(
+        value if field_name == 'unless_tool_kind' else tool_def.unless_tool_kind
+    )
+    new_def: Any = _NEW_TOOL_DEF()
+    new_def.name = tool_def.name
+    new_def.parameters_json_schema = tool_def.parameters_json_schema
+    new_def.description = tool_def.description
+    new_def.outer_typed_dict_key = tool_def.outer_typed_dict_key
+    new_def.strict = tool_def.strict
+    new_def.sequential = tool_def.sequential
+    new_def.kind = tool_def.kind
+    new_def.metadata = tool_def.metadata
+    new_def.annotations = tool_def.annotations
+    new_def.timeout = tool_def.timeout
+    new_def.durable = tool_def.durable
+    new_def.ui_visibility = tool_def.ui_visibility
+    new_def.defer_loading = value if field_name == 'defer_loading' else tool_def.defer_loading
+    new_def.unless_native = tool_def.unless_native
+    new_def.with_native = value if field_name == 'with_native' else tool_def.with_native
+    new_def.tool_kind = tool_kind
+    new_def.unless_tool_kind = unless_tool_kind
+    new_def.return_schema = value if field_name == 'return_schema' else tool_def.return_schema
+    new_def.include_return_schema = tool_def.include_return_schema
+    new_def.toolset_id = value if field_name == 'toolset_id' else tool_def.toolset_id
+    new_def.capability_id = value if field_name == 'capability_id' else tool_def.capability_id
+    new_def.description_authority = value if field_name == 'description_authority' else tool_def.description_authority
+    return new_def
+
+
+def _copy_tool_def_with_native(tool_def: ToolDefinition, with_native: str | None) -> ToolDefinition:  # pyright: ignore[reportUnusedFunction]
+    """Shallow-copy an exact `ToolDefinition` with `with_native` updated, keeping PEP 412 inline values."""
+    if type(tool_def) is not ToolDefinition:
+        return replace(tool_def, with_native=with_native)
+    tool_kind = _normalize_tool_kind_field(tool_def.tool_kind)
+    unless_tool_kind = _normalize_tool_kind_field(tool_def.unless_tool_kind)
+    new_def: ToolDefinition = _NEW_TOOL_DEF()
+    new_def.name = tool_def.name
+    new_def.parameters_json_schema = tool_def.parameters_json_schema
+    new_def.description = tool_def.description
+    new_def.outer_typed_dict_key = tool_def.outer_typed_dict_key
+    new_def.strict = tool_def.strict
+    new_def.sequential = tool_def.sequential
+    new_def.kind = tool_def.kind
+    new_def.metadata = tool_def.metadata
+    new_def.annotations = tool_def.annotations
+    new_def.timeout = tool_def.timeout
+    new_def.durable = tool_def.durable
+    new_def.ui_visibility = tool_def.ui_visibility
+    new_def.defer_loading = tool_def.defer_loading
+    new_def.unless_native = tool_def.unless_native
+    new_def.with_native = with_native
+    new_def.tool_kind = tool_kind
+    new_def.unless_tool_kind = unless_tool_kind
+    new_def.return_schema = tool_def.return_schema
+    new_def.include_return_schema = tool_def.include_return_schema
+    new_def.toolset_id = tool_def.toolset_id
+    new_def.capability_id = tool_def.capability_id
+    new_def.description_authority = tool_def.description_authority
+    return new_def
+
+
+def _copy_tool_def_resolved(  # pyright: ignore[reportUnusedFunction]
+    tool_def: ToolDefinition,
+    description: str | None,
+    return_schema: dict[str, Any] | None,
+    with_native: str | None,
+) -> ToolDefinition:
+    """Shallow-copy an exact `ToolDefinition` with resolved description, return schema, and `with_native`."""
+    if type(tool_def) is not ToolDefinition:
+        return replace(tool_def, description=description, return_schema=return_schema, with_native=with_native)
+    tool_kind = _normalize_tool_kind_field(tool_def.tool_kind)
+    unless_tool_kind = _normalize_tool_kind_field(tool_def.unless_tool_kind)
+    new_def: ToolDefinition = _NEW_TOOL_DEF()
+    new_def.name = tool_def.name
+    new_def.parameters_json_schema = tool_def.parameters_json_schema
+    new_def.description = description
+    new_def.outer_typed_dict_key = tool_def.outer_typed_dict_key
+    new_def.strict = tool_def.strict
+    new_def.sequential = tool_def.sequential
+    new_def.kind = tool_def.kind
+    new_def.metadata = tool_def.metadata
+    new_def.annotations = tool_def.annotations
+    new_def.timeout = tool_def.timeout
+    new_def.durable = tool_def.durable
+    new_def.ui_visibility = tool_def.ui_visibility
+    new_def.defer_loading = tool_def.defer_loading
+    new_def.unless_native = tool_def.unless_native
+    new_def.with_native = with_native
+    new_def.tool_kind = tool_kind
+    new_def.unless_tool_kind = unless_tool_kind
+    new_def.return_schema = return_schema
+    new_def.include_return_schema = tool_def.include_return_schema
+    new_def.toolset_id = tool_def.toolset_id
+    new_def.capability_id = tool_def.capability_id
+    new_def.description_authority = tool_def.description_authority
+    return new_def
+
+
+def _replace_tool_def(tool_def: ToolDefinition, /, **changes: Any) -> ToolDefinition:
+    """Shallow-copy an exact `ToolDefinition` without `dataclasses.replace` field reflection.
+
+    Preserves `dataclasses.replace` semantics: subclasses fall back to `dataclasses.replace`,
+    unknown field names raise `TypeError`, the `function_signature` cached property and any
+    ad-hoc dynamic attributes are dropped, and `tool_kind` / `unless_tool_kind` values are
+    always normalized to their string ids.
+    """
+    if type(tool_def) is not ToolDefinition:
+        return replace(tool_def, **changes)
+    if not changes.keys() <= _TOOL_DEF_FIELD_NAMES:
+        unknown = ', '.join(sorted((changes.keys() - _TOOL_DEF_FIELD_NAMES), key=str))
+        raise TypeError(f'Invalid field name(s) for ToolDefinition: {unknown}')
+    tool_kind = _normalize_tool_kind_field(changes['tool_kind'] if 'tool_kind' in changes else tool_def.tool_kind)
+    unless_tool_kind = _normalize_tool_kind_field(
+        changes['unless_tool_kind'] if 'unless_tool_kind' in changes else tool_def.unless_tool_kind
+    )
+    new_def: Any = _NEW_TOOL_DEF()
+    for field_name, getter in _TOOL_DEF_FIELD_GETTERS:
+        setattr(new_def, field_name, changes[field_name] if field_name in changes else getter(tool_def))
+    new_def.tool_kind = tool_kind
+    new_def.unless_tool_kind = unless_tool_kind
+    return new_def
 
 
 def __getattr__(name: str) -> object:
