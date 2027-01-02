@@ -9001,10 +9001,16 @@ def _save_labelled_tree(root: _RecursiveNode, label: str) -> str:
     return 'saved'  # pragma: no cover
 
 
+# The tool never runs, like `_save_tree`.
+def _save_two_trees(a: _RecursiveNode, b: _RecursiveNode) -> str:
+    return 'saved'  # pragma: no cover
+
+
 @pytest.mark.parametrize('strict', [True, False])
 @pytest.mark.parametrize(
     'tool_function',
     [
+        pytest.param(_save_two_trees, id='definition-reused'),
         pytest.param(_save_tree, id='root-referred-to'),
         pytest.param(_save_labelled_tree, id='root-not-referred-to'),
     ],
@@ -9014,8 +9020,11 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
 ):
     """A recursive parameter model leaves `$defs` in the inlined schema, whose top level must still be the object.
 
+    No top-level property may be a `$ref`, which MiniMax fills with a JSON string.
+
     Not a VCR test: the request is aborted at `before-send` to pin the schema the real botocore pipeline sends, which
-    cassette matching does not check. See https://github.com/pydantic/pydantic-ai/issues/21043.
+    cassette matching does not check. See https://github.com/pydantic/pydantic-ai/issues/21043 and
+    https://github.com/pydantic/pydantic-ai/issues/21070.
     """
     env.remove('AWS_BEARER_TOKEN_BEDROCK')
     provider = BedrockProvider(
@@ -9050,7 +9059,20 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
     ref = {'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}], 'default': None}
     node = {'properties': {'n': {'type': 'integer'}, 'next': ref}, 'required': ['n'], 'type': 'object', **closed}
     if tool_function is _save_tree:
-        expected = {**node, '$defs': {'_RecursiveNode': node}}
+        expanded = {'anyOf': [node, {'type': 'null'}], 'default': None}
+        expected = {
+            **node,
+            'properties': {'n': {'type': 'integer'}, 'next': expanded},
+            '$defs': {'_RecursiveNode': node},
+        }
+    elif tool_function is _save_two_trees:
+        expected = {
+            'properties': {'a': node, 'b': node},
+            'required': ['a', 'b'],
+            'type': 'object',
+            'additionalProperties': False,
+            '$defs': {'_RecursiveNode': node},
+        }
     else:
         expected = {
             'properties': {'root': node, 'label': {'type': 'string'}},
@@ -9061,6 +9083,78 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
             '$defs': {'_RecursiveNode': node},
         }
     assert schema == expected
+
+
+def _minimax_tool_schema(json_schema: dict[str, object]) -> dict[str, object]:
+    profile = BedrockProvider.model_profile('minimax.minimax-m2')
+    assert profile is not None
+    transformer = profile.get('json_schema_transformer')
+    assert transformer is not None
+    return transformer(json_schema).walk()
+
+
+def test_bedrock_minimax_writes_out_top_level_refs():
+    """A top-level `$ref` is written out with its sibling keywords, unless its definition isn't an object.
+
+    Not a VCR test: these are schema shapes, which cassette matching would not check.
+    """
+    node = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}
+    text = {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/Text'}}]}
+    schema = _minimax_tool_schema(
+        {
+            'type': 'object',
+            'properties': {
+                'first': {'$ref': '#/$defs/Node'},
+                'described': {'$ref': '#/$defs/Node', 'description': 'Another node'},
+                'choice': {'oneOf': [{'$ref': '#/$defs/Node'}, False, {'type': 'null'}]},
+                'first_text': {'$ref': '#/$defs/Text'},
+                'second_text': {'$ref': '#/$defs/Text'},
+                'anything': True,
+            },
+            '$defs': {'Node': node, 'Text': text},
+        }
+    )
+
+    assert schema['properties'] == snapshot(
+        {
+            'first': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}},
+            'described': {
+                'type': 'object',
+                'properties': {'next': {'$ref': '#/$defs/Node'}},
+                'description': 'Another node',
+            },
+            'choice': {
+                'oneOf': [{'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}, False, {'type': 'null'}]
+            },
+            'first_text': {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/Text'}}]},
+            'second_text': {'$ref': '#/$defs/Text'},
+            'anything': True,
+        }
+    )
+
+
+def test_bedrock_minimax_keeps_top_level_ref_past_inlining_limit(monkeypatch: pytest.MonkeyPatch):
+    """A copy that would pass the inlining size limit is not made, and nothing is raised.
+
+    Not a VCR test: the limit is lowered so that a small schema reaches it.
+    """
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 40)
+
+    schema = _minimax_tool_schema(Tool(_save_two_trees).function_schema.json_schema)
+
+    assert schema['properties'] == snapshot(
+        {
+            'a': {
+                'properties': {
+                    'n': {'type': 'integer'},
+                    'next': {'default': None, 'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}]},
+                },
+                'required': ['n'],
+                'type': 'object',
+            },
+            'b': {'$ref': '#/$defs/_RecursiveNode'},
+        }
+    )
 
 
 def test_bedrock_minimax_recursive_output_schema_keeps_root_ref():

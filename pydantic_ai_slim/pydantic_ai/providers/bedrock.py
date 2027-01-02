@@ -11,11 +11,13 @@ from pydantic import SecretStr
 
 from pydantic_ai import ModelProfile
 from pydantic_ai._json_schema import (
+    InlinedSchemaTooLargeError,
     JsonSchema,
     JsonSchemaTransformer,
     JsonSchemaTransformerWithOutputOverride,
     definition_key,
     definition_refs,
+    merge_definition,
 )
 from pydantic_ai._utils import secret_value
 from pydantic_ai.exceptions import UserError
@@ -220,24 +222,66 @@ class _BedrockMiniMaxJsonSchemaTransformer(
     output_object_transformer = _BedrockMiniMaxOutputJsonSchemaTransformer
 
     def walk(self) -> JsonSchema:
-        schema = super().walk()
+        schema: JsonSchema = super().walk()
         # Bedrock rejects a tool schema without `type: 'object'` at its top level, and inlining leaves only `$defs` and
         # a root `$ref` there when a definition is recursive, so the root object is written back to the top level.
         # See https://github.com/pydantic/pydantic-ai/issues/21043.
-        if schema.keys() != {'$defs', '$ref'}:
+        if schema.keys() == {'$defs', '$ref'}:
+            defs: dict[str, JsonSchema] = schema['$defs']
+            root_key = definition_key(schema['$ref'], defs)
+            root = deepcopy(defs[root_key])
+            # The definition stays when a `$ref` points at it or into it: the third `/` segment of
+            # `#/$defs/<name>/...` is the definition's name.
+            if not any(
+                definition_key('#/$defs/' + ref.split('/')[2], defs) == root_key
+                for definition in defs.values()
+                for ref in definition_refs(definition)
+            ):
+                del defs[root_key]
+            schema = {**root, '$defs': defs}
+        self._write_out_top_level_refs(schema)
+        return schema
+
+    def _write_out_top_level_refs(self, schema: JsonSchema) -> None:
+        """Write out the definition of each top-level property that is a `$ref`, or a union with one.
+
+        Bedrock MiniMax returns such an argument as a JSON string. A `$ref` deeper down stays. See
+        https://github.com/pydantic/pydantic-ai/issues/21070 and https://github.com/pydantic/pydantic-ai/issues/12077.
+        """
+        definitions: dict[str, JsonSchema] = schema.get('$defs', {})
+        properties: dict[str, JsonSchema | bool] = schema.get('properties', {})
+        for name, prop in properties.items():
+            if isinstance(prop, bool):
+                continue
+            self._write_out_union_member_refs(prop, definitions)
+            properties[name] = self._write_out_ref(prop, definitions)
+
+    def _write_out_union_member_refs(self, schema: JsonSchema, definitions: dict[str, JsonSchema]) -> None:
+        """Write out the definition of each direct `anyOf` or `oneOf` member of `schema` that is a `$ref`."""
+        for union_kind in ('anyOf', 'oneOf'):
+            if union_kind in schema:
+                members: list[JsonSchema | bool] = schema[union_kind]
+                schema[union_kind] = [
+                    member if isinstance(member, bool) else self._write_out_ref(member, definitions)
+                    for member in members
+                ]
+
+    def _write_out_ref(self, schema: JsonSchema, definitions: dict[str, JsonSchema]) -> JsonSchema:
+        """`schema` with the object definition its `$ref` names written out in its place, or `schema` as it is.
+
+        It is as it is too when the copy would pass the inlining size limit, so that the request is still sent.
+        """
+        ref: str | None = schema.get('$ref')
+        if ref is None:
             return schema
-        defs: dict[str, JsonSchema] = schema['$defs']
-        root_key = definition_key(schema['$ref'], defs)
-        root = deepcopy(defs[root_key])
-        # The definition stays when a `$ref` points at it or into it: the third `/` segment of `#/$defs/<name>/...` is
-        # the definition's name.
-        if not any(
-            definition_key('#/$defs/' + ref.split('/')[2], defs) == root_key
-            for definition in defs.values()
-            for ref in definition_refs(definition)
-        ):
-            del defs[root_key]
-        return {**root, '$defs': defs}
+        definition = definitions.get(definition_key(ref, definitions))
+        if definition is None or definition.get('type') != 'object':
+            return schema
+        try:
+            self._inlined.add_copy(definition)
+        except InlinedSchemaTooLargeError:
+            return schema
+        return merge_definition(definition, {key: value for key, value in schema.items() if key != '$ref'})
 
 
 class BedrockModelProfile(ModelProfile, total=False):
