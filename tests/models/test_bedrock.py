@@ -68,6 +68,7 @@ from pydantic_ai import (
 from pydantic_ai._framing import lookalike_note_announcement
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import AbstractCapability, NativeTool
+from pydantic_ai.direct import model_request
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelConnectionError,
@@ -89,7 +90,7 @@ from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.native_tools import CodeExecutionTool
-from pydantic_ai.output import NativeOutput, ToolOutput
+from pydantic_ai.output import NativeOutput, OutputObjectDefinition, ToolOutput
 from pydantic_ai.profiles import DEFAULT_PROFILE
 from pydantic_ai.providers import Provider
 from pydantic_ai.providers.gateway import gateway_provider
@@ -8983,6 +8984,173 @@ async def test_bedrock_minimax_inlines_defs(allow_model_requests: None, env: Tes
             'type': 'object',
         }
     )
+
+
+class _RecursiveNode(BaseModel):
+    n: int
+    next: _RecursiveNode | None = None
+
+
+# The tool never runs: each test stops at the model's request or its tool call.
+def _save_tree(root: _RecursiveNode) -> str:
+    return 'saved'  # pragma: no cover
+
+
+# The tool never runs, like `_save_tree`.
+def _save_labelled_tree(root: _RecursiveNode, label: str) -> str:
+    return 'saved'  # pragma: no cover
+
+
+@pytest.mark.parametrize('strict', [True, False])
+@pytest.mark.parametrize(
+    'tool_function',
+    [
+        pytest.param(_save_tree, id='root-referred-to'),
+        pytest.param(_save_labelled_tree, id='root-not-referred-to'),
+    ],
+)
+async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
+    allow_model_requests: None, env: TestEnv, tool_function: Callable[..., str], strict: bool
+):
+    """A recursive parameter model leaves `$defs` in the inlined schema, whose top level must still be the object.
+
+    Not a VCR test: the request is aborted at `before-send` to pin the schema the real botocore pipeline sends, which
+    cassette matching does not check. See https://github.com/pydantic/pydantic-ai/issues/21043.
+    """
+    env.remove('AWS_BEARER_TOKEN_BEDROCK')
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id='AKIA6666666666666666',
+        aws_secret_access_key='6666666666666666666666666666666666666666',
+    )
+    model = BedrockConverseModel('minimax.minimax-m2', provider=provider)
+    bodies: list[str | bytes] = []
+
+    class RequestCaptured(Exception):
+        pass
+
+    def capture(request: AWSPreparedRequest, **_: object) -> None:
+        assert isinstance(request.body, str | bytes)
+        bodies.append(request.body)
+        raise RequestCaptured
+
+    model.client.meta.events.register_last('before-send.bedrock-runtime.Converse', capture)
+    agent = Agent(model, tools=[Tool(tool_function, strict=strict)])
+
+    try:
+        with pytest.raises(RequestCaptured):
+            await agent.run('Save the tree.')
+    finally:
+        model.client.close()
+
+    [body] = bodies
+    schema = json.loads(body)['toolConfig']['tools'][0]['toolSpec']['inputSchema']['json']
+
+    closed = {'additionalProperties': False} if strict else {}
+    ref = {'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}], 'default': None}
+    node = {'properties': {'n': {'type': 'integer'}, 'next': ref}, 'required': ['n'], 'type': 'object', **closed}
+    if tool_function is _save_tree:
+        expected = {**node, '$defs': {'_RecursiveNode': node}}
+    else:
+        expected = {
+            'properties': {'root': node, 'label': {'type': 'string'}},
+            'required': ['root', 'label'],
+            'type': 'object',
+            # Pydantic AI closes a tool's parameters object whether or not the tool is strict.
+            'additionalProperties': False,
+            '$defs': {'_RecursiveNode': node},
+        }
+    assert schema == expected
+
+
+def test_bedrock_minimax_recursive_output_schema_keeps_root_ref():
+    """Bedrock accepts a recursive output schema with a root `$ref`, so only tool schemas are rewritten.
+
+    Not a VCR test: cassette matching would not catch a change to the schema sent.
+    """
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id='AKIA6666666666666666',
+        aws_secret_access_key='6666666666666666666666666666666666666666',
+    )
+    model = BedrockConverseModel('minimax.minimax-m2', provider=provider)
+
+    try:
+        params = model.customize_request_parameters(
+            ModelRequestParameters(
+                output_mode='native',
+                output_object=OutputObjectDefinition(json_schema=_RecursiveNode.model_json_schema()),
+            )
+        )
+
+        assert params.output_object is not None
+        assert params.output_object.json_schema.keys() == {'$defs', '$ref'}
+    finally:
+        provider.client.close()
+
+
+@pytest.fixture
+def single_attempt_bedrock_provider(env: TestEnv) -> Iterator[BedrockProvider]:
+    """A provider with its own client and botocore's retries off, so recording a test sends one request.
+
+    The session-scoped `bedrock_provider` can't be used: an earlier test may already have built its client.
+    """
+    env.set('AWS_MAX_ATTEMPTS', '1')
+    env.remove('AWS_BEARER_TOKEN_BEDROCK')
+    # The dummy keys are for playback; recording reads the real ones from the environment.
+    provider = BedrockProvider(
+        region_name='us-east-1',
+        aws_access_key_id=os.getenv('AWS_ACCESS_KEY_ID', 'AKIA6666666666666666'),
+        aws_secret_access_key=os.getenv('AWS_SECRET_ACCESS_KEY', '6666666666666666666666666666666666666666'),
+        aws_session_token=os.getenv('AWS_SESSION_TOKEN'),
+    )
+    yield provider
+    provider.client.close()
+
+
+@pytest.mark.vcr()
+@pytest.mark.parametrize(
+    'tool_function,prompt,expected_args',
+    [
+        pytest.param(
+            _save_tree,
+            "Call the tool to save a tree: root n is 1, its next node has n 2, and that node's next node has n 3.",
+            snapshot({'n': 1, 'next': '{"n": 2, "next": {"n": 3}}'}),
+            id='root-referred-to',
+        ),
+        pytest.param(
+            _save_labelled_tree,
+            'Call the tool to save a tree labelled "a": root n is 1, its next node has n 2, '
+            "and that node's next node has n 3.",
+            snapshot({'root': {'n': 1, 'next': {'n': 2, 'next': {'n': 3, 'next': None}}}, 'label': 'a'}),
+            id='root-not-referred-to',
+        ),
+    ],
+)
+async def test_bedrock_minimax_recursive_tool_call(
+    allow_model_requests: None,
+    single_attempt_bedrock_provider: BedrockProvider,
+    tool_function: Callable[..., str],
+    prompt: str,
+    expected_args: dict[str, object],
+):
+    """Records Bedrock's answer to a strict recursive tool and the arguments MiniMax fills the nested nodes with.
+
+    In the `root-referred-to` case MiniMax returns the nested `next` as a JSON string, tracked in
+    https://github.com/pydantic/pydantic-ai/issues/21070.
+
+    See https://github.com/pydantic/pydantic-ai/issues/21043.
+    """
+    model = BedrockConverseModel('minimax.minimax-m2', provider=single_attempt_bedrock_provider)
+
+    response = await model_request(
+        model,
+        [ModelRequest.user_text_prompt(prompt)],
+        model_request_parameters=ModelRequestParameters(function_tools=[Tool(tool_function, strict=True).tool_def]),
+    )
+
+    [tool_call] = [part for part in response.parts if isinstance(part, ToolCallPart)]
+    assert tool_call.args_as_dict() == expected_args
 
 
 @pytest.mark.vcr()

@@ -1,0 +1,162 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://bedrock-runtime.us-east-1.amazonaws.com/model/minimax.minimax-m2/converse
+    headers:
+      amz-sdk-invocation-id:
+      - 5d895dc1-4d06-4e96-ac2c-56cff9c35376
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "898"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: "Call the tool to save a tree labelled \"a\": root n is 1, its next node has n 2, and that node's next node has n 3."
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: _save_labelled_tree
+              inputSchema:
+                json:
+                  additionalProperties: false
+                  properties:
+                    root:
+                      properties:
+                        "n":
+                          type: integer
+                        next:
+                          default: null
+                          anyOf:
+                          - $ref: "#/$defs/_RecursiveNode"
+                          - type: "null"
+                      required:
+                      - "n"
+                      type: object
+                      additionalProperties: false
+                    label:
+                      type: string
+                  required:
+                  - root
+                  - label
+                  type: object
+                  $defs:
+                    _RecursiveNode:
+                      properties:
+                        "n":
+                          type: integer
+                        next:
+                          default: null
+                          anyOf:
+                          - $ref: "#/$defs/_RecursiveNode"
+                          - type: "null"
+                      required:
+                      - "n"
+                      type: object
+                      additionalProperties: false
+              strict: true
+  response:
+    status: 200
+    headers:
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 3988
+        output:
+          message:
+            content:
+            - reasoningContent:
+                reasoningText:
+                  text: |
+                    Alright, let's analyze what the user is asking me to do. They want me to save a tree with a specific label and structure using the provided tool called "_save_labelled_tree".
+
+                    Looking at the tool description, I can see it requires two parameters:
+                    1. "root" - which represents the root node of the tree
+                    2. "label" - which is a string label for the tree
+
+                    The root node itself has a structure that includes:
+                    - "n" - an integer value for the node
+                    - "next" - which can be either another node or null
+
+                    The user wants me to create a tree with:
+                    - Label: "a"
+                    - Root node with n=1
+                    - The root's next node has n=2
+                    - That node's next node has n=3
+
+                    So this seems to be a linear tree structure (like a linked list) with three nodes: 1 → 2 → 3, all under the same root label "a".
+
+                    Let me think about how to structure this properly:
+
+                    The root node would be:
+                    ```json
+                    {
+                      "n": 1,
+                      "next": {
+                        "n": 2,
+                        "next": {
+                          "n": 3,
+                          "next": null
+                        }
+                      }
+                    }
+                    ```
+
+                    And the label is "a".
+
+                    So the complete structure to pass to the tool should be:
+                    ```json
+                    {
+                      "root": {
+                        "n": 1,
+                        "next": {
+                          "n": 2,
+                          "next": {
+                            "n": 3,
+                            "next": null
+                          }
+                        }
+                      },
+                      "label": "a"
+                    }
+                    ```
+
+                    Wait, I should double-check the schema in the tool description. It says that "next" can be either another "_RecursiveNode" or null, and that seems to match what I'm constructing.
+
+                    I need to make sure I'm constructing the JSON correctly according to the tool's expectations. The tool expects the parameters in a specific format, so I'll organize them accordingly.
+
+                    Yes, this looks right. I'll call the "_save_labelled_tree" tool with the properly formatted JSON structure I've created.
+            - toolUse:
+                input:
+                  root:
+                    "n": 1
+                    next:
+                      "n": 2
+                      next:
+                        "n": 3
+                        next: null
+                  label: a
+                name: _save_labelled_tree
+                toolUseId: tooluse_2h92XOxYu5r7b1HI8D2XgF
+            role: assistant
+        stopReason: tool_use
+        usage:
+          inputTokens: 352
+          outputTokens: 509
+          serverToolUsage: {}
+          totalTokens: 861
+  recorded_at: 2027-01-02T02:16:01.694127+00:00
