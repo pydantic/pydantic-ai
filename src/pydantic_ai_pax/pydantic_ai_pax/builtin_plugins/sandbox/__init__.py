@@ -1,8 +1,11 @@
 """`/workspace PROVIDER`: run a new conversation in a sandbox, local or in the cloud, holding a copy of this checkout.
 
-The sandbox gets the branch, its unpushed commits, and the uncommitted files (`seed`). Its `git` and `gh`
-act as the user's `gh` login. Where the provider's proxy can add the token to requests for GitHub, the token
-never enters the sandbox; elsewhere it is written into the sandbox. A conversation stays where its first turn ran: its history refers to files there.
+The sandbox gets the branch, its unpushed commits, and the uncommitted files (`seed`). By default its `git` and `gh`
+act as the user's `gh` login: where the provider's proxy can add the token to requests for GitHub, the token
+never enters the sandbox; elsewhere it is written into the sandbox. `/workspace github off` (the `workspace`
+plugin's `github` setting) or `--no-github` on `/workspace PROVIDER` skips GitHub access completely, sending no
+token to the sandbox or the proxy and copying the full checkout without an `origin` remote. A conversation stays
+where its first turn ran: its history refers to files there.
 
 The conversation's history records its sandbox: `/workspace` saves an exchange whose response names it
 (`ModelResponse.workspace_ref`), as every later response does. Each run is handed that reference by Pydantic
@@ -87,6 +90,7 @@ from pydantic_ai_pax.builtin_plugins.sandbox.trust_store import TRUST_ORDER, San
 from pydantic_ai_pax.commands import Command
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
 from pydantic_ai_pax.config.api_keys import load_keys
+from pydantic_ai_pax.config.plugin_requirements import apply_requirements, stored_requirements
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.gh_cli import gh_token, gh_user
 from pydantic_ai_pax.models.profiles import KEY_NAME
@@ -124,7 +128,7 @@ class SandboxCommandPart(
 
 
 class SandboxSettings(BaseModel):
-    """The `workspace` plugin's settings; `/workspace bubblewrap on|off` sets `bubblewrap`."""
+    """The `workspace` plugin's settings; `/workspace bubblewrap on|off` and `/workspace github on|off` set them."""
 
     model_config = ConfigDict(extra='forbid', frozen=True)
 
@@ -133,6 +137,13 @@ class SandboxSettings(BaseModel):
         description=(
             "Run the agent's commands and file tools in a bubblewrap wrapper around the folder Pax works in, "
             'on Linux. Best effort, not a security boundary.'
+        ),
+    )
+    github: bool = Field(
+        default=True,
+        description=(
+            'Sign new sandboxes in to GitHub with your `gh` login. Off, no token goes to the sandbox or the '
+            "provider's proxy, and the checkout is copied without an `origin` remote."
         ),
     )
 
@@ -154,8 +165,24 @@ def _owner(ref: WorkspaceRef) -> SandboxProvider | None:
 
 logger = logging.getLogger(__name__)
 
+GITHUB_FEATURE = 'sandbox-github'
+"""Feature name tagging `SandboxSettings.github` in `settings.db`, so older builds ignore it."""
+
 SANDBOX_AUTHORITY = 'pax_sandbox_authority'
 """The `metadata` key of a sandbox run's responses, holding the lowest trust of the folders the conversation ran from."""
+
+SANDBOX_GITHUB = 'pax_sandbox_github'
+"""The `metadata` key of a sandbox run's responses when GitHub access was turned off (`False`)."""
+
+
+def _github_disabled(messages: Sequence[ModelMessage]) -> bool:
+    """Whether this conversation's sandbox was started with GitHub access off, as the history recorded it."""
+    return any(
+        isinstance(message, ModelResponse)
+        and message.metadata is not None
+        and message.metadata.get(SANDBOX_GITHUB) is False
+        for message in messages
+    )
 
 
 def _is_authority(value: object) -> TypeGuard[Authority]:
@@ -300,6 +327,13 @@ class _ConversationSandbox(ConversationWorkspace[None]):
                 else ' The sandbox also has a desktop, but the `computer` tool for it works only once the user '
                 'runs /permissions full.'
             )
+        if _github_disabled(ctx.messages):
+            return (
+                f'Your shell and file tools run in a {provider.title} sandbox. {provider.working_dir} '
+                "is a copy of the user's checkout, made when this conversation started; changes there stay in the "
+                "sandbox and do not modify the user's files on their machine. GitHub access is off for this sandbox: "
+                'it has no GitHub token and no origin remote. Never run `gh auth login`.' + desktop
+            )
         return (
             f'Your shell and file tools run in a {provider.title} sandbox. {provider.working_dir} '
             "is a copy of the user's checkout, made when this conversation started; the user sees changes there "
@@ -397,6 +431,8 @@ class _ConversationSandbox(ConversationWorkspace[None]):
         }
         if (state := computer_use_state(ctx.messages)) is not None:
             metadata[COMPUTER_USE] = state
+        if _github_disabled(ctx.messages):
+            metadata[SANDBOX_GITHUB] = False
         return replace(response, metadata=metadata)
 
     def shell_line_workspace(self, messages: Sequence[ModelMessage]) -> ShellLineWorkspace | None:
@@ -493,8 +529,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     shapes_context = False
 
-    # Tagged, so a build without bubblewrap uses the default instead of failing to load `workspace`.
-    requires = {'bubblewrap': [BUBBLEWRAP_FEATURE]}
+    # Tagged, so a build without a feature uses the default instead of failing to load `workspace`.
+    requires = {'bubblewrap': [BUBBLEWRAP_FEATURE], 'github': [GITHUB_FEATURE]}
 
     def __init__(self, host: PluginHost[None], settings: SandboxSettings) -> None:
         super().__init__(host, settings)
@@ -505,8 +541,8 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             if host.settings_database is None
             else SandboxTrustStore(host.settings_database.with_name('sessions.db'))
         )
-        self._bubblewrap_on = settings.bubblewrap
-        """The saved `bubblewrap`, read again at each turn start, so a session follows `/workspace bubblewrap` in another."""
+        self._saved = settings
+        """The saved settings, read again at each turn start and before starting or toggling, so sessions stay in sync."""
         self._armed_for: str | None = None
         """The conversation whose next `/workspace PROVIDER` gets a desktop, as `/computer-use` ran before it."""
         self._minting: dict[WorkspaceRef, asyncio.Task[None]] = {}
@@ -607,7 +643,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     async def on_turn_start(self, event: TurnStart) -> None:
         del event
-        await self._refresh_bubblewrap()
+        await self._refresh_settings()
         await self._sync_conversation_trust()
         self._mint_in_background(reached_only=False)
 
@@ -647,12 +683,16 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         sandbox.trust_unknown = False
         sandbox.hold(saved)
 
-    async def _refresh_bubblewrap(self) -> None:
-        """Read the saved `bubblewrap` again, which another session may have changed."""
+    async def _refresh_settings(self) -> None:
+        """Read the saved settings again, which another session may have changed."""
         if (database := self.host.settings_database) is not None:
-            self._bubblewrap_on = await to_thread.run_sync(
-                _saved_bubblewrap, database, self.host.name, self._bubblewrap_on
-            )
+            self._saved = await to_thread.run_sync(_saved_settings, database, self.host.name, self._saved)
+
+    def _save_settings(self, **changes: bool) -> None:
+        """Persist `changes` on top of the latest refreshed settings without reloading the plugin."""
+        updated = self._saved.model_copy(update=changes)
+        self.host.save_settings(updated)
+        self._saved = updated
 
     def render(self, event: AgentStreamEvent) -> RenderableType | None:
         return render_computer_event(event)
@@ -679,7 +719,11 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 
     def bubblewrap(self) -> bool:
         """Whether `bubblewrap` is on: `/workspace bubblewrap` saves it without reloading the plugin."""
-        return self._bubblewrap_on
+        return self._saved.bubblewrap
+
+    def github(self) -> bool:
+        """Whether new sandboxes get GitHub access by default: `/workspace github on|off` saves it without reloading."""
+        return self._saved.github
 
     def _armed(self) -> bool:
         return self._armed_for == self.host.conversation.conversation_id
@@ -687,9 +731,11 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     def complete(self, args: list[str]) -> Iterable[str]:
         words = [name.split() for name in PROVIDERS]
         if len(args) <= 1:
-            return (*dict.fromkeys(first for first, *_ in words), 'bubblewrap', 'delete')
-        if args[0] == 'bubblewrap':
+            return (*dict.fromkeys(first for first, *_ in words), 'github', 'bubblewrap', 'delete')
+        if args[0] in ('bubblewrap', 'github'):
             return ('on', 'off') if len(args) == 2 else ()
+        if ' '.join(args[:-1]) in PROVIDERS:
+            return ('--no-github', '--github')
         # The second word of a provider such as `local smol`.
         return [second for first, *rest in words for second in rest if first == args[0]] if len(args) == 2 else ()
 
@@ -699,21 +745,31 @@ class SandboxPlugin(Plugin[SandboxSettings]):
                 return self._where()
             case ['delete']:
                 return await self._delete()
+            case ['github']:
+                return await self._github_status()
+            case ['github', 'on']:
+                return await self._set_github(on=True)
+            case ['github', 'off']:
+                return await self._set_github(on=False)
             case ['bubblewrap'] | ['bubblewrap', 'on']:
                 return await self._bubblewrap(on=True)
             case ['bubblewrap', 'off']:
                 return await self._bubblewrap(on=False)
             case ['local']:
                 return await to_thread.run_sync(partial(_local_choice, desktop=self._armed()))
-            case [*words] if (name := ' '.join(words)) in PROVIDERS:
-                return await self._start(PROVIDERS[name])
+            case _ if (launch := _parse_launch(args)) is not None:
+                provider, github_enabled = launch
+                return await self._start(provider, github_enabled=github_enabled)
             case [first, *_] if _is_directory(first):
                 # `/workspace DIRECTORY` switched directories under `pax --web` before it was `/cd`.
                 raise ValueError(
                     'Under pax --web, /workspace DIRECTORY is now /cd DIRECTORY; /workspace runs a conversation in a sandbox.'
                 )
             case _:
-                raise ValueError(f'Usage: /workspace [{" | ".join(PROVIDERS)} | bubblewrap [on | off] | delete]')
+                raise ValueError(
+                    f'Usage: /workspace [({" | ".join(PROVIDERS)}) [--no-github | --github] | '
+                    'github [on | off] | bubblewrap [on | off] | delete]'
+                )
 
     async def _toggle_computer_use(self) -> str:
         on = self._armed() if self.current() is None else self._on()
@@ -723,29 +779,31 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         sandbox = self.current()
         if sandbox is None:
             offer = ' or '.join(f'/workspace {name}' for name in PROVIDERS)
-            where = f'This conversation runs on this machine. {offer} moves a new conversation into a sandbox.'
+            parts = [f'This conversation runs on this machine. {offer} moves a new conversation into a sandbox.']
             if self.bubblewrap():
-                return f'{where} Its commands run in a bubblewrap wrapper around this folder; {BUBBLEWRAP_OFF}'
-            return where
+                parts.append(f'Its commands run in a bubblewrap wrapper around this folder; {BUBBLEWRAP_OFF}')
+            if not self.github():
+                parts.append('New sandboxes start without GitHub access; /workspace github on turns it on.')
+            return ' '.join(parts)
         if sandbox.deleted:
             return f'This conversation ran in {sandbox.provider.title} sandbox {sandbox.ref.id}, now deleted. Run /new.'
         computer_use = ' with computer use on' if self._on() else ''
+        github = ', without GitHub access' if _github_disabled(self.host.conversation.messages) else ''
         return (
-            f'This conversation runs in {sandbox.provider.title} sandbox {sandbox.ref.id}{computer_use}, '
+            f'This conversation runs in {sandbox.provider.title} sandbox {sandbox.ref.id}{computer_use}{github}, '
             f'in {sandbox.provider.working_dir}. /workspace delete deletes it.'
         )
 
     async def _bubblewrap(self, *, on: bool) -> str:
         """Save `bubblewrap` without reloading, so open sandboxes and an armed `/computer-use` stay; the next turn follows it."""
-        await self._refresh_bubblewrap()
+        await self._refresh_settings()
         if on == self.bubblewrap():
             return f'Bubblewrap is already {"on" if on else "off"}.'
         if on and (missing := await to_thread.run_sync(bubblewrap_missing)) is not None:
             raise ValueError(missing)
         if self.host.plugins is None:
             raise ValueError('/workspace bubblewrap needs a Pax session.')
-        self.host.save_settings(self.current_settings().model_copy(update={'bubblewrap': on}))
-        self._bubblewrap_on = on
+        self._save_settings(bubblewrap=on)
         if not on:
             return "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         return (
@@ -753,6 +811,36 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             'around the folder of each conversation on this machine. They can write only inside that folder and '
             "share this machine's network. It is best effort, not a security boundary: they still run as you, "
             'and can read your files. ! lines run in it too. ' + BUBBLEWRAP_OFF
+        )
+
+    async def _github_status(self) -> str:
+        await self._refresh_settings()
+        if self.github():
+            return (
+                'GitHub access in new sandboxes is on: new sandboxes get your gh login. '
+                '/workspace github off turns it off.'
+            )
+        return (
+            'GitHub access in new sandboxes is off: new sandboxes get no token and no origin remote. '
+            '/workspace github on turns it on.'
+        )
+
+    async def _set_github(self, *, on: bool) -> str:
+        """Save `github` without reloading, so open sandboxes and an armed `/computer-use` stay."""
+        await self._refresh_settings()
+        if on == self.github():
+            return f'GitHub access in new sandboxes is already {"on" if on else "off"}.'
+        if self.host.plugins is None:
+            raise ValueError('/workspace github needs a Pax session.')
+        self._save_settings(github=on)
+        if on:
+            return (
+                'GitHub access in new sandboxes is on: new sandboxes get your gh login. '
+                'Pass --no-github to skip it for one sandbox, or /workspace github off to turn it off.'
+            )
+        return (
+            'GitHub access in new sandboxes is off: new sandboxes get no token and no origin remote. '
+            'Pass --github to enable it for one sandbox, or /workspace github on to turn it on.'
         )
 
     async def _computer_use(self, *, on: bool) -> str:
@@ -798,6 +886,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         metadata = {
             COMPUTER_USE: on,
             SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority(), *_recorded_authority(messages)),
+            **({SANDBOX_GITHUB: False} if _github_disabled(messages) else {}),
         }
         response = ModelResponse(parts=[], workspace_ref=sandbox.ref, metadata=metadata)
         await self.host.conversation.commit_messages([*messages, ModelRequest(parts=[request]), response])
@@ -805,7 +894,7 @@ class SandboxPlugin(Plugin[SandboxSettings]):
     def _progress(self, text: str) -> None:
         self.host.console.print(text, style=theme.color(theme.MUTED), markup=False)
 
-    async def _start(self, provider: SandboxProvider) -> str:
+    async def _start(self, provider: SandboxProvider, *, github_enabled: bool | None = None) -> str:
         current = self.current()
         if current is not None:
             if current.provider is provider:
@@ -822,7 +911,9 @@ class SandboxPlugin(Plugin[SandboxSettings]):
         desktop = self._armed()
         if (missing := await to_thread.run_sync(partial(provider.missing, desktop=desktop))) is not None:
             raise ValueError(missing)
-        github = await to_thread.run_sync(_github)
+        await self._refresh_settings()
+        use_github = self._saved.github if github_enabled is None else github_enabled
+        github = await to_thread.run_sync(_github) if use_github else None
         checkout = await to_thread.run_sync(snapshot, self.host.directory)
         # A command runs with the editor and status row put away, so these lines are all the user sees meanwhile.
         self._progress(f'Starting the sandbox in {provider.title}...')
@@ -834,10 +925,12 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             # typed, so `/rewind` cannot cut the history back to before it. The response only names the sandbox:
             # it is empty, so providers send nothing for it, and the run's instructions say where the tools run.
             # It records the trust of the folder the sandbox copies, which is saved before anything can resume it.
-            request = SandboxCommandPart(content=f'/workspace {provider.name}', source=UserSource())
+            flag = '' if github_enabled is None else (' --github' if github_enabled else ' --no-github')
+            request = SandboxCommandPart(content=f'/workspace {provider.name}{flag}', source=UserSource())
             metadata = {
                 SANDBOX_AUTHORITY: sandbox.hold(run_folder_authority()),
                 **({COMPUTER_USE: True} if desktop else {}),
+                **({} if use_github else {SANDBOX_GITHUB: False}),
             }
             response = ModelResponse(parts=[], workspace_ref=ref, metadata=metadata)
             await conversation.commit_messages([ModelRequest(parts=[request]), response])
@@ -860,7 +953,16 @@ class SandboxPlugin(Plugin[SandboxSettings]):
             raise
         self._armed_for = None
         self._mint_in_background()
-        return _started(provider, ref, checkout, github=github, desktop=desktop, needs_full=self._needs_full())
+        return _started(
+            provider,
+            ref,
+            checkout,
+            github=github,
+            github_disabled=not use_github,
+            github_flag=github_enabled is True and not self._saved.github,
+            desktop=desktop,
+            needs_full=self._needs_full(),
+        )
 
     async def _delete(self) -> str:
         sandbox = self.current()
@@ -895,16 +997,33 @@ class SandboxPlugin(Plugin[SandboxSettings]):
 BUBBLEWRAP_OFF = '/workspace bubblewrap off turns it off.'
 
 
+def _parse_launch(args: list[str]) -> tuple[SandboxProvider, bool | None] | None:
+    """Parse `PROVIDER [--no-github | --github]`; `None` if not a launch."""
+    github: bool | None = None
+    if args[-1] in ('--github', '--no-github'):
+        github = args[-1] == '--github'
+        words = args[:-1]
+    else:
+        words = args
+    provider = PROVIDERS.get(' '.join(words))
+    return None if provider is None else (provider, github)
+
+
 def _is_directory(word: str) -> bool:
     """Whether `word` reads as a directory, as `/cd` takes it, not a provider: absolute, `~`, or a drive."""
     return word.startswith(('/', '\\', '~')) or word[1:2] == ':'
 
 
-def _saved_bubblewrap(database: Path, name: str, current: bool) -> bool:
-    """The saved `bubblewrap`, validated as at load; `current` while the saved settings are invalid."""
-    saved = next((plugin for plugin in SettingsStore(database).plugins() if plugin.id == name), None)
+def _saved_settings(database: Path, name: str, current: SandboxSettings) -> SandboxSettings:
+    """The saved settings, validated as at load; `current` when no row is stored or the saved settings are invalid."""
+    store = SettingsStore(database)
+    saved = next((plugin for plugin in store.plugins() if plugin.id == name), None)
+    if saved is None:
+        return current
+    requirements = stored_requirements(store.plugin_requirements(name), saved.settings)
+    applied = apply_requirements(saved.settings, requirements, defaults={}).settings
     try:
-        return saved is not None and SandboxSettings.model_validate(saved.settings).bubblewrap
+        return SandboxSettings.model_validate(applied)
     except ValidationError:
         return current
 
@@ -977,6 +1096,8 @@ def _started(
     checkout: Snapshot,
     *,
     github: GitHubCredential | None,
+    github_disabled: bool,
+    github_flag: bool,
     desktop: bool,
     needs_full: str,
 ) -> str:
@@ -989,10 +1110,18 @@ def _started(
     lines = [f'This conversation now runs in {provider.title} sandbox {ref.id}. {provider.working_dir} holds {holds}.']
     if desktop:
         lines.append('Computer use is on: the model can see and control its desktop.' + needs_full)
+    if github_disabled:
+        lines.append(
+            'GitHub access is off for this sandbox: no token was sent, and the copy has no origin remote. '
+            f'To start one with GitHub access, run /workspace delete, /new, and /workspace {provider.name} --github.'
+        )
+        lines.append('Your files here stay as they are. ! commands run in the sandbox too.')
+        return '\n'.join(lines)
     if github is None:
+        rerun = f'/workspace {provider.name} --github' if github_flag else f'/workspace {provider.name}'
         lines.append(
             'gh has no GitHub login here, so the sandbox cannot push or reach private repositories. '
-            f'Run /workspace delete and gh auth login, then /new and /workspace {provider.name} again.'
+            f'Run /workspace delete and gh auth login, then /new and {rerun} again.'
         )
     else:
         lines.append(

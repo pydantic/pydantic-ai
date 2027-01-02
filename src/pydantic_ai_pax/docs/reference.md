@@ -61,7 +61,7 @@ everything it does, in detail. For an overview with screenshots, start with the
 | `/diffs [all\|uncommitted\|since-review]` | Browse Git diffs with persistent review checkpoints (`Ctrl+A`) and line-anchored notes (`Ctrl+N`) that go into the prompt draft |
 | `/timers [cancel <id\|all>]` | List or cancel scheduled wake-up timers for the current conversation (cancelled automatically on `/clear`, `/new`, `/resume`, or conversation delete) |
 | `/commit [MESSAGE]` | Commit every change in the session's directory; the model drafts the message when none is given |
-| `/workspace [local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|agent37\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
+| `/workspace [(local smol\|local boxlite\|e2b\|boxd\|daytona\|opensandbox\|modal\|render\|sprites\|kubernetes\|agent37) [--no-github\|--github]\|github [on\|off]\|bubblewrap [on\|off]\|delete]` | Start a new conversation in a sandbox: `local smol` (SmolVM) and `local boxlite` (BoxLite) run a VM on this machine, the others are cloud sandboxes; `/workspace local` asks which engine, and no argument says where this one runs. Pass `--no-github` to skip GitHub access for one sandbox (or `--github` when `/workspace github off` disabled it by default). See [Sandboxes](#sandboxes-workspace). `bubblewrap` instead wraps every conversation's commands in bubblewrap on Linux, in place; see [Bubblewrap](#bubblewrap-workspace-bubblewrap) |
 | `/sandbox ...` | Deprecated alias of `/workspace` |
 | `/cd [DIR]` | Under `pax --web`, start a new session in DIR, an absolute path; bare, show where this one works |
 | `/computer-use [on\|off]` | Let the model see and control the sandbox's desktop. See [Computer use](#computer-use-computer-use) |
@@ -4835,12 +4835,19 @@ A sandbox stays until you run `/workspace delete`, even when you leave its conve
 while copying the checkout in, the conversation keeps its half-copied sandbox; `/workspace delete` deletes
 it. A fork or copy of the conversation uses the same sandbox, and stops working once it is deleted.
 
-`git` and `gh` in the sandbox act as your `gh` login, so the agent can push and open pull requests.
+By default, `git` and `gh` in the sandbox act as your `gh` login, so the agent can push and open pull requests.
 Each sandbox gets the token `gh` has when you run `/workspace`, and loses it when the sandbox is deleted.
 The copy downloads older versions of files from GitHub when a command first reads them, so `git log -p`,
 `git blame`, `git diff` against an older commit, or checking out another branch also need that token, and
-fail once it stops working. Without a `gh` login, the sandbox has no GitHub access, and its copy has no
-`origin` remote; it gets the whole history from this machine instead, and needs nothing from GitHub.
+fail once it stops working. Without a `gh` login, or with GitHub access turned off, the sandbox has no GitHub
+access, no token goes to the sandbox or the provider's proxy, and its copy has no `origin` remote; it gets the
+whole history from this machine instead, and needs nothing from GitHub.
+
+To start one sandbox without GitHub access, pass `--no-github` (for example `/workspace local smol --no-github`).
+To turn GitHub access off for all new sandboxes, run `/workspace github off` (the `workspace` plugin's `github`
+setting, saved for every session on this machine; a Pax build that predates it ignores it). `/workspace github`
+shows the current setting, `/workspace github on` turns it back on, and `/workspace PROVIDER --github` enables
+GitHub access for a single launch while the setting is off.
 
 | Provider | Install extra | Keys | Where your GitHub token is | Who can read it |
 |---|---|---|---|---|
@@ -4875,8 +4882,8 @@ agent must not have your token.
 sidecar until the sandbox is deleted; if the sidecar restarts, the token is gone and `git` and `gh` there are signed
 out. OpenSandbox's proxy is meant for sandboxes that reach only the hosts it allows, so a sandbox made with
 a `gh` login reaches only `github.com`, `api.github.com`, and `uploads.github.com`: it can't install
-packages or download release assets, archives, or Git LFS files. One made without a `gh` login keeps
-your server's network policy.
+packages or download release assets, archives, or Git LFS files. One made without GitHub access (no `gh`
+login, `--no-github`, or `/workspace github off`) keeps your server's network policy.
 Whether a server started in the sandbox can be reached from outside is also up to your server:
 `/workspace` does not turn on OpenSandbox's Secure Access, which needs a Kubernetes ingress gateway and
 which Docker deployments reject, so on a server whose ingress is reachable, anything listening in the

@@ -866,9 +866,12 @@ async def test_the_command_saves_the_setting_for_every_conversation(
         assert loaded_plugin(plugins) is plugin
         assert plugin.bubblewrap() is True
         assert plugin.sandbox(open_sandbox.ref) is open_sandbox
-        assert store.plugins()[0].settings == {'bubblewrap': True}
+        assert store.plugins()[0].settings == {'bubblewrap': True, 'github': True}
         # Tagged, so a build without the feature ignores it rather than failing to load `sandbox`.
-        assert store.plugin_requirements('sandbox') == {'bubblewrap': ['sandbox-bubblewrap']}
+        assert store.plugin_requirements('sandbox') == {
+            'bubblewrap': ['sandbox-bubblewrap'],
+            'github': ['sandbox-github'],
+        }
         assert [segment() for segment in loaded_entry(plugins).status_segments] == ['computer-use', '']
         await commands.execute_async('/computer-use off')
         assert [segment() for segment in loaded_entry(plugins).status_segments] == ['bubblewrap', '']
@@ -884,7 +887,7 @@ async def test_the_command_saves_the_setting_for_every_conversation(
             "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         )
         assert plugin.bubblewrap() is False
-        assert store.plugins()[0].settings == {'bubblewrap': False}
+        assert store.plugins()[0].settings == {'bubblewrap': False, 'github': True}
         assert await commands.execute_async('/workspace bubblewrap off') == 'Bubblewrap is already off.'
     finally:
         await plugins.close('exit')
@@ -921,7 +924,7 @@ async def test_a_stale_session_still_saves_off(folder: Path, tmp_path: Path, mon
         assert await other.execute_async('/workspace bubblewrap off') == (
             "Bubblewrap is off: from the next turn, the agent's commands run on this machine as you."
         )
-        assert store.plugins()[0].settings == {'bubblewrap': False}
+        assert store.plugins()[0].settings == {'bubblewrap': False, 'github': True}
     finally:
         await plugins.close('exit')
         await others.close('exit')
