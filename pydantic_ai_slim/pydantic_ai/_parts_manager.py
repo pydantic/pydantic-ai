@@ -154,6 +154,21 @@ class ModelResponsePartsManager:
     """A list of parts (text or tool calls) that make up the current state of the model's response."""
     _vendor_id_to_part_index: dict[VendorId, int] = field(default_factory=dict[VendorId, int], init=False)
     """Maps a vendor's "part" ID (if provided) to the index in `_parts` where that part resides."""
+    _tool_call_id_to_part_index: dict[str, int] = field(
+        default_factory=dict[str, int], init=False, repr=False, compare=False
+    )
+    """Maps a tool call's ID to the index of the first part that carried it, for deltas on an unmapped vendor ID."""
+    _ambiguous_tool_call_ids: set[str] = field(default_factory=set[str], init=False, repr=False, compare=False)
+    """Tool call IDs more than one part has carried, which the `tool_call_id` fallback never resolves."""
+    _fallback_aliases: dict[VendorId, tuple[int, str]] = field(
+        default_factory=dict[VendorId, tuple[int, str]], init=False, repr=False, compare=False
+    )
+    """Vendor IDs the `tool_call_id` fallback resolved, with the part index and the ID they were resolved by.
+
+    Kept apart from `_vendor_id_to_part_index` so `handle_tool_call_part` and `handle_part` never replace a part
+    through one, and checked on every use, so an alias whose part was replaced or that a delta for another call
+    arrives on is dropped rather than followed.
+    """
     _string_buffers: dict[int, list[str]] = field(
         default_factory=dict[int, list[str]], init=False, repr=False, compare=False
     )
@@ -661,8 +676,12 @@ class ModelResponsePartsManager:
                     ToolCallPart, NativeToolCallPart, ToolCallPartDelta
                 )
         else:
-            # vendor_part_id is provided, so look up the corresponding part or delta
-            part_index = self._vendor_id_to_part_index.get(vendor_part_id)
+            # vendor_part_id is provided, so look up the corresponding part or delta. An args delta can
+            # arrive under an index the manager never saw (a second choice entry, or a provider that
+            # re-indexes a call mid-stream), so fall back to the `tool_call_id` the delta carries.
+            # Without the fallback the args would land on an orphan `ToolCallPartDelta` that
+            # `get_parts()` excludes, and the call would silently keep empty args.
+            part_index = self._part_index_for_delta(vendor_part_id, tool_name, tool_call_id)
             if part_index is not None:
                 existing_part = self._parts[part_index]
                 if not isinstance(existing_part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart):
@@ -710,7 +729,9 @@ class ModelResponsePartsManager:
                     del buffer[buffer_length:]
                     self._string_buffers[part_index] = buffer
                 raise
+            self._unindex_tool_call_id(part_index, existing_part)
             self._parts[part_index] = updated_part
+            self._index_tool_call_id(part_index, updated_part)
             if isinstance(updated_part, ToolCallPart | NativeToolCallPart):
                 if isinstance(existing_part, ToolCallPartDelta):
                     # We just upgraded a delta to a full part, so emit a PartStartEvent
@@ -851,6 +872,57 @@ class ModelResponsePartsManager:
             self._vendor_id_to_part_index[vendor_part_id] = new_part_index
         return PartStartEvent(index=new_part_index, part=part)
 
+    def _part_index_for_delta(
+        self, vendor_part_id: VendorId, tool_name: str | None, tool_call_id: str | None
+    ) -> int | None:
+        """Find the part a delta belongs to, by vendor index and then, for a nameless delta, by `tool_call_id`.
+
+        A delta that names a tool starts a new call, so it never falls back. A part found by `tool_call_id` is
+        aliased to `vendor_part_id` too: after a call's first chunk, Chat Completions sends its args under the
+        `index` alone, without the ID, so later chunks on that index can only be matched by it.
+        """
+        part_index = self._vendor_id_to_part_index.get(vendor_part_id)
+        if part_index is not None or tool_name is not None:
+            return part_index
+        part_index = self._fallback_alias(vendor_part_id, tool_call_id)
+        if part_index is None and tool_call_id is not None and tool_call_id not in self._ambiguous_tool_call_ids:
+            part_index = self._tool_call_id_to_part_index.get(tool_call_id)
+            if part_index is not None:
+                self._fallback_aliases[vendor_part_id] = (part_index, tool_call_id)
+        return part_index
+
+    def _fallback_alias(self, vendor_part_id: VendorId, tool_call_id: str | None) -> int | None:
+        """The part a fallback alias points at, if it still holds the call it was resolved by and the delta is for it."""
+        alias = self._fallback_aliases.get(vendor_part_id)
+        if alias is None:
+            return None
+        part_index, alias_id = alias
+        part = self._parts[part_index]
+        if (
+            isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart)
+            and part.tool_call_id == alias_id
+            and alias_id not in self._ambiguous_tool_call_ids
+            and tool_call_id in (None, alias_id)
+        ):
+            return part_index
+        del self._fallback_aliases[vendor_part_id]
+        return None
+
+    def _index_tool_call_id(self, part_index: int, part: ManagedPart) -> None:
+        """Record the part's `tool_call_id`, if it's a tool call that has one not seen before."""
+        if isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart) and part.tool_call_id:
+            if self._tool_call_id_to_part_index.setdefault(part.tool_call_id, part_index) != part_index:
+                self._ambiguous_tool_call_ids.add(part.tool_call_id)
+
+    def _unindex_tool_call_id(self, part_index: int, part: ManagedPart) -> None:
+        """Forget the `tool_call_id` of *part*, the part at *part_index* that is about to be replaced."""
+        if (
+            isinstance(part, ToolCallPartDelta | ToolCallPart | NativeToolCallPart)
+            and part.tool_call_id
+            and self._tool_call_id_to_part_index.get(part.tool_call_id) == part_index
+        ):
+            del self._tool_call_id_to_part_index[part.tool_call_id]
+
     def _stop_tracking_vendor_id(self, vendor_part_id: VendorId | None) -> None:
         """Stop tracking a vendor_part_id (no-op if None or not tracked)."""
         if vendor_part_id is not None:  # pragma: no branch
@@ -860,6 +932,7 @@ class ModelResponsePartsManager:
         """Append a part, optionally track vendor_part_id, return new index."""
         new_index = len(self._parts)
         self._parts.append(part)
+        self._index_tool_call_id(new_index, part)
         if vendor_part_id is not None:
             self._vendor_id_to_part_index[vendor_part_id] = new_index
         return new_index
@@ -1021,7 +1094,9 @@ class ModelResponsePartsManager:
     def _replace_part(self, part_index: int, part: ManagedPart) -> None:
         """Fully replace a part and discard any buffered deltas."""
         self._string_buffers.pop(part_index, None)
+        self._unindex_tool_call_id(part_index, self._parts[part_index])
         self._parts[part_index] = part
+        self._index_tool_call_id(part_index, part)
 
     def _latest_part_if_of_type(self, *part_types: type[PartT]) -> tuple[PartT, int] | None:
         """Get the latest part and its index if it's an instance of the given type(s)."""
