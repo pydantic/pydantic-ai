@@ -1,5 +1,5 @@
 ---
-description: "Control how many Pydantic Evals cases run in parallel with max_concurrency, to balance evaluation throughput against provider rate limits and resource use."
+description: "Control how many Pydantic Evals cases run at the same time with max_concurrency."
 ---
 
 # Concurrency & Performance
@@ -36,23 +36,25 @@ report = dataset.evaluate_sync(my_task, max_concurrency=1)
 
 ### Rate Limiting
 
-Many APIs have rate limits that restrict concurrent requests:
+`max_concurrency` limits how many cases can run at once. Cases can start as soon as a slot becomes available, so the cap does not enforce a requests-per-second limit.
+
+Suppose each case makes one request that takes 100 ms. With `max_concurrency=10`, a dataset of 20 cases can start all 20 requests within one second, exceeding a limit of 10 requests per second. This example simulates that workload:
 
 ```python
+import asyncio
+
 from pydantic_evals import Case, Dataset
 
 
-async def my_llm_task(inputs: str) -> str:
-    return f'LLM Result: {inputs}'
+async def task(inputs: str) -> str:
+    await asyncio.sleep(0.1)  # Simulate one request per case
+    return f'Result: {inputs}'
 
 
-dataset = Dataset(name='rate_limit_demo', cases=[Case(inputs='test1')])
+dataset = Dataset(name='request_rate_demo', cases=[Case(inputs=f'test{i}') for i in range(20)])
 
-# If your API allows 10 requests/second
-report = dataset.evaluate_sync(
-    my_llm_task,
-    max_concurrency=10,
-)
+# Run up to 10 cases at a time
+report = dataset.evaluate_sync(task, max_concurrency=10)
 ```
 
 ### Resource Constraints
@@ -174,10 +176,7 @@ report = dataset.evaluate_sync(
 )
 ```
 
-If your evaluators are expensive (e.g., [`LLMJudge`][pydantic_evals.evaluators.LLMJudge]), limiting concurrency helps manage:
-- API rate limits
-- Cost (fewer concurrent API calls)
-- Memory usage
+Limiting concurrent cases can reduce peak resource use. A single case can make multiple requests through its task and evaluators such as [`LLMJudge`][pydantic_evals.evaluators.LLMJudge].
 
 ## Async vs Sync
 
@@ -251,26 +250,9 @@ print(f'Effective concurrency: ~{num_cases * avg_duration / duration:.1f}')
 
 ## Handling Rate Limits
 
-If you hit rate limits, the evaluation will fail. Use retry strategies:
+For quotas such as requests per second or per minute, use a time-based rate limiter shared by all calls that count toward the same quota, including evaluator calls.
 
-```python
-from pydantic_evals import Case, Dataset
-
-
-def task(inputs: str) -> str:
-    return f'Result: {inputs}'
-
-
-dataset = Dataset(name='rate_limit_handling', cases=[Case(inputs='test1')])
-
-# Reduce concurrency to avoid rate limits
-report = dataset.evaluate_sync(
-    task,
-    max_concurrency=5,  # Stay under rate limit
-)
-```
-
-See [Retry Strategies](retry-strategies.md) for handling transient failures.
+See [Retry Strategies](retry-strategies.md) for handling transient failures, including rate-limit errors.
 
 ## Next Steps
 

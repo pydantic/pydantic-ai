@@ -535,7 +535,11 @@ retry_config = {
 
 ### "Hitting rate limits despite retries"
 
-Increase delays or use `max_concurrency`:
+If your provider limits requests per second or per minute, use a time-based rate limiter. Share it across all requests that count toward the same quota, including retries and evaluator calls.
+
+Use [`max_concurrency`](concurrency.md#rate-limiting) to limit how many cases run at once. A new case can start as soon as another finishes, so this setting cannot enforce a request rate.
+
+If the provider still returns rate-limit errors, increase the delay between retries to give the quota time to reset.
 
 ```python
 from tenacity import stop_after_attempt, wait_exponential
@@ -557,12 +561,7 @@ retry_config: RetryConfig = {
     'reraise': True,
 }
 
-# Also reduce concurrency
-report = dataset.evaluate_sync(
-    task=task,
-    retry_task=retry_config,
-    max_concurrency=2,  # Only 2 concurrent tasks
-)
+report = dataset.evaluate_sync(task, retry_task=retry_config)
 ```
 
 ## Next Steps
