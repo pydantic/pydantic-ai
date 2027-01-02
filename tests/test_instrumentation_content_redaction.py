@@ -538,7 +538,7 @@ class _MasksFieldDataclass:
 
 class _MasksInList(BaseModel):
     data: object = int
-    tokens: list[Annotated[str, PlainSerializer(lambda value: '***')]] = ['nested']
+    tokens: list[Annotated[str, PlainSerializer(lambda value: '***')]] = ['SENTINEL-nested']
 
 
 def _recorded_attribute(exporter: InMemorySpanExporter, name: str) -> object:

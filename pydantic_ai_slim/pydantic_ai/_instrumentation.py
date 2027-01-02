@@ -569,9 +569,10 @@ def serialize_unserializable(value: object) -> str:
     """The text recorded for a value that can't be dumped as JSON: its `str()`, or only its type.
 
     `str(value)` prints a model's stored values, whatever its own dump leaves out or rewrites, so a value holding a
-    Pydantic model or Pydantic dataclass with an excluded field or a custom serializer is recorded as its type. Those
-    that Pydantic AI declares only shape the wire format, so they don't count. The value is never dumped again: a dump
-    can drain iterators and run serializers.
+    Pydantic model or Pydantic dataclass with an excluded field or a custom serializer is recorded as its type. The
+    fields and serializer methods that Pydantic AI's own classes declare only shape the wire format, so they don't
+    count; a field your class declares with one of Pydantic AI's serializing type aliases does. The value is never
+    dumped again: a dump can drain iterators and run serializers.
 
     Serializers are found on `@field_serializer` and `@model_serializer` methods, and on `PlainSerializer` or
     `WrapSerializer` in a field's own `Annotated` metadata. One nested deeper in an annotation, such as
