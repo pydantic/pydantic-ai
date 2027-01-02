@@ -1144,3 +1144,35 @@ async def test_next_raises_node_stop_async_iteration(node: RaisingNode):
         with pytest.raises(RuntimeError, match='async generator raised StopAsyncIteration') as again:
             await run.next()
         assert again.value.__cause__ is error
+
+
+async def test_async_for_raises_runtime_error_on_reducer_stop_async_iteration():
+    """A join reducer runs inside the run's async generator, where Python itself converts `StopAsyncIteration`.
+
+    Not a VCR test: the graph makes no provider requests.
+    """
+    error = StopAsyncIteration('from a reducer')
+
+    def reduce(current: int, inputs: int) -> int:
+        raise error
+
+    g = GraphBuilder(output_type=int)
+
+    @g.step
+    async def first(ctx: StepContext[None, None, None]) -> int:
+        return 1
+
+    total = g.join(reduce, initial=0)
+    g.add(
+        g.edge_from(g.start_node).to(first),
+        g.edge_from(first).to(total),
+        g.edge_from(total).to(g.end_node),
+    )
+
+    async with g.build().iter() as run:
+        with pytest.raises(RuntimeError, match='async generator raised StopAsyncIteration') as exc_info:
+            async for _ in run:
+                pass
+
+    assert type(exc_info.value) is RuntimeError
+    assert exc_info.value.__cause__ is error
