@@ -514,6 +514,28 @@ It bounds the expansion, and with it the recursion of `_key_allowed`, which runs
 a cyclic `$ref` never does. Kept small because every combination is as long as the schema has groups."""
 _KeyAlternatives = list[list[dict[str, Any]]]
 
+_UNDECLARED_REQUIRED_KEY_KEYWORDS = frozenset(
+    {
+        'type',
+        'properties',
+        'required',
+        'additionalProperties',
+        'title',
+        'description',
+        '$defs',
+        '$schema',
+        '$comment',
+        'examples',
+        'default',
+        'deprecated',
+        'readOnly',
+        'writeOnly',
+    }
+)
+"""The keywords an object schema may have for `TestModel` to generate `required` keys `properties` doesn't declare.
+
+Any other keyword can rule such a key out, or change what a `$ref` points at."""
+
 
 class _StepBudgetExceeded(Exception):
     """Generation used more steps than the budget allows."""
@@ -858,13 +880,12 @@ class _JsonSchemaTestData:
             data[key] = generated
 
         addition_props = schema.get('additionalProperties')
-        # Values under `patternProperties` may not be the ones `additionalProperties` describes.
-        has_patterns = bool(schema.get('patternProperties'))
         has_undeclared = False
-        if not self._choices and addition_props is not False and not has_patterns:
+        if not self._choices and addition_props is not False and schema.keys() <= _UNDECLARED_REQUIRED_KEY_KEYWORDS:
             has_undeclared = self._add_undeclared_required(data, required_keys, properties, addition_props)
 
-        with self._choice(has_patterns):
+        # Values under `patternProperties` may not be the ones `additionalProperties` describes.
+        with self._choice(bool(schema.get('patternProperties'))):
             max_properties = self._finite_bound(schema, 'maxProperties')
             # An undeclared required key already is an additional property, so no synthetic one joins it.
             if addition_props and not has_undeclared and (max_properties is None or max_properties > len(data)):
@@ -913,7 +934,9 @@ class _JsonSchemaTestData:
             add_prop_key = 'additionalProperty'
             while add_prop_key in data:
                 add_prop_key += '_'
-            generated = self._gen_any(addition_props)
+            # Under the name of a declared property, that property's schema applies to the value instead.
+            with self._choice(add_prop_key in properties):
+                generated = self._gen_any(addition_props)
             if generated is not _RECURSIVE_REF:
                 data[add_prop_key] = generated
         else:

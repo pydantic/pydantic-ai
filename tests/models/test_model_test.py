@@ -2719,6 +2719,55 @@ def test_test_model_container_rival_leaves_out_undeclared_required_key(rival: Js
     assert _JsonSchemaTestData(schema).generate() == {}
 
 
+_EMPTY_OBJECT: dict[str, object] = {}
+
+
+@pytest.mark.parametrize(
+    ('schema', 'expected'),
+    [
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'additionalProperty': {'type': 'object', 'maxProperties': 0}},
+                'additionalProperties': {'type': 'object', 'required': ['x']},
+            },
+            [{'additionalProperty': _EMPTY_OBJECT}] * 3,
+            id='declared-additional-property-name',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'required': ['additionalProperty_1'],
+                'minProperties': 2,
+                'additionalProperties': {'type': 'integer'},
+                'dependentRequired': {'additionalProperty_1': ['additionalProperty']},
+            },
+            [{'additionalProperty': seed, 'additionalProperty_1': seed} for seed in range(3)],
+            id='min-properties-with-dependent-required',
+        ),
+        pytest.param(
+            {
+                '$defs': {'Value': {'$anchor': 'value', 'type': 'integer'}},
+                'type': 'object',
+                'required': ['x'],
+                'maxProperties': 0,
+                'additionalProperties': {'$ref': '#value'},
+            },
+            [_EMPTY_OBJECT] * 3,
+            id='max-properties-with-anchor-ref',
+        ),
+    ],
+)
+def test_test_model_other_keywords_leave_out_undeclared_required_key(
+    schema: JsonSchema, expected: list[dict[str, object]]
+):
+    """An object with another keyword, or a declared property under the synthetic name, gets no undeclared key.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    assert [_JsonSchemaTestData(schema, seed).generate() for seed in range(3)] == expected
+
+
 def test_test_model_pattern_properties_leave_out_undeclared_required_key():
     """With `patternProperties`, an undeclared required key stays absent, also in the additional values.
 
