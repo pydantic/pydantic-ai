@@ -633,7 +633,8 @@ store=InMemorySpendStore(), price=None, on_unpriced='zero', tools=(), ...)`.
   given as a callable); `await limits.exhausted(scope=...)` for an admission decision (raises if a
   scoped, run-windowed, or callable-ceiling budget cannot be resolved; `status` leaves them out of
   its list).
-- Per-response events: subscribe to `SpendRecordedEvent` with `@agent.on_event(...)`.
+- Per-response events: subscribe to `SpendRecordedEvent` with `@agent.on_event(...)`. It carries `model`,
+  `provider_name`, `usage`, `usd`, `priced`, `failed_attempt` and `budgets`.
 - `tools=['get_spend']` adds a `get_spend` tool for the model.
 - `price=lambda response: Decimal(...) | None` prices models genai-prices does not know.
 
