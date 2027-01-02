@@ -127,7 +127,11 @@ def _coder_repo(directory: Path) -> list[AbstractCapability[None]]:
 
 
 def _repo_context(directory: Path) -> list[AbstractCapability[None]]:
-    """`RepoContext` over a repo with an `AGENTS.md`, with a file system to read it through."""
+    """`RepoContext` over a repo with an `AGENTS.md`, with a file system to read it through.
+
+    Its `.git` ends the walk up for the repo root, as for `_coder_repo`.
+    """
+    (directory / '.git').mkdir()
     (directory / 'AGENTS.md').write_text('Keep answers short.\n')
     return [RepoContext(), FileSystem(), LocalWorkspace(directory)]
 
