@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias, TypeVar
 
 from pydantic_ai._capability_parts import check_operator_text
 from pydantic_ai._utils import replace_no_init
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, CapabilityState, DurableTraits
+from pydantic_ai.durable_exec._patches import replay_patched
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     InstructionCapabilityPart,
@@ -54,6 +55,13 @@ DEFAULT_WRAP_UP_PROMPT = (
 )
 """What `WrapUpAtLimits` tells the model on the final request, unless `prompt` is set."""
 
+_LARGEST_STEP_PATCH = 'pydantic_ai_harness.wrap_up_at_limits.largest_step'
+"""Patch ID marking durable histories whose `tool_calls_limit` reserve counts the calls of the run's largest step.
+
+The larger reserve can make an earlier request the last, which changes what workflow code does after it, such as
+running an event stream handler's activity. So a run recorded before reserves only for its largest batch.
+"""
+
 _Amount = TypeVar('_Amount', int, Decimal)
 
 
@@ -80,6 +88,17 @@ class _Timing:
 
     longest_response: float = 0.0
     """The seconds the run's slowest model response took, counted from its request."""
+
+
+@dataclass
+class _ToolCalls:
+    """How many tool calls a run's steps counted, to project its next step by."""
+
+    last_used: int | None = None
+    """The run's `usage.tool_calls` at its previous request."""
+
+    largest_step: int = 0
+    """The most `usage.tool_calls` grew from one request to the next, including calls tools made themselves."""
 
 
 @dataclass
@@ -122,6 +141,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
     # Only the model request hooks read and change it, in the run's own code, which a durable engine replays, so the
     # default `tool_access='refuse'` keeps it out of every durable unit's payload.
     _timing: ClassVar[CapabilityState[_Timing]] = CapabilityState(_Timing)
+    _tool_calls: ClassVar[CapabilityState[_ToolCalls]] = CapabilityState(_ToolCalls)
 
     def __post_init__(self) -> None:
         check_operator_text(self.prompt, what='`WrapUpAtLimits.prompt`')
@@ -154,6 +174,13 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             prompt=prompts[-1] if prompts else DEFAULT_WRAP_UP_PROMPT,
             timeout_margin=max(margins) if margins else None,
         )
+
+    def durable_traits(self) -> DurableTraits:
+        return DurableTraits(replay_patches=(_LARGEST_STEP_PATCH,))
+
+    def _needs_replay_patch(self, ctx: RunContext[AgentDepsT], patch_id: str) -> bool:
+        # Only `tool_calls_limit` reserves for the largest step, so other runs record no patch marker.
+        return ctx.usage_limits is not None and ctx.usage_limits.tool_calls_limit is not None
 
     def get_ordering(self) -> CapabilityOrdering:
         # Inside the compactions that can make model requests, so a summary charged to the run's usage
@@ -197,7 +224,7 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
         # A provider-resume turn ends in a suspended `ModelResponse` and continues the request before it.
         if not messages or not isinstance(messages[-1], ModelRequest):
             return request_context
-        limit = self._wrap_up_reason(ctx, messages)
+        limit = await self._wrap_up_reason(ctx, messages)
         if limit is None:
             return request_context
         ctx.instrumentation.record_decision('run wrapped up', attributes={'pydantic_ai.wrap_up_at_limits.limit': limit})
@@ -213,15 +240,29 @@ class WrapUpAtLimits(AbstractCapability[AgentDepsT]):
             settings['tool_choice'] = 'none'
         return replace(request_context, model_settings=settings)
 
-    def _wrap_up_reason(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> LimitName | None:
+    async def _wrap_up_reason(self, ctx: RunContext[AgentDepsT], messages: list[ModelMessage]) -> LimitName | None:
         # Measured before the usage limits are checked, so this request's time is recorded even when one fires.
         time_up = self._record_time_and_check(ctx)
         if ctx.usage_limits is not None:
             prompt_tokens = len(self.prompt) // CHARS_PER_TOKEN
-            limit = _limit_reached(ctx.usage, ctx.usage_limits, _run_responses(messages, ctx.run_id), prompt_tokens)
+            responses = _run_responses(messages, ctx.run_id)
+            largest_step = self._record_tool_calls(ctx)
+            # Asked only with a `tool_calls_limit`, as in `_needs_replay_patch`.
+            if ctx.usage_limits.tool_calls_limit is not None and not await replay_patched(ctx, _LARGEST_STEP_PATCH):
+                largest_step = 0
+            limit = _limit_reached(ctx.usage, ctx.usage_limits, responses, prompt_tokens, largest_step)
             if limit is not None:
                 return limit
         return 'timeout' if time_up else None
+
+    def _record_tool_calls(self, ctx: RunContext[AgentDepsT]) -> int:
+        """Record the run's tool calls so far, and return the most one step has counted."""
+        tool_calls = self._tool_calls(ctx)
+        used = ctx.usage.tool_calls
+        if tool_calls.last_used is not None:
+            tool_calls.largest_step = max(tool_calls.largest_step, used - tool_calls.last_used)
+        tool_calls.last_used = used
+        return tool_calls.largest_step
 
     def _record_time_and_check(self, ctx: RunContext[AgentDepsT]) -> bool:
         """Record this request's time left, and say whether it fits this request's step but not a final response.
@@ -254,11 +295,11 @@ def _run_responses(messages: list[ModelMessage], run_id: str | None) -> list[Mod
 
 
 def _limit_reached(
-    usage: RunUsage, limits: UsageLimits, responses: list[ModelResponse], prompt_tokens: int
+    usage: RunUsage, limits: UsageLimits, responses: list[ModelResponse], prompt_tokens: int, largest_step: int
 ) -> LimitName | None:
     """The limit that leaves room for this request but not for a final one after it, if any.
 
-    A batch of tool calls is assumed to be as large as the largest so far, and the token use and cost
+    A step is assumed to make as many tool calls as the run's largest batch or step so far, and the token use and cost
     of both requests are projected from `responses`, the run's responses so far, plus the final
     request's `prompt_tokens`. Input grows with the history; each response's output is its own.
     """
@@ -266,7 +307,9 @@ def _limit_reached(
     if reserved is not None and reserved.request_limit is not None and usage.requests >= reserved.request_limit:
         return 'request_limit'
     largest_batch = max((len(r.tool_calls) for r in responses), default=0)
-    if limits.tool_calls_limit is not None and limits.tool_calls_limit - usage.tool_calls < max(1, largest_batch):
+    if limits.tool_calls_limit is not None and limits.tool_calls_limit - usage.tool_calls < max(
+        1, largest_batch, largest_step
+    ):
         return 'tool_calls_limit'
     projections: tuple[tuple[LimitName, int | None, int, int], ...] = (
         (
