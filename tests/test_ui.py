@@ -12,9 +12,10 @@ import anyio
 import pytest
 from pydantic import BaseModel
 
-from pydantic_ai import Agent, RunContext, ToolOutput, _utils
+from pydantic_ai import Agent, RunContext, ToolOutput, UsageLimits, _utils
 from pydantic_ai._run_context import AgentDepsT
 from pydantic_ai._warnings import PydanticAIDeprecationWarning
+from pydantic_ai.agent import WrapperAgent
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ProcessHistory, ReinjectSystemPrompt
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
@@ -2213,6 +2214,162 @@ async def test_reinject_system_prompt_capability_agent_without_model():
             SystemPromptPart(content='You are a helpful assistant', timestamp=IsDatetime()),
             UserPromptPart(content='First message', timestamp=IsDatetime()),
         ]
+    )
+
+
+@pytest.mark.parametrize('replace_existing', [False, True])
+async def test_reinject_system_prompt_renders_with_the_runs_fields(replace_existing: bool):
+    """A resumed history's reinjected prompt renders with the current run's fields (#19478).
+
+    Not VCR-backed: the claim is about the `RunContext` a dynamic prompt function is handed
+    during `before_model_request`, which no provider response affects.
+    """
+    seen: list[
+        tuple[dict[str, Any] | None, str | None, str | None, str | None, int | None, Any, str | None, bool | None, bool]
+    ] = []
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    agent = Agent(
+        FunctionModel(respond),
+        validation_context={'vc': 'yes'},
+        capabilities=[ReinjectSystemPrompt(replace_existing=replace_existing)],
+    )
+
+    @agent.system_prompt(dynamic=True)
+    def customer_prompt(ctx: RunContext[object]) -> str:
+        seen.append(
+            (
+                ctx.metadata,
+                ctx.user_id,
+                ctx.conversation_id,
+                ctx.run_id,
+                ctx.usage_limits.request_limit if ctx.usage_limits is not None else None,
+                ctx.validation_context,
+                ctx.attributed_capability_id,
+                ctx.capability_active,
+                ctx.deadline is not None,
+            )
+        )
+        return f'customer={(ctx.metadata or {}).get("customer")}'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='First message')]),
+        ModelResponse(parts=[TextPart(content='First response')]),
+    ]
+
+    result = await agent.run(
+        'Second message',
+        message_history=history,
+        metadata={'customer': 'contoso'},
+        user_id='buyer-42',
+        conversation_id='stationery-42',
+        run_id='run-19478',
+        usage_limits=UsageLimits(request_limit=7),
+        timeout=60.0,
+    )
+
+    assert seen == snapshot(
+        [({'customer': 'contoso'}, 'buyer-42', 'stationery-42', 'run-19478', 7, {'vc': 'yes'}, None, None, True)]
+    )
+    first_request = message(result.all_messages(), ModelRequest)
+    assert [p.content for p in first_request.parts if isinstance(p, SystemPromptPart)] == snapshot(['customer=contoso'])
+
+
+async def test_reinject_system_prompt_rerenders_with_the_current_run_step():
+    """With `replace_existing=True`, a later step's reinject render sees that step's `run_step` (#19478).
+
+    Not VCR-backed: the claim is about the `RunContext` handed to the dynamic prompt function
+    on each model request of a tool loop, which no provider response affects.
+    """
+    steps: list[int] = []
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if any(isinstance(m, ModelResponse) and any(isinstance(p, ToolCallPart) for p in m.parts) for m in messages):
+            return ModelResponse(parts=[TextPart(content='ok')])
+        return ModelResponse(parts=[ToolCallPart(tool_name='greet', args={'name': 'x'})])
+
+    agent = Agent(FunctionModel(respond), capabilities=[ReinjectSystemPrompt(replace_existing=True)])
+
+    @agent.system_prompt(dynamic=True)
+    def prompt(ctx: RunContext[object]) -> str:
+        steps.append(ctx.run_step)
+        return 'PROMPT'
+
+    @agent.tool
+    def greet(ctx: RunContext[object], name: str) -> str:
+        return f'hi {name}'
+
+    await agent.run('hello')
+
+    assert steps == snapshot([0, 1, 2])
+
+
+async def test_reinject_system_prompt_through_a_wrapper_agent():
+    """The reinject render sees the run's fields when the run goes through a `WrapperAgent` (#19478).
+
+    Not VCR-backed: the claim is about the `RunContext` handed to the dynamic prompt function,
+    which no provider response affects.
+    """
+    seen: list[dict[str, Any] | None] = []
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[ReinjectSystemPrompt()])
+
+    @agent.system_prompt(dynamic=True)
+    def customer_prompt(ctx: RunContext[object]) -> str:
+        seen.append(ctx.metadata)
+        return 'PROMPT'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='First message')]),
+        ModelResponse(parts=[TextPart(content='First response')]),
+    ]
+
+    await WrapperAgent(agent).run('Second message', message_history=history, metadata={'customer': 'contoso'})
+
+    assert seen == snapshot([{'customer': 'contoso'}])
+
+
+async def test_reinject_system_prompt_renders_with_a_copy_of_the_request_messages():
+    """A prompt function editing `ctx.messages` during the reinject render cannot change the outgoing request.
+
+    Not VCR-backed: the claim is about the list the dynamic prompt function is handed during
+    `before_model_request`, which no provider response affects.
+    """
+    captured: list[list[ModelMessage]] = []
+
+    def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        captured.append(list(messages))
+        return ModelResponse(parts=[TextPart(content='ok')])
+
+    agent = Agent(FunctionModel(respond), capabilities=[ReinjectSystemPrompt()])
+
+    @agent.system_prompt(dynamic=True)
+    def mutating_prompt(ctx: RunContext[object]) -> str:
+        ctx.messages[:] = [ModelRequest(parts=[UserPromptPart(content='injected')])]
+        return 'PROMPT'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart(content='First message')]),
+        ModelResponse(parts=[TextPart(content='First response')]),
+    ]
+
+    await agent.run('Second message', message_history=history)
+
+    assert len(captured) == 1
+    seen = captured[0]
+    assert [
+        p.content for m in seen if isinstance(m, ModelRequest) for p in m.parts if isinstance(p, SystemPromptPart)
+    ] == snapshot(['PROMPT'])
+    assert not any(
+        isinstance(p, UserPromptPart) and p.content == 'injected'
+        for m in seen
+        if isinstance(m, ModelRequest)
+        for p in m.parts
     )
 
 

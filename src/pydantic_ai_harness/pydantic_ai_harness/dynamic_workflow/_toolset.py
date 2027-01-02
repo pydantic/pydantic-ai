@@ -1182,8 +1182,7 @@ class DynamicWorkflowToolset(AbstractToolset[AgentDepsT]):
         # `ctx.model` is an `AbstractModel`; only a request-response `Model` can drive a sub-agent
         # run. A realtime run's model isn't one, so fall back to the sub-agent's own default rather
         # than forwarding a model it cannot run with. Bind to a local, then `cast` to recover
-        # `Model[Any]` from the generic `Model` (which `isinstance` narrows to `Model[Unknown]`),
-        # mirroring core's own `reinject_system_prompt` idiom.
+        # `Model[Any]` from the generic `Model` (which `isinstance` narrows to `Model[Unknown]`).
         ctx_model = ctx.model
         inherited_model = cast('Model[Any]', ctx_model) if self.inherit_model and isinstance(ctx_model, Model) else None
         serving_model = ServingModelRecorder()
