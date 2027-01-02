@@ -100,6 +100,8 @@ def _mark_streamed_before_cancelling(
 class TemporalParameterTransport(ParameterTransport[ParamsT, WireT], Protocol[ParamsT, WireT]):
     wire_type: object
     result_type: object
+    returns_model_request_context: bool = False
+    """Whether a capability operation's result holds the request context a model request hook returned."""
 
     @abstractmethod
     def dump(self, params: ParamsT) -> WireT: ...
@@ -336,7 +338,10 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                             return await operation.handler(semantic_params)
                     if capability_operation:
                         with retry_requests_as_application_errors():
-                            return flatten_unknown(await operation.handler(semantic_params))
+                            return flatten_unknown(
+                                await operation.handler(semantic_params),
+                                request_context_result=transport.returns_model_request_context,
+                            )
                     return flatten_unknown(await operation.handler(semantic_params))
 
         # Existing operation transports retain their shipped wire dataclasses and activity

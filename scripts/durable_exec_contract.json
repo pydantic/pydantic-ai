@@ -620,17 +620,6 @@
     }
   },
   "pydantic_ai_slim/pydantic_ai/_event_registry.py": {
-    "_flatten_unknown": {
-      "engines": [
-        "temporal"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_unknown.py::<module>"
-      ]
-    },
     "event_registry_version": {
       "engines": [
         "temporal"
@@ -7494,39 +7483,6 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::BaseDurabilityCapability._unit_workspace",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_run_context.py::_restore_workspace",
         "pydantic_ai_slim/pydantic_ai/durable_exec/_workspace.py::DurableWorkspace._ensure"
-      ]
-    },
-    "_CAPABILITY_EVENT_ENVELOPE_FIELDS": {
-      "engines": [
-        "temporal"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_unknown.py::<module>"
-      ]
-    },
-    "_CAPABILITY_PART_ENVELOPE_FIELDS": {
-      "engines": [
-        "temporal"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_unknown.py::<module>"
-      ]
-    },
-    "_CUSTOM_EVENT_ENVELOPE_FIELDS": {
-      "engines": [
-        "temporal"
-      ],
-      "kinds": [
-        "import"
-      ],
-      "sites": [
-        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_unknown.py::<module>"
       ]
     },
     "_CapabilityInstructionPart": {

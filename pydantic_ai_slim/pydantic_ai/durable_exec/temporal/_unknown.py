@@ -7,12 +7,10 @@ it would nest once per hop and a receiver that has the class registered would ge
 from __future__ import annotations
 
 import copy
-from typing import Annotated, TypeGuard, TypeVar
-
-import pydantic
+import dataclasses
+from typing import TypeGuard, TypeVar, overload
 
 from pydantic_ai._enqueue import PendingMessage, UnitSideEffects
-from pydantic_ai._event_registry import _flatten_unknown  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.durable_exec._capability_operation import (
     CapabilityOperationResult,
     ModelRequestContextProjection,
@@ -20,9 +18,6 @@ from pydantic_ai.durable_exec._capability_operation import (
 )
 from pydantic_ai.durable_exec._toolset import _CarriesSideEffects  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
-    _CAPABILITY_EVENT_ENVELOPE_FIELDS,  # pyright: ignore[reportPrivateUsage]
-    _CAPABILITY_PART_ENVELOPE_FIELDS,  # pyright: ignore[reportPrivateUsage]
-    _CUSTOM_EVENT_ENVELOPE_FIELDS,  # pyright: ignore[reportPrivateUsage]
     EnqueuedMessagesEvent,
     ModelRequest,
     UnknownCapabilityEvent,
@@ -33,40 +28,15 @@ from pydantic_ai.messages import (
 
 _T = TypeVar('_T')
 
-# No bytes config, so that bytes in `data` are written as a registered class's own fields are.
-# Lists, as a `TypeAdapter` of a dataclass alone doesn't take the serializer.
-_part_adapter = pydantic.TypeAdapter(
-    list[
-        Annotated[
-            UnknownCapabilityPart,
-            pydantic.WrapSerializer(_flatten_unknown(UnknownCapabilityPart, _CAPABILITY_PART_ENVELOPE_FIELDS)),
-        ]
-    ]
-)
-_custom_event_adapter = pydantic.TypeAdapter(
-    list[
-        Annotated[
-            UnknownCustomEvent,
-            pydantic.WrapSerializer(_flatten_unknown(UnknownCustomEvent, _CUSTOM_EVENT_ENVELOPE_FIELDS)),
-        ]
-    ]
-)
-_capability_event_adapter = pydantic.TypeAdapter(
-    list[
-        Annotated[
-            UnknownCapabilityEvent,
-            pydantic.WrapSerializer(_flatten_unknown(UnknownCapabilityEvent, _CAPABILITY_EVENT_ENVELOPE_FIELDS)),
-        ]
-    ]
-)
-
-# The attributes through which an activity's arguments or result can hold an unknown object. Subclasses come first.
+# The framework's own carriers, and the attributes through which they hold an unknown object. Subclasses come first.
+# Nothing else is searched: what a user's operation takes or returns is read back through its declared types, which
+# may not read the flat form.
 _CARRIERS: tuple[tuple[type, tuple[str, ...]], ...] = (
     (ModelRequest, ('parts',)),
     (EnqueuedMessagesEvent, ('messages', 'parts')),
     (_ModelRequestContextResult, ('messages', 'appended_messages')),
     (ModelRequestContextProjection, ('messages',)),
-    (CapabilityOperationResult, ('value', 'side_effects')),
+    (CapabilityOperationResult, ('side_effects',)),
     # A tool result with content writes itself through its declared types, so is already flat, and holds the tool's own
     # return value, which is never searched.
     (_RecordsContentFiles, ()),
@@ -76,57 +46,66 @@ _CARRIERS: tuple[tuple[type, tuple[str, ...]], ...] = (
 )
 
 
-def flatten_unknown(value: _T) -> _T:
+def _is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_tuple(value: object) -> TypeGuard[tuple[object, ...]]:
+    return isinstance(value, tuple)
+
+
+def _is_operation_result(value: object) -> TypeGuard[CapabilityOperationResult[object]]:
+    return isinstance(value, CapabilityOperationResult)
+
+
+@overload
+def flatten_unknown(value: list[_T], *, request_context_result: bool = False) -> list[_T]: ...
+
+
+@overload
+def flatten_unknown(value: _T, *, request_context_result: bool = False) -> _T: ...
+
+
+def flatten_unknown(value: object, *, request_context_result: bool = False) -> object:
     """`value` as it goes into a Temporal payload, with each unknown part and event in it replaced by its flat form.
 
-    Only what holds an unknown object is copied, so the live objects are left as they are and everything else is written
-    as before. A replaced object is a plain dict, so the result is only for the payload converter.
+    `value` is a framework carrier or a list of them; anything else is returned as is. Only what holds an unknown object
+    is copied, so the live objects are left as they are and everything else is written as before. A replaced object is a
+    plain dict, so the result is only for the payload converter.
+
+    With `request_context_result`, `value` is the result of an operation declared to return a request context, whose
+    value is searched too.
     """
-    if isinstance(value, UnknownCapabilityPart):
-        return _part_adapter.dump_python([value], mode='json')[0]
-    if isinstance(value, UnknownCustomEvent):
-        return _custom_event_adapter.dump_python([value], mode='json')[0]
-    if isinstance(value, UnknownCapabilityEvent):
-        return _capability_event_adapter.dump_python([value], mode='json')[0]
-    changed = {key: flat for key, item in _items(value) if (flat := flatten_unknown(item)) is not item}
-    if not changed:
-        return value
-    if isinstance(value, tuple):
-        # A tuple of the same type, whose items pyright can't know.
-        return value.__class__(changed.get(key, item) for key, item in _items(value))  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
-    result = copy.copy(value)
-    for key, flat in changed.items():
-        _set_item(result, key, flat)
-    return result
+    if isinstance(value, UnknownCapabilityPart | UnknownCustomEvent | UnknownCapabilityEvent):
+        # The field values themselves, so the payload converter writes each one as it would under `data`.
+        envelope = {f.name: getattr(value, f.name) for f in dataclasses.fields(value) if f.name != 'data'}
+        return {**envelope, **{key: item for key, item in (value.data or {}).items() if key not in envelope}}
+    if _is_list(value):
+        flattened = [flatten_unknown(item) for item in value]
+        return flattened if any(new is not old for new, old in zip(flattened, value)) else value
+    return _flatten_carrier(value, request_context_result=request_context_result)
 
 
-def _is_list(value: object) -> TypeGuard[list[object] | tuple[object, ...]]:
-    return isinstance(value, list | tuple)
-
-
-def _is_dict(value: object) -> TypeGuard[dict[object, object]]:
-    return isinstance(value, dict)
-
-
-def _items(value: object) -> list[tuple[object, object]]:
-    """The keys and items of a carrier or container, or nothing for anything else."""
+def _flatten_carrier(value: object, *, request_context_result: bool) -> object:
+    """A copy of the framework carrier `value` with what it holds flattened, or `value` itself if that changes nothing."""
     for carrier, names in _CARRIERS:
         if isinstance(value, carrier):
-            return [(name, getattr(value, name)) for name in names]
-    if _is_dict(value):
-        return list(value.items())
-    if _is_list(value):
-        return list(enumerate(value))
-    return []
-
-
-def _set_item(container: object, key: object, item: object) -> None:
-    if _is_dict(container):
-        container[key] = item
-    elif isinstance(container, list):
-        assert isinstance(key, int)
-        container[key] = item
+            break
     else:
-        assert isinstance(key, str)
+        return value
+    if request_context_result and _is_operation_result(value):
+        names = ('value', *names)
+    changed: dict[str, object] = {}
+    for name in names:
+        held = getattr(value, name)
+        # `EnqueuedMessagesEvent` declares tuples, and `ModelRequest.parts` may be one.
+        items = list(held) if _is_tuple(held) else held
+        if (flat := flatten_unknown(items)) is not items:
+            changed[name] = flat
+    if not changed:
+        return value
+    result = copy.copy(value)
+    for name, flat in changed.items():
         # Also sets a field of a frozen dataclass.
-        object.__setattr__(container, key, item)
+        object.__setattr__(result, name, flat)
+    return result

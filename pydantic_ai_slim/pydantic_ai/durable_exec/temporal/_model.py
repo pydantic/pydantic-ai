@@ -46,6 +46,7 @@ from ._durability import (
 from ._run_context import TemporalRunContext, activity_run_context, deserialize_run_context
 from ._toolset import model_response_payload_errors
 from ._transports import restore_telemetry_mcp_url_ids
+from ._unknown import flatten_unknown
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
@@ -277,7 +278,7 @@ class TemporalModel(WrapperModel):
                 activity=self.request_activity,
                 args=[
                     _RequestParams(
-                        messages=self._durable_unit_messages(messages, model_settings),
+                        messages=flatten_unknown(self._durable_unit_messages(messages, model_settings)),
                         model_settings=cast(dict[str, Any] | None, model_settings),
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),
@@ -326,7 +327,7 @@ class TemporalModel(WrapperModel):
                 activity=self.request_stream_activity,
                 args=[
                     _RequestParams(
-                        messages=self._durable_unit_messages(messages, model_settings),
+                        messages=flatten_unknown(self._durable_unit_messages(messages, model_settings)),
                         model_settings=cast(dict[str, Any] | None, model_settings),
                         model_request_parameters=model_request_parameters,
                         telemetry_mcp_url_ids=model_request_telemetry_url_ids(model_request_parameters),

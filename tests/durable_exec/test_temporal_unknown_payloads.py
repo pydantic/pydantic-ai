@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, Callable, Generator
+import json
+from collections.abc import AsyncIterable, Callable, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import NamedTuple, TypeGuard
 
 import pytest
-from pydantic import ConfigDict, TypeAdapter, with_config
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config
 
-from pydantic_ai import Agent, BinaryContent, ModelRetry, RunContext, RunUsage, ToolDefinition
+from pydantic_ai import Agent, BinaryContent, FunctionToolset, ModelRetry, RunContext, RunUsage, ToolDefinition
 from pydantic_ai._enqueue import PendingMessage
+from pydantic_ai._run_context import set_current_run_context
 from pydantic_ai.capabilities import AbstractCapability, durable_operation
 from pydantic_ai.messages import (
     CAPABILITY_EVENT_TYPES,
@@ -46,6 +52,7 @@ with try_import() as imports_successful:
         CapabilityOperationParams,
         CapabilityOperationResult,
         ModelRequestContextProjection,
+        _ModelRequestContextResult,  # pyright: ignore[reportPrivateUsage]
         capability_operation_result_type,
         collect_capability_operations,
     )
@@ -59,6 +66,8 @@ with try_import() as imports_successful:
         TemporalAgent,  # pyright: ignore[reportDeprecated]
         TemporalDurability,
     )
+    from pydantic_ai.durable_exec.temporal._durability import worker_registrations
+    from pydantic_ai.durable_exec.temporal._model import TemporalModel
     from pydantic_ai.durable_exec.temporal._payload_converter import PydanticAIPayloadConverter
     from pydantic_ai.durable_exec.temporal._toolset import CallToolParams
     from pydantic_ai.durable_exec.temporal._transports import (
@@ -180,11 +189,6 @@ def carry_events(events: list[AgentStreamEvent]) -> list[AgentStreamEvent]:
     return loaded.event if isinstance(loaded.event, list) else [loaded.event]
 
 
-def operation_transport(durability: TemporalDurability[None]) -> _CapabilityOperationTransport:
-    [declaration] = collect_capability_operations(Echo()).values()
-    return _CapabilityOperationTransport(durability, declaration)
-
-
 @dataclass
 class Echo(AbstractCapability[None]):
     id: str | None = 'echo'
@@ -195,24 +199,154 @@ class Echo(AbstractCapability[None]):
         return messages
 
 
-async def carry_operation(messages: list[ModelMessage]) -> CapabilityOperationResult[list[ModelMessage]]:
-    """Carry an operation's arguments to its activity, run it, and carry its result back."""
+class EventTuple(NamedTuple):
+    event: UnknownCustomEvent
+    attempt: int
+
+
+@dataclass
+class EventBox:
+    event: UnknownCustomEvent
+
+
+@dataclass
+class Shapes(AbstractCapability[None]):
+    """Operations that hand their argument back, so each annotation is read on the way in and on the way out."""
+
+    id: str | None = 'shapes'
+    received: list[object] = field(default_factory=list[object])
+
+    @durable_operation('in_list')
+    async def in_list(self, ctx: RunContext[None], value: list[UnknownCustomEvent]) -> list[UnknownCustomEvent]:
+        self.received.append(value)
+        return value
+
+    @durable_operation('in_dict')
+    async def in_dict(
+        self, ctx: RunContext[None], value: dict[str, UnknownCustomEvent]
+    ) -> dict[str, UnknownCustomEvent]:
+        self.received.append(value)
+        return value
+
+    @durable_operation('in_tuple')
+    async def in_tuple(
+        self, ctx: RunContext[None], value: tuple[UnknownCustomEvent, int]
+    ) -> tuple[UnknownCustomEvent, int]:
+        self.received.append(value)
+        return value
+
+    @durable_operation('in_named_tuple')
+    async def in_named_tuple(self, ctx: RunContext[None], value: EventTuple) -> EventTuple:
+        self.received.append(value)
+        return value
+
+    @durable_operation('in_dataclass')
+    async def in_dataclass(self, ctx: RunContext[None], value: EventBox) -> EventBox:
+        self.received.append(value)
+        return value
+
+    @durable_operation('custom_event')
+    async def custom_event(self, ctx: RunContext[None], value: UnknownCustomEvent) -> UnknownCustomEvent:
+        self.received.append(value)
+        return value
+
+    @durable_operation('capability_event')
+    async def capability_event(self, ctx: RunContext[None], value: UnknownCapabilityEvent) -> UnknownCapabilityEvent:
+        self.received.append(value)
+        return value
+
+    @durable_operation('capability_part')
+    async def capability_part(self, ctx: RunContext[None], value: UnknownCapabilityPart) -> UnknownCapabilityPart:
+        self.received.append(value)
+        return value
+
+    @durable_operation('message_sequence')
+    async def message_sequence(self, ctx: RunContext[None], value: Sequence[ModelMessage]) -> Sequence[ModelMessage]:
+        self.received.append(value)
+        return value
+
+    @durable_operation('message_dict')
+    async def message_dict(
+        self, ctx: RunContext[None], value: dict[str, list[ModelMessage]]
+    ) -> dict[str, list[ModelMessage]]:
+        self.received.append(value)
+        return value
+
+    @durable_operation('any_object')
+    async def any_object(self, ctx: RunContext[None], value: object) -> object:
+        self.received.append(value)
+        return value
+
+    @durable_operation('projection')
+    async def projection(
+        self, ctx: RunContext[None], value: ModelRequestContextProjection
+    ) -> ModelRequestContextProjection:
+        self.received.append(value)
+        return value
+
+    @durable_operation('message_list')
+    async def message_list(self, ctx: RunContext[None], value: list[ModelMessage]) -> list[ModelMessage]:
+        self.received.append(value)
+        return value
+
+    @durable_operation('optional_message_list')
+    async def optional_message_list(
+        self, ctx: RunContext[None], value: list[ModelMessage] | None = None
+    ) -> list[ModelMessage] | None:
+        self.received.append(value)
+        return value
+
+
+def is_operation_result(value: object) -> TypeGuard[CapabilityOperationResult[object]]:
+    return isinstance(value, CapabilityOperationResult)
+
+
+def is_list(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def temporal_durability(capability: AbstractCapability[None]) -> TemporalDurability[None]:
     agent = Agent(
-        TestModel(), name='unknown_payloads', deps_type=type(None), capabilities=[Echo(), TemporalDurability[None]()]
+        TestModel(),
+        name='unknown_payloads',
+        deps_type=type(None),
+        capabilities=[capability, TemporalDurability[None]()],
     )
     durability = TemporalDurability.from_agent(agent)
     assert durability is not None
+    return durability
+
+
+def dump_operation(
+    durability: TemporalDurability[None],
+    capability: AbstractCapability[None],
+    name: str,
+    arguments: dict[str, object],
+) -> tuple[_CapabilityOperationParams, object]:
+    """The arguments of the operation `name`, as the workflow sends them to its activity."""
+    declarations = {declaration.name: declaration for declaration in collect_capability_operations(capability).values()}
+    transport = _CapabilityOperationTransport(durability, declarations[name])
+    return transport.dump(CapabilityOperationParams(run_context(), arguments=arguments, model_id=None))
+
+
+async def run_operation(
+    durability: TemporalDurability[None], name: str, wire: _CapabilityOperationParams, deps: object
+) -> object:
+    """Run the operation's activity on the arguments as it receives them."""
     [activity] = [
         a
         for a in durability.temporal_activities
-        if 'echo' in (ActivityDefinition.must_from_callable(a).name or '')  # pyright: ignore[reportUnknownMemberType]
+        if (ActivityDefinition.must_from_callable(a).name or '').endswith(f'__{name}')  # pyright: ignore[reportUnknownMemberType]
     ]
-    transport = operation_transport(durability)
-    wire, deps = transport.dump(
-        CapabilityOperationParams(run_context(), arguments={'messages': messages}, model_id=None)
-    )
-    received = carry(wire, _CapabilityOperationParams)
-    result = await ActivityEnvironment().run(activity, received, deps)
+    return await ActivityEnvironment().run(activity, carry(wire, _CapabilityOperationParams), deps)
+
+
+async def carry_operation(messages: list[ModelMessage]) -> CapabilityOperationResult[list[ModelMessage]]:
+    """Carry an operation's arguments to its activity, run it, and carry its result back."""
+    capability = Echo()
+    durability = temporal_durability(capability)
+    wire, deps = dump_operation(durability, capability, 'echo', {'messages': messages})
+    result = await run_operation(durability, 'echo', wire, deps)
     loaded = carry(result, capability_operation_result_type(list[ModelMessage]))
     return TypeAdapter(CapabilityOperationResult[list[ModelMessage]]).validate_python(loaded)
 
@@ -263,7 +397,8 @@ def test_unknown_events(data: dict[str, object] | None, batched: bool) -> None:
 def test_unknown_parts_in_enqueued_messages_event() -> None:
     """Not a VCR test: it exercises Temporal's payload converter, which talks to no provider."""
     part = unknown_part({'attempt': 2})
-    request = ModelRequest(parts=[part])
+    # `parts` is a `Sequence`, so a caller may pass a tuple.
+    request = ModelRequest(parts=(part,))
     event = EnqueuedMessagesEvent(enqueue_id='e', messages=(request,), parts=(part,))
 
     [once] = carry_events([event])
@@ -278,8 +413,38 @@ def test_unknown_parts_in_enqueued_messages_event() -> None:
 
 
 @pytest.mark.parametrize('data', [{'attempt': 2}, None], ids=['payload', 'no-payload'])
-def test_unknown_part_in_model_request_context_projection(data: dict[str, object] | None) -> None:
-    """Not a VCR test: it exercises Temporal's payload converter, which talks to no provider."""
+async def test_unknown_part_in_operation_arguments_and_result(data: dict[str, object] | None) -> None:
+    """Not a VCR test: it runs an activity in-process on a `TestModel`, which talks to no provider."""
+    part = unknown_part(data)
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+
+    loaded = await carry_operation(messages)
+
+    assert loaded.side_effects is not None
+    [pending] = loaded.side_effects.enqueued
+    assert isinstance(pending, PendingMessage)
+    for message, expected in ((pending.messages[0], data), (loaded.value[0], {'data': data})):
+        [received] = message.parts
+        assert isinstance(received, UnknownCapabilityPart)
+        # The operation's own result is written by runtime type, which nests the payload.
+        assert received.data == expected
+    assert messages[0].parts[0] is part
+
+
+@dataclass
+class Hooked(AbstractCapability[None]):
+    id: str | None = 'hooked'
+
+    @durable_operation('before_request')
+    async def before_model_request(
+        self, ctx: RunContext[None], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        return request_context
+
+
+@pytest.mark.parametrize('data', [{'attempt': 2}, None], ids=['payload', 'no-payload'])
+async def test_unknown_part_through_a_model_request_hook(data: dict[str, object] | None) -> None:
+    """Not a VCR test: it runs a hook's activity in-process on a `TestModel`, which talks to no provider."""
     part = unknown_part(data)
     projection = ModelRequestContextProjection(
         messages=[ModelRequest(parts=[part])],
@@ -288,45 +453,261 @@ def test_unknown_part_in_model_request_context_projection(data: dict[str, object
         model_id=None,
         streaming=False,
     )
-    adapter = TypeAdapter(ModelRequestContextProjection)
-    agent = Agent(
-        TestModel(), name='unknown_projection', deps_type=type(None), capabilities=[Echo(), TemporalDurability[None]()]
-    )
-    durability = TemporalDurability.from_agent(agent)
-    assert durability is not None
-    transport = operation_transport(durability)
+    capability = Hooked()
+    durability = temporal_durability(capability)
     current = projection
     for _ in range(2):
-        wire, _deps = transport.dump(
-            CapabilityOperationParams(run_context(), arguments={'request_context': current}, model_id=None)
-        )
-        loaded = carry(wire, _CapabilityOperationParams)
-        assert isinstance(loaded, _CapabilityOperationParams)
-        current = adapter.validate_python(loaded.arguments['request_context'])
+        wire, deps = dump_operation(durability, capability, 'before_request', {'request_context': current})
+        result = await run_operation(durability, 'before_request', wire, deps)
+        loaded = carry(result, capability_operation_result_type(_ModelRequestContextResult))
+        current = TypeAdapter(CapabilityOperationResult[_ModelRequestContextResult]).validate_python(loaded).value
         [received] = current.messages[0].parts
         assert isinstance(received, UnknownCapabilityPart)
         assert received.data == data
     assert projection.messages[0].parts[0] is part
 
 
-@pytest.mark.parametrize('data', [{'attempt': 2}, None], ids=['payload', 'no-payload'])
-async def test_unknown_part_in_operation_arguments_and_result(data: dict[str, object] | None) -> None:
+@pytest.mark.parametrize(
+    ('name', 'value', 'annotation'),
+    [
+        ('in_list', [UnknownCustomEvent(name=CUSTOM_NAME, data={'x': 1})], list[UnknownCustomEvent]),
+        ('in_dict', {'a': UnknownCustomEvent(name=CUSTOM_NAME, data={'x': 1})}, dict[str, UnknownCustomEvent]),
+        ('in_tuple', (UnknownCustomEvent(name=CUSTOM_NAME, data={'x': 1}), 1), tuple[UnknownCustomEvent, int]),
+        ('in_named_tuple', EventTuple(UnknownCustomEvent(name=CUSTOM_NAME, data={'x': 1}), 1), EventTuple),
+        ('in_dataclass', EventBox(UnknownCustomEvent(name=CUSTOM_NAME, data={'x': 1})), EventBox),
+        ('custom_event', UnknownCustomEvent(name=CUSTOM_NAME, data={'x': 1}), UnknownCustomEvent),
+        ('capability_event', UnknownCapabilityEvent(kind=EVENT_KIND, data={'x': 1}), UnknownCapabilityEvent),
+        ('capability_part', unknown_part({'attempt': 2}), UnknownCapabilityPart),
+    ],
+)
+async def test_operation_values_are_sent_as_they_are(name: str, value: object, annotation: type) -> None:
     """Not a VCR test: it runs an activity in-process on a `TestModel`, which talks to no provider."""
-    part = unknown_part(data)
-    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+    capability = Shapes()
+    durability = temporal_durability(capability)
+    wire, deps = dump_operation(durability, capability, name, {'value': value})
+    assert wire.arguments['value'] is value
 
-    once = await carry_operation(messages)
-    twice = await carry_operation(once.value)
+    result = await run_operation(durability, name, wire, deps)
 
-    for loaded in (once, twice):
-        assert loaded.side_effects is not None
-        [pending] = loaded.side_effects.enqueued
-        assert isinstance(pending, PendingMessage)
-        for message in (loaded.value[0], pending.messages[0]):
-            [received] = message.parts
-            assert isinstance(received, UnknownCapabilityPart)
-            assert received.data == data
-    assert messages[0].parts[0] is part
+    assert is_operation_result(result)
+    assert result.value is capability.received[0]
+    loaded = carry(result, capability_operation_result_type(annotation))
+    adapter = TypeAdapter(capability_operation_result_type(annotation))
+    assert adapter.validate_python(loaded).value == value
+
+
+@pytest.mark.parametrize('name', ['message_sequence', 'message_dict', 'any_object', 'projection'])
+async def test_other_annotations_are_sent_as_they_are(name: str) -> None:
+    """Not a VCR test: it runs an activity in-process on a `TestModel`, which talks to no provider."""
+    messages: list[ModelMessage] = [ModelRequest(parts=[unknown_part({'attempt': 2})])]
+    # Only the declared type of a model request hook's parameter and result gets the flat form, not a projection itself.
+    projection = ModelRequestContextProjection(
+        messages=messages,
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+        model_id=None,
+        streaming=False,
+    )
+    values: dict[str, object] = {'message_sequence': messages, 'message_dict': {'a': messages}}
+    value = values.get(name, projection)
+    capability = Shapes()
+    durability = temporal_durability(capability)
+    wire, deps = dump_operation(durability, capability, name, {'value': value})
+    assert wire.arguments['value'] is value
+
+    result = await run_operation(durability, name, wire, deps)
+
+    assert is_operation_result(result)
+    assert result.value is capability.received[0]
+
+
+@pytest.mark.parametrize('name', ['message_list', 'optional_message_list'])
+async def test_a_message_list_argument_reaches_the_class_that_reads_it(name: str) -> None:
+    """Not a VCR test: it runs an activity in-process on a `TestModel`, which talks to no provider."""
+    messages: list[ModelMessage] = [ModelRequest(parts=[unknown_part({'attempt': 2})])]
+    capability = Shapes()
+    durability = temporal_durability(capability)
+    wire, deps = dump_operation(durability, capability, name, {'value': messages})
+
+    with receiver_classes():
+        result = await run_operation(durability, name, wire, deps)
+        [received] = capability.received
+        assert is_list(received)
+        [message] = received
+        assert isinstance(message, ModelRequest)
+        [part] = message.parts
+        assert isinstance(part, CAPABILITY_PART_TYPES[PART_KIND])
+        assert getattr(part, 'attempt') == 2
+
+    # The result is written as the operation returned it.
+    assert is_operation_result(result)
+    assert result.value is received
+
+
+async def test_an_absent_message_list_argument_stays_absent() -> None:
+    """Not a VCR test: it runs an activity in-process on a `TestModel`, which talks to no provider."""
+    capability = Shapes()
+    durability = temporal_durability(capability)
+    wire, deps = dump_operation(durability, capability, 'optional_message_list', {'value': None})
+
+    await run_operation(durability, 'optional_message_list', wire, deps)
+
+    assert capability.received == [None]
+
+
+@pytest.mark.parametrize('streamed', [False, True], ids=['request', 'request-stream'])
+async def test_temporal_model_request_params(streamed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: it captures the activity arguments `TemporalModel` builds, and talks to no provider."""
+    sent: list[object] = []
+
+    async def capture(*, args: list[object], **kwargs: object) -> ModelResponse:
+        sent.append(args[0])
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def handler(ctx: RunContext[None], events: AsyncIterable[AgentStreamEvent]) -> None:
+        pass  # pragma: no cover
+
+    monkeypatch.setattr('pydantic_ai.durable_exec.temporal._model.execute_activity', capture)
+    monkeypatch.setattr('pydantic_ai.durable_exec.temporal._model.workflow.in_workflow', lambda: True)
+    model = TemporalModel(
+        TestModel(),
+        activity_name_prefix='unknown_temporal_model',
+        activity_config={},
+        deps_type=type(None),
+        event_stream_handler=handler,
+    )
+    messages: list[ModelMessage] = [ModelRequest(parts=[unknown_part({'attempt': 2})])]
+
+    if streamed:
+        async with model.request_stream(messages, None, ModelRequestParameters(), run_context()):
+            pass
+    else:
+        with set_current_run_context(run_context()):
+            await model.request(messages, None, ModelRequestParameters())
+
+    [params] = sent
+    loaded = carry(params, _RequestParams)
+    assert isinstance(loaded, _RequestParams)
+    [part] = loaded.messages[0].parts
+    assert isinstance(part, UnknownCapabilityPart)
+    assert part.data == {'attempt': 2}
+
+
+async def test_unknown_objects_in_a_child_workflow_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a VCR test: it calls a child workflow's `run` in-process on a `TestModel`, which talks to no provider."""
+    toolset = FunctionToolset[None](id='unknown_child_tools')
+
+    @toolset.tool(metadata={'temporal': {'child_workflow': {}}})
+    async def record(ctx: RunContext[None]) -> None:
+        ctx.enqueue(ModelRequest(parts=[unknown_part({'attempt': 2})]))
+        for event in unknown_events({'x': 1}):
+            assert isinstance(event, CustomEvent | CapabilityEvent)
+            await ctx.emit(event)
+
+    agent = Agent(
+        TestModel(),
+        name='unknown_child',
+        deps_type=type(None),
+        toolsets=[toolset],
+        capabilities=[TemporalDurability[None]()],
+    )
+    durability = TemporalDurability.from_agent(agent)
+    assert durability is not None
+    _, [child_workflow] = worker_registrations(durability)
+    params = CallToolParams(
+        name='record',
+        tool_args={},
+        serialized_run_context=durability.run_context_type.serialize_run_context(run_context()),
+        tool_def=ToolDefinition(name='record'),
+    )
+    # `run` refuses to start outside a child workflow.
+    monkeypatch.setattr(
+        'pydantic_ai.durable_exec.temporal._operation_backend.workflow.info', lambda: SimpleNamespace(parent=object())
+    )
+
+    result = await getattr(child_workflow(), 'run')(params, None)
+
+    [payload] = PydanticAIPayloadConverter().to_payloads([result])
+    loaded = TypeAdapter(CallToolResult).validate_json(payload.data)
+    assert loaded.side_effects is not None
+    [pending] = loaded.side_effects.enqueued
+    [received] = pending.messages[0].parts
+    assert isinstance(received, UnknownCapabilityPart)
+    assert received.data == {'attempt': 2}
+    assert len(loaded.side_effects.emitted) == 2
+    for event in loaded.side_effects.emitted:
+        assert isinstance(event, UnknownCustomEvent | UnknownCapabilityEvent)
+        assert event.data == {'x': 1}
+
+
+class Aliased(BaseModel):
+    value: int = Field(serialization_alias='theValue')
+
+
+@dataclass
+class Plain:
+    at: datetime
+    ratio: float
+
+
+def payload_json(value: object) -> bytes:
+    [payload] = PydanticAIPayloadConverter().to_payloads([value])
+    return payload.data
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        float('nan'),
+        float('inf'),
+        b'abc',
+        datetime(2027, 1, 2, 3, 4, 5, 6, tzinfo=UTC),
+        timedelta(days=1, seconds=2, microseconds=3),
+        Decimal('1.50'),
+        {1, 2},
+        {1: 'one'},
+        Aliased(value=1),
+        Plain(at=datetime(2027, 1, 2, tzinfo=UTC), ratio=float('nan')),
+    ],
+    ids=['nan', 'inf', 'bytes', 'datetime', 'timedelta', 'decimal', 'set', 'int-key', 'model', 'dataclass'],
+)
+def test_unknown_values_are_written_as_they_are_under_data(value: object) -> None:
+    """Not a VCR test: it compares Temporal payload bytes, which involves no provider."""
+    part = replace(unknown_part({'field': value}), metadata={'field': value})
+    events = unknown_events({'field': value})
+    request_transport = _ModelRequestTransport(TemporalDurability[None](), result_type=ModelResponse)
+    request, _ = request_transport.dump(
+        ModelRequestParams(
+            None,
+            messages=[ModelRequest(parts=[part])],
+            model_settings=None,
+            model_request_parameters=ModelRequestParameters(),
+            run_context=run_context(),
+        )
+    )
+    event_transport = _EventStreamHandlerTransport(TemporalDurability[None]())
+    event_wire, _ = event_transport.dump(event_stream_handler_params(events, run_context()))
+    assert isinstance(event_wire.event, list)
+
+    written = [json.loads(payload_json(request))['messages'][0]['parts'][0]]
+    written += json.loads(payload_json(event_wire))['event']
+    # Without the flat form, the live objects are written, with the payload nested under `data`.
+    nested = [json.loads(payload_json(item)) for item in (part, *events)]
+
+    for flat, item in zip(written, nested, strict=True):
+        data = item.pop('data')
+        # Compared as JSON text, as `nan` doesn't equal itself.
+        assert json.dumps(flat, sort_keys=True) == json.dumps({**item, **data}, sort_keys=True)
+
+
+@pytest.mark.parametrize('value', [object(), b'\xff'], ids=['object', 'non-utf8-bytes'])
+def test_unknown_values_that_cannot_be_written_are_refused(value: object) -> None:
+    """Not a VCR test: it exercises Temporal's payload converter, which talks to no provider."""
+    part = unknown_part({'field': value})
+    with pytest.raises(Exception) as nested:
+        payload_json(part)
+    with pytest.raises(type(nested.value)):
+        carry_request([ModelRequest(parts=[part])])
 
 
 def test_payload_without_unknown_objects_is_unchanged() -> None:
