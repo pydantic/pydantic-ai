@@ -742,7 +742,8 @@ class Workspace(WorkspaceBackend):
         if not any(is_within(target, zone, sep=paths.sep) for zone in zones):
             return 'none'
         locations = [target]
-        if target != written:
+        # With no path-specific levels, every intermediate location gives the same authority as the target.
+        if target != written and any(entries for _, entries in layers):
             # A symlink is on the way: walk the path to find each link, and count where it is, not only where it
             # leads. A link outside the workspace, such as a system directory above it, isn't the workspace's.
             drive, rest = paths.splitdrive(written)
