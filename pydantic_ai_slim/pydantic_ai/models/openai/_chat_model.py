@@ -88,6 +88,7 @@ from ...messages import (
     UserContent,
     UserPromptPart,
     VideoUrl,
+    _document_format,  # pyright: ignore[reportPrivateUsage]
 )
 from ...native_tools import SUPPORTED_NATIVE_TOOLS, AbstractNativeTool, WebSearchTool
 from ...output import DEFAULT_OUTPUT_TOOL_NAME, OutputObjectDefinition
@@ -215,6 +216,15 @@ _CHAT_AUDIO_FORMATS: dict[str, Literal['wav', 'mp3']] = {
 
 def _chat_audio_format_error(media_type: str) -> str:
     return f'OpenAI Chat Completions takes WAV and MP3 audio only, not {media_type!r}.'
+
+
+def _chat_filename(item: BinaryContent | DocumentUrl) -> str:
+    """The name a document is sent under, whose extension is `item.format` with one exception.
+
+    The media type is looked up with its parameters first, so a PDF typed `application/pdf;charset=binary` goes out
+    as `filename.bin`, which Chat Completions reads.
+    """
+    return f'filename.{_document_format(item.media_type) or item.format}'
 
 
 def system_prompt_message(role: OpenAISystemPromptRole | None, content: str) -> chat.ChatCompletionMessageParam:
@@ -1603,7 +1613,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             return File(
                 file=FileFile(
                     file_data=item.data_uri,
-                    filename=f'filename.{item.format}',
+                    filename=_chat_filename(item),
                 ),
                 type='file',
             )
@@ -1647,7 +1657,7 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
             return File(
                 file=FileFile(
                     file_data=item.url,
-                    filename=f'filename.{item.format}',
+                    filename=_chat_filename(item),
                 ),
                 type='file',
             )
@@ -1661,11 +1671,11 @@ class OpenAIChatModel(Model[AsyncOpenAI]):
         else:
             if not profile.get('openai_chat_supports_document_input', True):
                 self._raise_document_input_not_supported_error()
-            downloaded_item = await _download_item(item, data_format='base64_uri', type_format='extension')
+            downloaded_item = await _download_item(item, data_format='base64_uri')
             return File(
                 file=FileFile(
                     file_data=downloaded_item['data'],
-                    filename=f'filename.{downloaded_item["data_type"]}',
+                    filename=_chat_filename(item),
                 ),
                 type='file',
             )

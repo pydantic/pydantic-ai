@@ -4198,11 +4198,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             )
         elif isinstance(item, DocumentUrl):
             if item.force_download:
-                downloaded = await _download_item(item, data_format='base64_uri', type_format='extension')
+                downloaded = await _download_item(item, data_format='base64')
                 return ResponseInputFileContentParam(
                     type='input_file',
-                    file_data=downloaded['data'],
-                    filename=f'filename.{downloaded["data_type"]}',
+                    file_data=_file_data_uri(downloaded['data_type'], downloaded['data']),
+                    filename=f'filename.{item.format}',
                 )
             return ResponseInputFileContentParam(
                 type='input_file',
@@ -4418,6 +4418,11 @@ def uploaded_file_to_response_content(
     return ResponseInputFileContentParam(type='input_file', file_id=item.file_id)
 
 
+def _file_data_uri(media_type: str, data: str) -> str:
+    """An `input_file` data URL. The API rejects one whose media type has parameters."""
+    return f'data:{_utils.without_media_type_parameters(media_type)};base64,{data}'
+
+
 def binary_content_to_response_content(
     item: BinaryContent, context: str, *, model_name: str
 ) -> ResponseInputMediaParam:
@@ -4434,7 +4439,7 @@ def binary_content_to_response_content(
     elif item.is_document:
         return ResponseInputFileContentParam(
             type='input_file',
-            file_data=item.data_uri,
+            file_data=_file_data_uri(item.media_type, item.base64),
             filename=f'filename.{item.format}',
         )
     elif item.is_audio:
