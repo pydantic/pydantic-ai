@@ -529,7 +529,7 @@ class VideoUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        if format := _video_format_lookup.get(_utils.without_media_type_parameters(self.media_type)):
+        if format := _video_format_lookup.get(self.media_type):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -578,7 +578,7 @@ class AudioUrl(FileUrl):
     @property
     def format(self) -> AudioFormat:
         """The file format of the audio file."""
-        if format := _audio_format_lookup.get(_utils.without_media_type_parameters(self.media_type)):
+        if format := _audio_format_lookup.get(self.media_type):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -626,7 +626,7 @@ class ImageUrl(FileUrl):
 
         The choice of supported formats were based on the Bedrock Converse API. Other APIs don't require to use a format.
         """
-        if format := _image_format_lookup.get(_utils.without_media_type_parameters(self.media_type)):
+        if format := _image_format_lookup.get(self.media_type):
             return format
         raise ValueError(f'Unknown media type: {self.media_type}')
 
@@ -671,10 +671,7 @@ class DocumentUrl(FileUrl):
     @property
     def format(self) -> str:
         """The file format of the document, such as `'pdf'` or `'pptx'`: the extension its media type is known by."""
-        # With its parameters first: a parameterized `application/*` type is `'bin'`.
-        if format := _document_format(self.media_type) or _document_format(
-            _utils.without_media_type_parameters(self.media_type)
-        ):
+        if format := _document_format(self.media_type):
             return format
         raise ValueError(f'Unknown document media type: {self.media_type}')
 
@@ -1000,7 +997,10 @@ class BinaryContent:
     @property
     def format(self) -> str:
         """The file format of the binary content."""
-        media_type = _utils.without_media_type_parameters(self.media_type)
+        # Parameters such as `;charset=utf-8` don't change the format.
+        media_type = self.media_type
+        if ';' in media_type:
+            media_type = media_type.split(';', 1)[0].strip()
         if self.is_audio:
             format = _audio_format_lookup.get(media_type)
         elif self.is_image:
@@ -1251,7 +1251,7 @@ class UploadedFile:
         Maps media types to format strings (e.g. `'image/png'` -> `'png'`). Covers image, video,
         audio, and document types. Currently used by Bedrock, which requires explicit format strings.
         """
-        media_type = _utils.without_media_type_parameters(self.media_type)
+        media_type = self.media_type
         try:
             if media_type.startswith('image/'):
                 return _image_format_lookup[media_type]
@@ -1262,7 +1262,7 @@ class UploadedFile:
             else:
                 return _document_format_lookup[media_type]
         except KeyError as e:
-            raise ValueError(f'Unknown media type: {self.media_type}') from e
+            raise ValueError(f'Unknown media type: {media_type}') from e
 
     __repr__ = _utils.dataclasses_no_defaults_repr
 

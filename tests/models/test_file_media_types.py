@@ -21,7 +21,7 @@ import pytest
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
-from pydantic_ai import Agent, AudioUrl, BinaryContent, DocumentUrl, messages as _messages
+from pydantic_ai import Agent, AudioUrl, BinaryContent, messages as _messages
 from pydantic_ai.exceptions import ModelFeatureUnsupportedError
 from pydantic_ai.models import Model
 
@@ -36,7 +36,6 @@ with try_import() as openai_available:
     from openai.types.chat.chat_completion_message_tool_call import Function
 
     from pydantic_ai.models.openai import OpenAIChatModel
-    from pydantic_ai.profiles.openai import OpenAIModelProfile
     from pydantic_ai.providers.openai import OpenAIProvider
 
     from .mock_openai import MockOpenAI, completion_message, get_mock_chat_completion_kwargs
@@ -325,26 +324,16 @@ async def test_openai_chat_sends_a_yaml_structured_suffix_document_as_a_file(
 
 
 @pytest.mark.skipif(not openai_available(), reason='openai not installed')
-@pytest.mark.parametrize('source', ['binary', 'file_url', 'downloaded_url'])
-async def test_openai_chat_filename_of_a_document_whose_media_type_has_parameters(
-    allow_model_requests: None, source: str
-):
+async def test_openai_chat_filename_of_a_document_whose_media_type_has_parameters(allow_model_requests: None):
     """A PDF typed with parameters is sent as `filename.bin`, which Chat Completions reads.
 
-    Not a VCR test: it pins the filename on the wire for three sources, which cassette matching doesn't check.
+    Not a VCR test: it pins the filename on the wire, which cassette matching doesn't check.
     """
-    media_type = 'application/pdf;charset=binary'
-    if source == 'binary':
-        document = BinaryContent(b'%PDF', media_type=media_type)
-    else:
-        document = DocumentUrl('https://example.com/a', media_type=media_type)
-    profile = OpenAIModelProfile(openai_chat_supports_file_urls=source == 'file_url')
+    document = BinaryContent(b'%PDF', media_type='application/pdf;charset=binary')
     mock_client = MockOpenAI.create_mock(completion_message(ChatCompletionMessage(content='ok', role='assistant')))
-    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client), profile=profile)
+    model = OpenAIChatModel('gpt-4o', provider=OpenAIProvider(openai_client=mock_client))
 
-    with patch('pydantic_ai.models._download_within_request_budget') as download:
-        download.return_value = httpx2.Response(200, content=b'%PDF')
-        await Agent(model).run(['What is this file?', document])
+    await Agent(model).run(['What is this file?', document])
 
     [message] = get_mock_chat_completion_kwargs(mock_client)[0]['messages']
     assert [part['file']['filename'] for part in message['content'] if part['type'] == 'file'] == ['filename.bin']
