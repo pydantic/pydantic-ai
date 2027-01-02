@@ -25,13 +25,17 @@ reason.
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 
 from .usage import RequestUsage, RunUsage
 
-__all__ = ('accumulate', 'record_request', 'record_tool_call', 'record_usage')
+if TYPE_CHECKING:
+    from .messages import ModelRequestAttempt
+
+__all__ = ('accumulate', 'record_attempts_usage', 'record_request', 'record_tool_call', 'record_usage')
 
 _active: ContextVar[RunUsage | None] = ContextVar['RunUsage | None']('pydantic_ai.usage_attribution', default=None)
 
@@ -75,3 +79,14 @@ def record_usage(usage: RunUsage, recorded: RunUsage | RequestUsage) -> None:
     usage.incr(recorded)
     if (run_usage := _active.get()) is not None:
         run_usage.incr(recorded)
+
+
+def record_attempts_usage(usage: RunUsage, attempts: Sequence[ModelRequestAttempt] | None) -> None:
+    """Record the usage of attempts that failed before a response, such as responses a `FallbackModel` rejected.
+
+    Only their tokens and cost are recorded: a failed attempt isn't a response the agent acted on, so it
+    doesn't count as a request towards [`UsageLimits.request_limit`][pydantic_ai.usage.UsageLimits.request_limit].
+    """
+    for attempt in attempts or ():
+        if attempt.usage is not None:
+            record_usage(usage, attempt.usage)
