@@ -53,6 +53,9 @@ A [`Citation`][pydantic_ai.messages.Citation] has:
     - `None` means the provider didn't say which text the citation is about. OpenAI file citations, for example, only
       give a position, which is kept in the part's `provider_details['citations']`.
 
+With Anthropic, if a fetched page and a document you sent have the same text at the cited position, the source can name
+the page; the raw citation, with its `document_index`, is in the part's `provider_details['citations']`.
+
 ```python {title="render_citations.py"}
 from pydantic_ai import (
     Agent,

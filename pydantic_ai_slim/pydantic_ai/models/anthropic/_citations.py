@@ -169,6 +169,8 @@ def fetched_page_url(
     """
     if not citation.cited_text:
         return None
+    # Known limit: only the text is compared, so a citation of a sent document with the same text at this range gets the
+    # page's URL. `document_index` isn't used: it counts every document in the request, which `batch_decode()` lacks.
     start, end = citation.start_char_index, citation.end_char_index
     for pages in (fetched_pages, fallback_pages):
         if urls := {url for url, page in pages if page[start:end] == citation.cited_text}:

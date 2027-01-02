@@ -21,6 +21,7 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentStreamEvent,
+    BinaryContent,
     Citation,
     ContentCitationAnchor,
     DeferredToolResults,
@@ -77,6 +78,7 @@ with try_import() as imports_successful:
         AsyncAnthropicVertex,
     )
     from anthropic.types.beta import (
+        BetaCitationCharLocation,
         BetaCodeExecutionResultBlock,
         BetaCodeExecutionToolResultBlock,
         BetaContentBlock,
@@ -1382,6 +1384,66 @@ async def test_anthropic_citations_of_an_uploaded_file_keep_their_file_id(allow_
                 anchor=ContentCitationAnchor(start=0, end=len('A framework.')),
             )
         ]
+
+
+async def test_anthropic_citation_of_sent_document_can_name_a_fetched_page(allow_model_requests: None):
+    """Pins a known limit, not wanted behavior: a cited sent document gets an earlier page's URL if their text matches.
+
+    The raw citation keeps the `document_index` of the sent document.
+
+    Not a VCR test: it needs Anthropic to cite one of two identical texts, and a recording pins only one answer.
+    """
+    quote = 'Page A text.'
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('Fetch https://example.com/.')]),
+        ModelResponse(
+            parts=[
+                NativeToolReturnPart(
+                    'web_fetch',
+                    {
+                        'type': 'web_fetch_result',
+                        'url': 'https://example.com/',
+                        'content': {
+                            'type': 'document',
+                            'source': {'type': 'text', 'media_type': 'text/plain', 'data': quote},
+                        },
+                    },
+                    'srvtoolu_1',
+                    provider_name='anthropic',
+                )
+            ],
+            provider_name='anthropic',
+        ),
+        ModelRequest(
+            parts=[UserPromptPart(['What does the file say?', BinaryContent(quote.encode(), media_type='text/plain')])]
+        ),
+    ]
+    citation = BetaCitationCharLocation(
+        type='char_location', cited_text=quote, document_index=1, start_char_index=0, end_char_index=len(quote)
+    )
+    client = MockAnthropic.create_mock(
+        completion_message(
+            [BetaTextBlock(type='text', text='It says so.', citations=[citation])],
+            BetaUsage(input_tokens=5, output_tokens=6),
+        )
+    )
+    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
+
+    response = await model.request(history, AnthropicModelSettings(citations=True), ModelRequestParameters())
+
+    assert response.parts == [
+        TextPart(
+            content='It says so.',
+            provider_name='anthropic',
+            provider_details={'citations': [citation.model_dump(mode='json')]},
+            citations=[
+                Citation(
+                    sources=[WebCitationSource(url='https://example.com/', excerpts=[quote])],
+                    anchor=ContentCitationAnchor(start=0, end=11),
+                )
+            ],
+        )
+    ]
 
 
 @pytest.mark.vcr()
