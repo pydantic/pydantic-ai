@@ -81,8 +81,10 @@ from pydantic_ai._instrumentation import (
     include_content_ctx,
     model_request_parameters_attributes,
     open_request_policy,
+    redact_binary_content,
     serialize_any,
     span_include_content,
+    tool_result_otel_value,
 )
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -443,6 +445,20 @@ class _HidesFieldIf(BaseModel):
     hidden: str = Field(default='SENTINEL-excluded', exclude_if=lambda _: True)
 
 
+class _HidesFieldMapping(BaseModel, Mapping[str, object]):
+    data: object = 1
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+    def __getitem__(self, key: str) -> object:
+        return getattr(self, key)
+
+    def __iter__(self):
+        return iter(('data', 'hidden'))
+
+    def __len__(self) -> int:
+        return 2
+
+
 @dataclass
 class _HidesFieldStandardDataclass:
     data: object = int
@@ -628,6 +644,16 @@ async def _recorded_final_result(value: object) -> object:
 async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type(value: object) -> None:
     """Not a VCR test: the value is run metadata, which no provider sees."""
     assert await _recorded_run_metadata(value) == 'Unable to serialize: dict'
+
+
+def test_mapping_model_keeps_excluded_fields_hidden_in_traces() -> None:
+    model = _HidesFieldMapping()
+    settings = InstrumentationSettings(include_binary_content=False)
+
+    for value in (redact_binary_content(model, settings), tool_result_otel_value(model, settings)):
+        assert isinstance(value, _HidesFieldMapping)
+        serialized = serialize_any(value)
+        assert serialized == {'data': 1}
 
 
 @pytest.mark.parametrize(

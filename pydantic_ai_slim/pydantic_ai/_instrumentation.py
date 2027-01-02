@@ -467,7 +467,7 @@ def _replace_binary_content(
         return media_part(value)
     identity = id(value)
     if not isinstance(value, (BinaryContent, BaseToolReturnPart, ToolReturn, DeferredToolRequests)):
-        if isinstance(value, list | tuple | Mapping):
+        if isinstance(value, list | tuple | Mapping) and not isinstance(value, BaseModel):
             return _replace_in_container(value, active, media_part, redact)  # pyright: ignore[reportUnknownArgumentType]
         return value
     if identity in active:
