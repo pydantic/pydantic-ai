@@ -3122,9 +3122,55 @@ async def test_saved_report_stale_files_loads_in_builds_with_and_without_the_fea
     await second.close('exit')
 
 
+def test_legacy_model_label_edits_preserve_saved_overrides(tmp_path: Path) -> None:
+    """Not a VCR test: settings persistence and validation make no model request."""
+    path = tmp_path / 'config.db'
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute('CREATE TABLE models (name TEXT PRIMARY KEY)')
+        connection.execute('CREATE TABLE model_settings (model TEXT PRIMARY KEY, settings_json TEXT NOT NULL)')
+        connection.execute('INSERT INTO models VALUES (?)', ('openai:deployment',))
+        connection.execute(
+            'INSERT INTO model_settings VALUES (?, ?)',
+            (
+                'openai:deployment',
+                '{"max_tokens":64,"api_key":"WORK","custom_params":{"extra_body.flag":true},"future_native":"keep"}',
+            ),
+        )
+        connection.execute('PRAGMA user_version = 1')
+    store = SettingsStore(path)
+    source = ModelSettingsSource(store, 'openai:deployment')
+    rows = {row.key: row for row in source.rows()}
+    assert source.current(rows['display_name']) == ''
+    source.apply(rows['display_name'], 'Work')
+    source.apply(rows['max_tokens'], '128')
+    assert store.model_settings('openai:deployment')['display_name'] == 'Work'
+    source.reset(rows['display_name'])
+    reopened = SettingsStore(path)
+    assert 'openai:deployment' in reopened.models()
+    assert reopened.model_settings('openai:deployment') == {
+        'max_tokens': 128,
+        'api_key': 'WORK',
+        'custom_params': {'extra_body.flag': True},
+        'future_native': 'keep',
+    }
+    assert SettingsStore(path).model_settings('openai:deployment') == reopened.model_settings('openai:deployment')
+    # Downgrade direction: a labelled row's `display_name` never reaches a request, and a
+    # non-label edit preserves it (with the unknown future key) for an older build to read.
+    source.apply(rows['display_name'], 'Work')
+    requested = model_settings_from_json(store.model_settings('openai:deployment')).model_dump(exclude_none=True)
+    assert 'display_name' not in requested
+    assert requested['max_tokens'] == 128
+    source.apply(rows['max_tokens'], '256')
+    downgraded = SettingsStore(path).model_settings('openai:deployment')
+    assert downgraded['display_name'] == 'Work'
+    assert downgraded['future_native'] == 'keep'
+    assert downgraded['max_tokens'] == 256
+
+
 def test_settings_store_creates_owner_only_directory_and_database(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Not a VCR test: settings persistence and validation make no model request."""
     path = tmp_path / 'nested' / 'pax' / 'config.db'
     real_connect = sqlite3.connect
     checked = False

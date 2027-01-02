@@ -43,7 +43,16 @@ from pydantic_ai_pax.models.chains import settings_model
 from pydantic_ai_pax.models.model_catalog import check_installed
 from pydantic_ai_pax.models.model_options import model_options, validate_model_options
 from pydantic_ai_pax.models.model_settings import ModelSettingsForm
-from pydantic_ai_pax.models.profiles import ModelRef, base_model, parse_model, provider_of, with_profile
+from pydantic_ai_pax.models.profiles import (
+    ModelRef,
+    base_model,
+    has_profile,
+    is_pooled,
+    parse_model,
+    provider_of,
+    same_account,
+    with_profile,
+)
 from pydantic_ai_pax.models.resolver import ModelResolver
 from pydantic_ai_pax.plugins import ModelProvider, PluginLogin
 from pydantic_ai_pax.runtime.session import Session
@@ -72,11 +81,37 @@ def test_model_names_split_into_provider_profile_and_name() -> None:
         provider='google-vertex', profile=None, name='claude@20240620'
     )
     assert parse_model('test') == ModelRef(provider='', profile=None, name='test')
+    assert is_pooled('openai@*:gpt-5') and is_pooled('openai@*')
+    assert not is_pooled('openai@work:gpt-5') and not is_pooled('openai:gpt@5') and not is_pooled('openai@:gpt-5')
+    assert has_profile('openai@work:gpt-5') and has_profile('openai@Bogus:gpt-5')
+    assert not has_profile('openai:gpt-5') and not has_profile('google-vertex:claude@20240620')
     assert provider_of('openai-codex@work:gpt-6') == 'openai-codex'
     assert base_model('openai-codex@work:gpt-6') == 'openai-codex:gpt-6'
     assert base_model('test') == 'test'
     assert with_profile('claude-code:opus', 'work') == 'claude-code@work:opus'
     assert with_profile('claude-code:opus', None) == 'claude-code:opus'
+
+
+@pytest.mark.parametrize(
+    ('left', 'right', 'expected'),
+    [
+        ('openai:a', 'openai:b', True),
+        ('openai@work:a', 'openai@work:b', True),
+        ('openai@default:a', 'openai@default:b', True),
+        ('openai', 'openai-chat', False),
+        ('openai', 'openai:x', False),
+        ('gateway/openai', 'openai', False),
+        ('gateway/openai:a', 'openai:b', False),
+        ('openai:', 'openai@default:', False),
+        ('openai@work', 'openai@home', False),
+        ('openai@work:a', 'openai@home:b', False),
+        ('openai@Invalid:a', 'openai@Invalid:b', True),
+        ('openai@Invalid:a', 'openai:b', False),
+    ],
+)
+def test_same_account_matches_the_written_prefix_compare(left: str, right: str, expected: bool) -> None:
+    """Not a VCR test: it tests local model-identity parsing/matching and makes no provider request."""
+    assert same_account(left, right) is expected
 
 
 @pytest.mark.parametrize('model', ['openai@:gpt-5', 'openai@Work:gpt-5', 'openai@a.b:gpt-5', 'openai@-x:gpt-5'])

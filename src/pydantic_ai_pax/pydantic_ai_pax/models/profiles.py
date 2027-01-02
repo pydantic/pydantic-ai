@@ -8,6 +8,7 @@ read, so model IDs that contain `@` themselves, such as Vertex's `claude-...@202
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 _NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,31}')
 
@@ -94,3 +95,45 @@ def with_profile(model: str, profile: str | None) -> str:
         return model
     prefix, _, name = model.partition(':')
     return f'{prefix}@{profile}:{name}'
+
+
+def is_pooled(model: str) -> bool:
+    """Whether `model` names every profile of its provider (`@*`); a malformed profile is not pooled."""
+    try:
+        return split_profile(model.partition(':')[0])[1] == ALL
+    except ValueError:
+        return False
+
+
+def same_account(left: str, right: str) -> bool:
+    """Whether two model names name the same provider account, as written.
+
+    A malformed profile falls back to the written prefix; a name without a provider never matches.
+    """
+    try:
+        left_ref, right_ref = parse_model(left), parse_model(right)
+    except ValueError:
+        return left.partition(':')[0] == right.partition(':')[0]
+    return bool(left_ref.provider and right_ref.provider) and left_ref.account == right_ref.account
+
+
+def has_profile(model: str) -> bool:
+    """Whether `model` carries a profile part; a malformed profile counts as carrying one."""
+    try:
+        return split_profile(model.partition(':')[0])[1] is not None
+    except ValueError:
+        return True
+
+
+def bare_identity(text: str) -> bool:
+    """One non-blank identity token: no spaces or control characters."""
+    return bool(text.strip()) and text.isprintable() and not any(c.isspace() for c in text)
+
+
+def connection_candidates(model: str) -> dict[Literal['base_url', 'api_key'], tuple[str, ...]]:
+    """Saved connection lookup order for a model, shared by resolution and identity edits."""
+    plain = base_model(model)
+    return {
+        'base_url': tuple(dict.fromkeys((model, with_profile(plain, ALL), plain))),
+        'api_key': (model, plain) if parse_model(model).profile == DEFAULT else (model,),
+    }
