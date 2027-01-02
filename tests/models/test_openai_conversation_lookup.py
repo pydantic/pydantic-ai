@@ -1301,14 +1301,19 @@ async def test_openai_previous_response_id_auto_resends_without_any_cut_off_resp
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 @pytest.mark.parametrize(
     ('extra_body', 'named_id'),
-    [({'previous_response_id': 'resp_seed'}, 'resp_seed'), ({'input': 'Continue'}, 'resp_cut')],
-    ids=['previous-response-id', 'input'],
+    [
+        ({'previous_response_id': 'resp_seed'}, 'resp_seed'),
+        ({'input': 'Continue'}, 'resp_cut'),
+        ({'conversation': 'conv_1'}, 'resp_cut'),
+    ],
+    ids=['previous-response-id', 'input', 'conversation'],
 )
 async def test_openai_previous_response_id_auto_does_not_resend_over_extra_body(
     allow_model_requests: None, extra_body: dict[str, str], named_id: str
 ):
     """An ID in `extra_body` replaces the chain's, and an `input` there replaces the request's, so a resend would name
-    the ID all the same or lose the history. The refusal is raised after one request.
+    the ID all the same or lose the history. A `conversation` there can't be combined with the chain's ID, and a resend
+    without the ID would write into it. The refusal is raised after one request.
 
     A mock transport stands in for a cassette: no real provider drops a stream on demand.
     """

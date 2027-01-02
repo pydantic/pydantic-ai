@@ -2182,7 +2182,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             and self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
             and given_settings.get('openai_previous_response_id') == 'auto'
             and isinstance(create_params.get('previous_response_id'), str)
-            and not _extra_body_replaces_chain(given_settings)
+            and not _extra_body_rules_out_resend(given_settings)
         )
 
     async def _resend_history(
@@ -2315,7 +2315,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             or not isinstance(previous_response_id, str)
         ):
             return False
-        if _extra_body_replaces_chain(given_settings):
+        if _extra_body_rules_out_resend(given_settings):
             return False
         # An `'auto'` request only names a response that's in the history.
         response = next(
@@ -4745,11 +4745,16 @@ def binary_content_to_response_content(
         raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
 
 
-def _extra_body_replaces_chain(given_settings: OpenAIResponsesModelSettings) -> bool:
-    """Whether `extra_body` overrides what a resend changes, so sending the request again can't help.
+def _extra_body_rules_out_resend(given_settings: OpenAIResponsesModelSettings) -> bool:
+    """Whether `extra_body` sets a field that a resend can't work with, so the refusal is raised instead.
 
     A `previous_response_id` there replaces the chain's, so a resend would name it all the same. An `input` there
-    replaces the request's, so a resend that changes the previous response would lose the history.
+    replaces the request's, so a resend that changes the previous response would lose the history. A `conversation`
+    there can't be combined with a `previous_response_id`
+    (https://developers.openai.com/api/reference/resources/responses/methods/create), so the request is refused, and a
+    resend without the ID would write into the conversation.
     """
     extra_body = given_settings.get('extra_body')
-    return _utils.is_body_mapping(extra_body) and bool({'previous_response_id', 'input'} & extra_body.keys())
+    return _utils.is_body_mapping(extra_body) and bool(
+        {'previous_response_id', 'input', 'conversation'} & extra_body.keys()
+    )
