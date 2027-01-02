@@ -947,8 +947,10 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         models: Mapping[str, Model] | None = None,
         event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
         name: str | None = None,
+        ensure_workspace_on_start: bool = True,
     ) -> None:
         self.name: str = name or ''
+        self._ensure_workspace_on_start = ensure_workspace_on_start
         self._agent: AbstractAgent[Any, Any] | None = None
         self._extra_models: dict[str, Model] = dict(models) if models else {}
         self._models_by_id: dict[str, Model] = {}
@@ -1018,12 +1020,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             return bound
         return CombinedCapability([*companions, bound])
 
+    @property
+    def ensure_workspace_on_start(self) -> bool:
+        """Whether to ensure the run's workspace before the first model request (`WorkspaceEnsurer`)."""
+        return self._ensure_workspace_on_start
+
     def _companion_capabilities(self) -> list[AbstractCapability[AgentDepsT]]:
         """Capabilities to compose around the bound copy, outermost first."""
         companions: list[AbstractCapability[AgentDepsT]] = []
         if self._wrapper_toolset_leaf_ids:
             companions.append(_WrapperToolsetLeafRecorder(self))
-        if self._bound_workspace_operation is not None:
+        if self._bound_workspace_operation is not None and self._ensure_workspace_on_start:
             companions.append(WorkspaceEnsurer())
         return companions
 
@@ -2125,6 +2132,18 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         counts[kind] += 1
         return _unit_key(kind, ctx.run_id, index)
 
+    def _execution_container_id(self) -> str | None:
+        """Identity of the currently executing durable container (workflow), or `None` when not applicable."""
+        return None
+
+    def _has_unensured_workspace(self, ctx: RunContext[AgentDepsT]) -> bool:
+        """Whether lazy workspace creation is enabled and the run's workspace has not been ensured yet."""
+        return (
+            not self._ensure_workspace_on_start
+            and isinstance(ctx.workspace, DurableWorkspace)
+            and not ctx.workspace._is_ensured  # pyright: ignore[reportPrivateUsage]
+        )
+
     async def before_node_run(
         self, ctx: RunContext[AgentDepsT], *, node: AgentNode[AgentDepsT]
     ) -> AgentNode[AgentDepsT]:
@@ -2138,7 +2157,11 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             # `prepare_tools` runs them one at a time instead.
             self._undispatched_runs.add(self._run_scope(ctx))
             return node
-        if manager.get_parallel_execution_mode() == 'sequential' or not self.isolates_tool_calls(ctx):
+        if (
+            manager.get_parallel_execution_mode() == 'sequential'
+            or not self.isolates_tool_calls(ctx)
+            or self._has_unensured_workspace(ctx)
+        ):
             return node
         concurrent = [
             (call, tool_def)
@@ -2178,8 +2201,9 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
         if not self.in_durable_context or not self.isolates_tool_calls(ctx):
             return tool_defs
         resumed = self._run_scope(ctx) in self._undispatched_runs
+        unensured = self._has_unensured_workspace(ctx)
         return [
-            replace(tool_def, sequential=True) if resumed or tool_def.durable is False else tool_def
+            replace(tool_def, sequential=True) if resumed or unensured or tool_def.durable is False else tool_def
             for tool_def in tool_defs
         ]
 

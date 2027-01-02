@@ -324,6 +324,7 @@ class DurableWorkspace(WrapperWorkspace):
         self._ref: WorkspaceRef | None = None
         self._working_dir: str | None = None
         self._ensure_lock = anyio.Lock()
+        self._owner_container_id: str | None = durability._execution_container_id()  # pyright: ignore[reportPrivateUsage]
 
     @property
     def ref(self) -> WorkspaceRef | None:
@@ -444,6 +445,11 @@ class DurableWorkspace(WrapperWorkspace):
             raise_error(result.error)
         return result
 
+    @property
+    def _is_ensured(self) -> bool:
+        """Whether `ensure` has already completed for this run's workspace."""
+        return self._working_dir is not None
+
     async def _ensure(self, ctx: RunContext[Any] | None = None) -> None:
         """Run `ensure` once for the run, under a lock so parallel first calls share one environment."""
         if self._working_dir is not None:
@@ -451,6 +457,18 @@ class DurableWorkspace(WrapperWorkspace):
         async with self._ensure_lock:
             if self._working_dir is not None:
                 return
+            current_container = self._durability._execution_container_id()  # pyright: ignore[reportPrivateUsage]
+            if (
+                not self._durability.ensure_workspace_on_start
+                and self._owner_container_id is not None
+                and current_container is not None
+                and current_container != self._owner_container_id
+            ):
+                raise UserError(
+                    'Cannot lazily ensure a parent run workspace from inside a concurrent unit when '
+                    '`ensure_workspace_on_start=False`. Ensure the workspace in the parent workflow first or use '
+                    '`ensure_workspace_on_start=True`.'
+                )
             if ctx is not None:
                 self._ctx = ctx
             ref = self.wrapped.ref
