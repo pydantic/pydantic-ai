@@ -1500,7 +1500,7 @@ agent = Agent(
 1. Your own `activity_config` replaces the default one, so set its timeout again.
 2. Each activity is attempted at most 3 times. The workflow then gets the error.
 
-`schedule_to_close_timeout` limits the total time over all attempts. A `retry_policy` in a more specific [activity configuration](#activity-configuration) (model, toolset or tool) replaces the one from `activity_config`; the two aren't merged, and Pydantic AI still adds its own non-retryable error types. A more specific `retry_policy` that doesn't set `maximum_attempts` therefore has no attempt limit.
+`schedule_to_close_timeout` limits the total time over all attempts. Activity configurations are merged key by key, so a `retry_policy` in a more specific [activity configuration](#activity-configuration) (model, toolset or tool) replaces the whole `RetryPolicy` from `activity_config`, though Pydantic AI still adds its own non-retryable error types. A more specific `retry_policy` that doesn't set `maximum_attempts` therefore has no attempt limit.
 
 An exception a tool raises, other than a control-flow exception like `ModelRetry` or `ToolFailed`, reaches workflow code as Temporal's `ActivityError`, or as a `ChildWorkflowError` for a tool that runs as a [child workflow](#child-workflows), with the original exception's class name in `cause.type`.
 
