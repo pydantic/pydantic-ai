@@ -9,7 +9,7 @@ import sys
 import threading
 import weakref
 from collections import Counter
-from collections.abc import AsyncIterable, Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -55,6 +55,7 @@ from pydantic_ai.capabilities import (
     LocalWorkspace,
     ModelFallback,
     ResolveModelId,
+    ValidatedToolArgs,
     WindowsWorkspace,
     WrapperCapability,
 )
@@ -82,7 +83,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.output import OutputSpec
 from pydantic_ai.settings import ModelSettings, merge_model_settings
-from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDefinition
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import (
     LocalWorkspaceBackend,
@@ -420,6 +421,29 @@ class _RunStarted(AbstractCapability[DepsT]):
 
     async def before_run(self, ctx: RunContext[DepsT]) -> None:
         self.started()
+
+
+@dataclass
+class _HeldCallWatch(AbstractCapability[DepsT]):
+    """Tells `checkpoint` when a saved approval pause stops proving that its calls have not started."""
+
+    checkpoint: PendingCheckpoint
+
+    async def before_run(self, ctx: RunContext[DepsT]) -> None:
+        self.checkpoint.watch()
+
+    async def before_model_request(
+        self, ctx: RunContext[DepsT], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        self.checkpoint.moved_on()
+        return request_context
+
+    async def before_tool_execute(
+        self, ctx: RunContext[DepsT], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+    ) -> ValidatedToolArgs:
+        if ctx.tool_call_approved:
+            self.checkpoint.moved_on()
+        return args
 
 
 @dataclass
@@ -1719,6 +1743,8 @@ UNKNOWN_OUTCOME_TOOL_RETURN = (
 )
 """What the model is told about a call a stopped turn left running, when no tool effect recorded how it ended."""
 
+_NOT_RUN_TOOL_RETURN = 'This tool call was held for approval when the turn stopped. It did not run.'
+
 
 def _stopped_call_result(effect: ToolEffectRecord | None) -> tuple[str, Literal['interrupted', 'failed']]:
     """What the model is told about a call a stopped turn left running, and the result's outcome, given its effect."""
@@ -1774,18 +1800,24 @@ def _unanswered_calls(response: ModelResponse, requests: Sequence[ModelRequest])
 
 
 def close_stopped_tool_calls(
-    messages: Sequence[ModelMessage], calls: Sequence[ToolCallPart], effects: Mapping[str, ToolEffectRecord]
+    messages: Sequence[ModelMessage],
+    calls: Sequence[ToolCallPart],
+    effects: Mapping[str, ToolEffectRecord],
+    *,
+    not_run: Collection[str] = (),
 ) -> list[ModelMessage]:
     """`messages` with a result for each of `calls`, so no later run executes them again.
 
-    The result says how the call ended when its tool effect in `effects` recorded that, and that its outcome is
-    unknown otherwise.
+    The result says how the call ended when its tool effect in `effects` recorded that, that it did not run when
+    `not_run` holds its ID, and that its outcome is unknown otherwise.
     """
     if not calls:
         return list(messages)
     returns: list[ModelRequestPart] = []
     for call in calls:
         content, outcome = _stopped_call_result(effects.get(call.tool_call_id))
+        if content == UNKNOWN_OUTCOME_TOOL_RETURN and call.tool_call_id in not_run:
+            content = _NOT_RUN_TOOL_RETURN
         returns.append(
             ToolReturnPart(
                 tool_name=call.tool_name,
@@ -2804,7 +2836,12 @@ class Session(Generic[DepsT, OutputT]):
         return messages, '', None
 
     async def _close_stopped_calls(
-        self, messages: Sequence[ModelMessage], *, run_id: str | None, response_ran: bool
+        self,
+        messages: Sequence[ModelMessage],
+        *,
+        run_id: str | None,
+        response_ran: bool,
+        not_run: Collection[str] = (),
     ) -> tuple[list[ModelMessage], tuple[str, ...]]:
         """`messages` with the calls a stopped turn may have left running closed, and the tools of the unknown ones.
 
@@ -2825,9 +2862,10 @@ class Session(Generic[DepsT, OutputT]):
         unknown = tuple(
             call.tool_name
             for call in calls
-            if (effect := effects.get(call.tool_call_id)) is None or effect.status == 'started'
+            if call.tool_call_id not in not_run
+            and ((effect := effects.get(call.tool_call_id)) is None or effect.status == 'started')
         )
-        return close_stopped_tool_calls(messages, calls, effects), unknown
+        return close_stopped_tool_calls(messages, calls, effects, not_run=not_run), unknown
 
     def check_workspace(self, workspace: str) -> None:
         """Refuse a conversation from another directory unless the `/resume` browser confirmed it."""
@@ -3496,6 +3534,7 @@ class Session(Generic[DepsT, OutputT]):
             peers,
             ClampOversizedParts[DepsT](),
             RetryOversizedParts[DepsT](),
+            _HeldCallWatch[DepsT](self._checkpoint),
         ]
         if self.shell_jobs is not None:
             capabilities.append(self.shell_jobs.reports())
@@ -3814,7 +3853,10 @@ class Session(Generic[DepsT, OutputT]):
         try:
             with move_on_after(5, shield=True):
                 self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
-                    self._messages, run_id=run_id, response_ran=False
+                    self._messages,
+                    run_id=run_id,
+                    response_ran=False,
+                    not_run=await self._checkpoint.calls_not_run(run_id),
                 )
                 # In the history, so every later commit, run and restart carries it. Every cancel comes from the
                 # user or a supervisor today (Esc, Ctrl+C, `host.interrupt`, closing Pax): a new source that
@@ -3833,6 +3875,8 @@ class Session(Generic[DepsT, OutputT]):
         self._report_setup_errors(exc)
         if self.model_cooldowns is not None:
             self.model_cooldowns.record_error(model_name, exc)
+        # Read first: `clear` deletes the row that vouches for them.
+        not_run = await self._checkpoint.calls_not_run(run_id)
         await self._checkpoint.clear()
         # A stored session keeps every failed turn. Without a store, keep one only once the model answered
         # (any tool it ran follows an answer), so a request that fails outright (a 400, an auth error) is
@@ -3844,7 +3888,7 @@ class Session(Generic[DepsT, OutputT]):
             self._mark_interrupted()
             # A call the turn left running may have had its effect: it gets a result saying so, never a second run.
             self._messages, self.unknown_outcome_calls = await self._close_stopped_calls(
-                self._messages, run_id=run_id, response_ran=False
+                self._messages, run_id=run_id, response_ran=False, not_run=not_run
             )
             # A kept refusal (`_with_skip_response`) already ends the history with why the turn stopped.
             if not (isinstance(exc, SkipModelRequest) and isinstance(self._messages[-1], ModelResponse)):

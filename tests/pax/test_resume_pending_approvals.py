@@ -5,8 +5,9 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 import anyio
@@ -16,10 +17,21 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
-from pydantic_ai import Agent, DeferredToolRequests, RunContext, SkipModelRequest, Tool, ToolDenied, ToolFailed
+from pydantic_ai import (
+    Agent,
+    ApprovalRequired,
+    DeferredToolRequests,
+    RunContext,
+    SkipModelRequest,
+    Tool,
+    ToolDenied,
+    ToolFailed,
+)
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability, HandleDeferredToolCalls, ValidatedToolArgs
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import (
+    AgentStreamEvent,
+    DeferredToolResultsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -29,7 +41,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import AgentInfo
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import DeferredToolResults, ToolApproved, ToolDefinition
 from pydantic_ai_harness.ask_user import (
     AskUser,
@@ -46,12 +58,14 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import Plugin, PluginHost, TurnStart, load_plugin
 from pydantic_ai_pax.runtime.pending_deferred import (
+    PendingDeferred,
     PendingDeferredStore,
     pending_notice,
     unanswered_deferred_results,
 )
-from pydantic_ai_pax.runtime.permissions import UNANSWERED, approval_handler
+from pydantic_ai_pax.runtime.permissions import UNANSWERED, ApprovalHandler, approval_handler
 from pydantic_ai_pax.runtime.process import PaxProcess
+from pydantic_ai_pax.runtime.session import UNKNOWN_OUTCOME_TOOL_RETURN
 from pydantic_ai_pax.runtime.session_runtime import SessionRuntime, create_shell
 from pydantic_ai_pax.runtime.sessions import PersistencePlugin
 from pydantic_ai_pax.ui.menus.session_browser import SessionBrowser
@@ -2143,3 +2157,320 @@ async def test_inline_settle_skips_flagged_row_it_did_not_save(
     assert 'Could not delete the answered pending pause yet' in caplog.text
     row = await resumed_store.get(conversation_id)
     assert row is not None and row.cancelled
+
+
+_FOLLOW_UP = 'what happened?'
+_NOT_RUN = 'This tool call was held for approval when the turn stopped. It did not run.'
+
+
+def _call(command: str, call_id: str | None = None) -> ToolCallPart:
+    return ToolCallPart('run_command', {'command': command}, tool_call_id=call_id or command)
+
+
+def _command_tool(started: list[str], running: anyio.Event | None = None, *, returns: Sequence[str] = ()) -> Tool[None]:
+    """A shell tool `Permissions` holds, whose body never returns except for the commands in `returns`."""
+
+    async def run_command(command: str) -> str:
+        started.append(command)
+        if command not in returns:
+            if running is not None:
+                running.set()
+            await anyio.sleep_forever()
+        return f'ran {command}'
+
+    metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell'}
+    return Tool(run_command, metadata=metadata, sequential=True)
+
+
+def _scripted_agent(
+    tools: Sequence[Tool[None]],
+    responses: Sequence[Sequence[ToolCallPart]],
+    read: list[str],
+) -> Agent[None, str]:
+    """An agent making `responses` calls in turn, noting the results the model has when the user follows up."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls | str]:
+        parts = [part for message in messages for part in message.parts]
+        if any(isinstance(part, UserPromptPart) and part.content == _FOLLOW_UP for part in parts):
+            read.extend(str(part.content) for part in parts if isinstance(part, ToolReturnPart))
+            yield 'noted'
+            return
+        made = sum(isinstance(message, ModelResponse) for message in messages)
+        for index, call in enumerate(responses[made]):
+            yield {index: DeltaToolCall(call.tool_name, call.args_as_json_str(), tool_call_id=call.tool_call_id)}
+
+    return Agent(FunctionModel(stream_function=stream), deps_type=type(None), tools=tools)
+
+
+def _approver(asked: list[str], stop: anyio.Event, *, yes: int = 0) -> ApprovalHandler[None]:
+    """Approve the first `yes` questions, then leave the next one open."""
+
+    async def decide(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held.subject)
+        if len(asked) <= yes:
+            return PermissionDecision(approved=True)
+        stop.set()
+        await anyio.sleep_forever()
+        return PermissionDecision(approved=False)  # pragma: no cover
+
+    return approval_handler(decide)
+
+
+async def _stop_then_follow_up(
+    tmp_path: Path,
+    agent: Agent[None, str],
+    stop: anyio.Event,
+    plugins: Sequence[AgentCapability[None]],
+    *,
+    permissions: PermissionMode = 'auto',
+    cancel: bool = True,
+    restart: bool = False,
+) -> PendingDeferred | None:
+    """Stop a turn once `stop` is set, by cancelling it unless it fails itself, then ask what happened.
+
+    Returns the saved pause as it was at the stop.
+    """
+    shell, _ = _shell(tmp_path, tmp_path / 'db', agent, plugins=plugins, permissions=permissions)
+    conversation_id = shell.session.summary.id
+    store = shell.session.pending_deferred_store
+    assert store is not None
+    row: PendingDeferred | None = None
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(shell.run)
+        shell.send_input('clean up')
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await stop.wait()
+        row = await store.get(conversation_id)
+        if cancel:
+            shell.interrupts.cancel(exit_on_repeat=False)
+        if not restart:
+            shell.send_input(_FOLLOW_UP)
+        shell.send_input('/exit')
+    await shell.close('exit')
+    if restart:
+        resumed, _ = _shell(tmp_path, tmp_path / 'db', agent, plugins=plugins, permissions=permissions)
+        resumed.send_input(f'/resume {conversation_id}')
+        resumed.send_input(_FOLLOW_UP)
+        resumed.send_input('/exit')
+        await resumed.run()
+        await resumed.close('exit')
+    return row
+
+
+@pytest.mark.parametrize('how', ['cancelled', 'resumed', 'failed'])
+async def test_call_stopped_at_its_approval_question_did_not_run(tmp_path: Path, how: str) -> None:
+    """The model reads that a held call did not run, and the call is neither run nor asked about again.
+
+    Not a VCR test: it exercises Pax's own history repair around a stopped terminal turn.
+    """
+    started: list[str] = []
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    async def fail(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held.subject)
+        stop.set()
+        raise RuntimeError('the question could not be shown')
+
+    agent = _scripted_agent([_command_tool(started)], [[_call('rm a')]], read)
+    approver = approval_handler(fail) if how == 'failed' else _approver(asked, stop)
+    await _stop_then_follow_up(tmp_path, agent, stop, [approver], cancel=how != 'failed', restart=how == 'resumed')
+
+    assert read == [_NOT_RUN]
+    assert started == []
+    assert asked == ['rm a']
+
+
+async def test_call_approved_before_the_next_question_did_not_run(tmp_path: Path) -> None:
+    """A "yes" to the first of two held calls runs nothing and leaves the saved pause as it was.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    started: list[str] = []
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    agent = _scripted_agent([_command_tool(started)], [[_call('rm a'), _call('rm b')]], read)
+    row = await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop, yes=1)])
+
+    assert row is not None and not row.cancelled
+    assert [call.tool_call_id for call in row.requests.approvals] == ['rm a', 'rm b']
+    assert read == [_NOT_RUN, _NOT_RUN]
+    assert started == []
+    assert asked == ['rm a', 'rm b']
+
+
+async def test_calls_stopped_once_one_has_started_keep_unknown_outcome(tmp_path: Path) -> None:
+    """The saved pause is gone before an approved call starts, so neither call is vouched for.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    started: list[str] = []
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    agent = _scripted_agent([_command_tool(started, stop)], [[_call('rm a'), _call('rm b')]], read)
+    row = await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, anyio.Event(), yes=2)])
+
+    assert row is None
+    assert started == ['rm a']
+    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN, UNKNOWN_OUTCOME_TOOL_RETURN]
+
+
+async def test_failed_delete_of_the_pause_starts_no_approved_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A locked database keeps the saved pause, and the turn fails before any approved call starts.
+
+    Not a VCR test: it injects a database error.
+    """
+    started: list[str] = []
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    async def locked(self: PendingDeferredStore, conversation_id: str) -> None:
+        stop.set()
+        error = sqlite3.OperationalError('database is locked')
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    monkeypatch.setattr(PendingDeferredStore, 'delete', locked)
+    agent = _scripted_agent([_command_tool(started)], [[_call('rm a'), _call('rm b')]], read)
+    await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, anyio.Event(), yes=2)], cancel=False)
+
+    assert started == []
+    assert read == [_NOT_RUN, _NOT_RUN]
+
+
+@dataclass
+class _DropsAnswers(AbstractCapability[None]):
+    async def wrap_run_event_stream(
+        self, ctx: RunContext[None], *, stream: AsyncIterable[AgentStreamEvent]
+    ) -> AsyncIterable[AgentStreamEvent]:
+        async for event in stream:
+            if not isinstance(event, DeferredToolResultsEvent):
+                yield event
+
+
+async def test_pause_left_behind_by_a_started_call_vouches_for_nothing(tmp_path: Path) -> None:
+    """A stream wrapper can keep Pax from seeing the answer, so the saved pause outlives the start of the call.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    started: list[str] = []
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    agent = _scripted_agent([_command_tool(started, stop)], [[_call('rm a')]], read)
+    plugins = [_approver(asked, anyio.Event(), yes=1), _DropsAnswers()]
+    row = await _stop_then_follow_up(tmp_path, agent, stop, plugins)
+
+    assert row is not None
+    assert started == ['rm a']
+    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
+
+
+async def test_only_the_open_pause_of_a_second_round_did_not_run(tmp_path: Path) -> None:
+    """After one held call ran, a later pause vouches for its own calls, one reusing that call's ID included.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    started: list[str] = []
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    rounds = [[_call('rm a', 'x')], [_call('rm b', 'x'), _call('rm c', 'y')]]
+    agent = _scripted_agent([_command_tool(started, returns=['rm a'])], rounds, read)
+    await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop, yes=1)])
+
+    assert read == ['ran rm a', _NOT_RUN, _NOT_RUN]
+    assert started == ['rm a']
+    assert asked == ['rm a', 'rm b']
+
+
+async def test_mixed_response_vouches_for_no_call_that_ran(tmp_path: Path) -> None:
+    """A call that needed no approval keeps its own result, and the response's held call stays unknown.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    def read_notes() -> str:
+        return 'the notes'
+
+    responses = [[ToolCallPart('read_notes', {}, tool_call_id='read-1'), _call('rm a')]]
+    agent = _scripted_agent([Tool(read_notes), _command_tool([])], responses, read)
+    await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop)])
+
+    assert read == ['the notes', UNKNOWN_OUTCOME_TOOL_RETURN]
+
+
+async def test_call_that_asked_from_inside_its_body_keeps_unknown_outcome(tmp_path: Path) -> None:
+    """A tool that acts and then raises `ApprovalRequired` waits in the same approvals as a call that never started.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    effects: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    def publish() -> str:
+        effects.append('uploaded')
+        raise ApprovalRequired
+
+    async def park(ctx: RunContext[None], requests: DeferredToolRequests) -> DeferredToolResults:
+        stop.set()
+        await anyio.sleep_forever()
+        return DeferredToolResults()  # pragma: no cover
+
+    agent = _scripted_agent([Tool(publish)], [[ToolCallPart('publish', {}, tool_call_id='publish-1')]], read)
+    row = await _stop_then_follow_up(tmp_path, agent, stop, [HandleDeferredToolCalls(park)], permissions='full')
+
+    assert row is not None and row.requests.metadata == {}
+    assert effects == ['uploaded']
+    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
+
+
+@pytest.mark.parametrize('case', ['never-asked', 'not-saved', 'unreadable'])
+async def test_call_without_a_saved_pause_keeps_unknown_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Without a saved pause Pax can read, a stopped call's outcome stays unknown.
+
+    Not a VCR test: it injects database faults.
+    """
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+    real_get = PendingDeferredStore.get
+
+    async def skip_save(*args: object, **kwargs: object) -> None:
+        pass
+
+    async def fail_once(self: PendingDeferredStore, conversation_id: str) -> PendingDeferred | None:
+        monkeypatch.setattr(PendingDeferredStore, 'get', real_get)
+        raise sqlite3.OperationalError('disk I/O error')
+
+    if case == 'not-saved':
+        monkeypatch.setattr(PendingDeferredStore, 'save', skip_save)
+    never_asked = case == 'never-asked'
+    agent = _scripted_agent([_command_tool([], stop if never_asked else None)], [[_call('rm a')]], read)
+    shell_plugins = [_approver(asked, stop)]
+    if case == 'unreadable':
+        # Fail the read after the one the helper makes at the stop.
+        async def read_then_fail(self: PendingDeferredStore, conversation_id: str) -> PendingDeferred | None:
+            monkeypatch.setattr(PendingDeferredStore, 'get', fail_once)
+            return await real_get(self, conversation_id)
+
+        monkeypatch.setattr(PendingDeferredStore, 'get', read_then_fail)
+    await _stop_then_follow_up(tmp_path, agent, stop, shell_plugins, permissions='full' if never_asked else 'auto')
+
+    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]

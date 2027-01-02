@@ -36,6 +36,7 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolDenied
+from pydantic_ai_harness.permissions import permission_requests
 from pydantic_ai_harness.step_persistence.conversations import ConversationSummary
 from pydantic_ai_pax.runtime.permissions import UNANSWERED
 from pydantic_ai_pax.runtime.sessions_db import SessionsDb, is_lock_error
@@ -229,6 +230,10 @@ class PendingCheckpoint:
         """Call IDs of the pause this turn saved."""
         self._requests: DeferredToolRequests | None = None
         """The requests of the pause this turn saved, to re-save the row when later content lands at the pause."""
+        self._watched = False
+        """Whether the running turn reports to `moved_on`."""
+        self._answered: DeferredToolRequests | None = None
+        """The last saved requests the run moved past, which `calls_not_run` no longer vouches for."""
 
     def reset(self) -> None:
         """Forget everything about the conversation left behind (cleared, forked or switched)."""
@@ -239,8 +244,44 @@ class PendingCheckpoint:
 
     def end_turn(self) -> None:
         """Stop watching after a turn; a pause it saved is still flagged for the next clear."""
-        self.tracking = False
+        self.tracking = self._watched = False
         self._ids = frozenset()
+
+    def watch(self) -> None:
+        """Note that the running turn calls `moved_on` before an approved call starts and before each model request."""
+        self._watched = True
+
+    def moved_on(self) -> None:
+        """Stop vouching for the saved pause: its row can outlive the start of a call.
+
+        Only the consumer of the run's events deletes the row, so a stream wrapper that drops the answer leaves it
+        behind while the calls run.
+        """
+        self._answered = self._requests
+
+    async def calls_not_run(self, run_id: str | None) -> frozenset[str]:
+        """IDs of the calls `Permissions` holds in this turn's saved pause whose body is known never to have started.
+
+        Empty unless this process saved the pause in `run_id`, the run has not moved past it, and its row is still
+        there.
+        """
+        requests = self._requests
+        if self.store is None or not self._watched or requests is None or requests is self._answered:
+            return frozenset()
+        try:
+            pending = await self.store.get(self._conversation_id())
+        except sqlite3.Error as exc:
+            logging.getLogger(__name__).warning("Could not read the stopped turn's pending pause: %s", exc)
+            return frozenset()
+        # Compared by call ID: metadata does not survive the JSON round trip unchanged.
+        if (
+            pending is None
+            or pending.cancelled
+            or pending.run_id != run_id
+            or [c.tool_call_id for c in pending.requests.approvals] != [c.tool_call_id for c in requests.approvals]
+        ):
+            return frozenset()
+        return frozenset(held.call.tool_call_id for held in permission_requests(requests))
 
     def take(self) -> DeferredToolRequests | None:
         """The restored pause, handed to the turn that answers or fails it."""
