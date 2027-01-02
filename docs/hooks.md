@@ -596,6 +596,8 @@ Error hooks (`*_error` in the `hooks.on` namespace, `on_*_error` on `AbstractCap
 
 They run around failures from the core operation, inside the wrapped handler. Recovery therefore happens before control returns through the `wrap_*` chain: wrappers see the recovered result, and only unrecovered failures propagate out through them. Exceptions from `before_*`, `after_*`, or `wrap_*` are outside the corresponding error hook's scope.
 
+When you consume a run with `async for`, over [`iter()`](agent.md#iterating-over-an-agents-graph) or [`run_stream_events()`][pydantic_ai.agent.AbstractAgent.run_stream_events], a `StopAsyncIteration` that fails the run from a node hook, or from work started with `ctx.in_flight.start()`, is raised as an [`AgentRunError`][pydantic_ai.exceptions.AgentRunError] with the original as its cause, because Python would read `StopAsyncIteration` as the end of the loop. When `async for` or `anext()` drives an `iter()` run, `on_run_error` and `wrap_run` get that `AgentRunError` too. With `run_stream_events()`, `run()` or `next()`, they get the original error. A hook that should recover however the run is driven handles both types.
+
 See [Error hooks](capabilities/custom.md#error-hooks) for the full pattern and recovery types.
 
 ## Triggering retries with `ModelRetry` and failures with `ToolFailed` {#triggering-retries-with-modelretry}

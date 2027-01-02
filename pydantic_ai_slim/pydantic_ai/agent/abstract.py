@@ -220,7 +220,11 @@ class AgentRunEvents(
             # final event. Awaiting the task here also re-raises any error it failed with, to the consumer.
             await self._receive_stream.aclose()
             self._result_yielded = True
-            result = await self._task
+            try:
+                result = await self._task
+            except StopAsyncIteration as exc:
+                # Raised out of `__anext__`, it would end the stream as if the run had finished.
+                raise exceptions.AgentRunError(_utils.STOP_ASYNC_ITERATION_MESSAGE) from exc
             return AgentRunResultEvent(result)
 
     def cancel(self) -> None:

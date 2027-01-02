@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+import traceback
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -37,15 +38,18 @@ from pydantic_ai.capabilities.abstract import (
     AgentNode,
     NodeResult,
     WrapNodeRunHandler,
+    WrapRunHandler,
     WrapToolExecuteHandler,
     WrapToolValidateHandler,
 )
 from pydantic_ai.capabilities.hooks import Hooks
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.exceptions import (
+    AgentRunError,
     ApprovalRequired,
     CallDeferred,
     ModelRetry,
+    RunCancelled,
     SkipModelRequest,
     SkipToolExecution,
     SkipToolValidation,
@@ -101,7 +105,7 @@ from .capability_models import (
     tool_calling_model,
     tool_calling_stream_function,
 )
-from .conftest import IsDatetime, IsInstance, IsStr
+from .conftest import IsDatetime, IsInstance, IsStr, no_leaked_tasks
 from .continuation_utils import ScriptedContinuationModel, StreamSegment, scripted_response
 
 _SEARCH_TOOLS_NAME = ToolSearch.function_tool_name
@@ -3177,6 +3181,374 @@ class TestNodeRunErrorHooks:
         agent = Agent(FunctionModel(simple_model_function), capabilities=[cap])
         await agent.run('hello')
         assert all('on_node_run_error' not in entry for entry in cap.log)
+
+
+# --- `StopAsyncIteration` from node hooks ---
+
+
+@dataclass
+class _StopIterationHookCap(AbstractCapability[object]):
+    """Raises `stop` from the node hook named `hook`, and from no hook when it is `None`."""
+
+    hook: str | None
+    stop: StopAsyncIteration = field(default_factory=StopAsyncIteration)
+    run_cleaned_up: bool = False
+
+    def _raise_from(self, hook: str) -> None:
+        if self.hook == hook:
+            raise self.stop
+
+    async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        try:
+            return await handler()
+        finally:
+            self.run_cleaned_up = True
+
+    async def before_node_run(self, ctx: RunContext[object], *, node: AgentNode[object]) -> AgentNode[object]:
+        self._raise_from('before_node_run')
+        return node
+
+    async def wrap_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object], handler: WrapNodeRunHandler[object]
+    ) -> NodeResult[object]:
+        self._raise_from('wrap_node_run')
+        return await handler(node)
+
+    async def after_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+    ) -> NodeResult[object]:
+        self._raise_from('after_node_run')
+        return result
+
+    async def on_node_run_error(
+        self, ctx: RunContext[object], *, node: AgentNode[object], error: Exception
+    ) -> NodeResult[object]:
+        raise self.stop
+
+
+@dataclass
+class _StopIterationAfterEndCap(AbstractCapability[object]):
+    """Raises `stop` from the node hook named `hook`, once the run has reached `End`."""
+
+    hook: str
+    stop: StopAsyncIteration = field(default_factory=StopAsyncIteration)
+
+    def _raise_from(self, hook: str, result: NodeResult[object]) -> None:
+        if self.hook == hook and isinstance(result, End):
+            raise self.stop
+
+    async def wrap_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object], handler: WrapNodeRunHandler[object]
+    ) -> NodeResult[object]:
+        result = await handler(node)
+        self._raise_from('wrap_node_run', result)
+        return result
+
+    async def after_node_run(
+        self, ctx: RunContext[object], *, node: AgentNode[object], result: NodeResult[object]
+    ) -> NodeResult[object]:
+        self._raise_from('after_node_run', result)
+        return result
+
+    async def after_run(self, ctx: RunContext[object], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
+        return AgentRunResult(output='changed by after_run')
+
+
+@dataclass
+class _StopFirstNodeCap(AbstractCapability[object]):
+    """Raises `stop` before the first node runs. `seen` holds the errors the run hooks are handed."""
+
+    stop: StopAsyncIteration = field(default_factory=StopAsyncIteration)
+    seen: list[BaseException] = field(default_factory=list[BaseException])
+
+    async def before_node_run(self, ctx: RunContext[object], *, node: AgentNode[object]) -> AgentNode[object]:
+        raise self.stop
+
+
+class _ObservesStopCap(_StopFirstNodeCap):
+    async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        try:
+            return await handler()
+        except BaseException as error:
+            self.seen.append(error)
+            raise
+
+
+class _RecoversStopCap(_StopFirstNodeCap):
+    async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[object]:
+        self.seen.append(error)
+        return AgentRunResult(output='recovered')
+
+
+class _CancelsFromStopCap(_StopFirstNodeCap):
+    async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[object]:
+        try:
+            return await handler()
+        except AgentRunError as error:
+            raise RunCancelled('cancelled by `wrap_run`') from error
+
+
+@dataclass
+class _RaisesFreshStopCap(_StopFirstNodeCap):
+    fresh: StopAsyncIteration = field(default_factory=StopAsyncIteration)
+
+    async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[object]:
+        raise self.fresh
+
+
+@dataclass
+class _StopInFlightCap(AbstractCapability[object]):
+    """Starts in-flight work that raises `stop` before the model request's step ends."""
+
+    stop: StopAsyncIteration = field(default_factory=StopAsyncIteration)
+
+    async def before_node_run(self, ctx: RunContext[object], *, node: AgentNode[object]) -> AgentNode[object]:
+        if Agent.is_model_request_node(node):
+
+            async def fail() -> None:
+                raise self.stop
+
+            ctx.in_flight.start(fail, kind='test', name='fail', id='fail')
+            await anyio.wait_all_tasks_blocked()
+        return node
+
+
+_NODE_HOOKS = ['before_node_run', 'wrap_node_run', 'after_node_run', 'on_node_run_error']
+
+
+def _agent_raising_from(cap: _StopIterationHookCap) -> Agent[object, str]:
+    agent = Agent(TestModel(), capabilities=[cap])
+    if cap.hook == 'on_node_run_error':
+        # `on_node_run_error` only runs for a node whose step failed.
+        @agent.instructions
+        def fail() -> str:
+            raise RuntimeError('node failed')
+
+    return agent
+
+
+class TestNodeHookStopAsyncIteration:
+    @pytest.mark.parametrize('surface', ['iter', 'run_stream_events'])
+    @pytest.mark.parametrize('hook', _NODE_HOOKS)
+    async def test_iteration_raises(self, hook: str, surface: str):
+        """An iteration must not read a hook's `StopAsyncIteration` as the end of the run.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _StopIterationHookCap(hook)
+        agent = _agent_raising_from(cap)
+
+        with pytest.raises(AgentRunError, match='`StopAsyncIteration` was raised inside the run') as exc_info:
+            if surface == 'iter':
+                async with agent.iter('hello') as agent_run:
+                    async for _ in agent_run:
+                        pass
+            else:
+                async with agent.run_stream_events('hello') as events:
+                    async for _ in events:
+                        pass
+
+        assert exc_info.value.__cause__ is cap.stop
+
+    @pytest.mark.parametrize('surface', ['run', 'next'])
+    @pytest.mark.parametrize('hook', _NODE_HOOKS)
+    async def test_run_and_next_raise_the_hooks_error(self, hook: str, surface: str):
+        """Only iteration converts the error.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _StopIterationHookCap(hook)
+        agent = _agent_raising_from(cap)
+
+        with pytest.raises(StopAsyncIteration) as exc_info:
+            if surface == 'run':
+                await agent.run('hello')
+            else:
+                async with agent.iter('hello') as agent_run:
+                    node = agent_run.next_node
+                    while not isinstance(node, End):  # pragma: no branch
+                        node = await agent_run.next(node)
+
+        assert exc_info.value is cap.stop
+
+    @pytest.mark.parametrize('stop_early', [False, True])
+    @pytest.mark.parametrize('surface', ['iter', 'run_stream_events'])
+    async def test_iteration_without_the_error(self, surface: str, stop_early: bool):
+        """A completed iteration ends cleanly, and breaking out of one early still cleans up the run.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _StopIterationHookCap(None)
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        with no_leaked_tasks():
+            if surface == 'iter':
+                async with agent.iter('hello') as agent_run:
+                    async for _ in agent_run:
+                        if stop_early:
+                            break
+                assert (agent_run.result is None) is stop_early
+            else:
+                async with agent.run_stream_events('hello') as events:
+                    async for _ in events:
+                        if stop_early:
+                            break
+                assert (events.result is None) is stop_early
+
+        assert cap.run_cleaned_up
+
+    @pytest.mark.parametrize('hook', ['wrap_node_run', 'after_node_run'])
+    async def test_iter_ends_when_a_hook_fails_after_end(self, hook: str):
+        """The run has completed by then, so `async for` ends and `after_run` still has the last word.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _StopIterationAfterEndCap(hook)
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        async with agent.iter('hello') as agent_run:
+            async for _ in agent_run:
+                pass
+
+        assert agent_run.result is not None
+        assert agent_run.result.output == 'changed by after_run'
+
+    @pytest.mark.parametrize('hook', ['wrap_node_run', 'after_node_run'])
+    async def test_event_stream_raises_when_a_hook_fails_after_end(self, hook: str):
+        """The event stream has no result to end with, as `run()` has none.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _StopIterationAfterEndCap(hook)
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        with pytest.raises(AgentRunError, match='`StopAsyncIteration` was raised inside the run') as exc_info:
+            async with agent.run_stream_events('hello') as events:
+                async for _ in events:
+                    pass
+
+        assert exc_info.value.__cause__ is cap.stop
+
+    @pytest.mark.parametrize('surface', ['anext', 'async for'])
+    async def test_on_run_error_recovers_the_agent_run_error(self, surface: str):
+        """`on_run_error` gets the `AgentRunError` the iteration raises, and can recover from it.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _RecoversStopCap()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        async with agent.iter('hello') as agent_run:
+            if surface == 'anext':
+                await anext(agent_run)
+                await anext(agent_run)
+            else:
+                async for _ in agent_run:
+                    pass
+
+        [error] = cap.seen
+        assert isinstance(error, AgentRunError)
+        assert error.__cause__ is cap.stop
+        assert agent_run.result is not None
+        assert agent_run.result.output == 'recovered'
+
+    async def test_on_run_error_recovers_the_original_error_under_run_stream_events(self):
+        """The run behind the event stream hands `on_run_error` the hook's own `StopAsyncIteration`.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _RecoversStopCap()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        async with agent.run_stream_events('hello') as events:
+            async for _ in events:
+                pass
+
+        assert cap.seen == [cap.stop]
+        assert events.result is not None
+        assert events.result.output == 'recovered'
+
+    @pytest.mark.parametrize('surface', ['anext', 'async for'])
+    @pytest.mark.parametrize('cap_type', [_StopFirstNodeCap, _ObservesStopCap])
+    async def test_unrecovered_error_leaves_iter_as_agent_run_error(
+        self, cap_type: type[_StopFirstNodeCap], surface: str
+    ):
+        """It leaves `async with` as `AgentRunError`, the same one `wrap_run` sees.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = cap_type()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        with pytest.raises(AgentRunError, match='`StopAsyncIteration` was raised inside the run') as exc_info:
+            async with agent.iter('hello') as agent_run:
+                if surface == 'anext':
+                    await anext(agent_run)
+                    await anext(agent_run)
+                else:
+                    async for _ in agent_run:
+                        pass
+
+        assert exc_info.value.__cause__ is cap.stop
+        assert cap.seen == ([exc_info.value] if cap_type is _ObservesStopCap else [])
+
+    @pytest.mark.parametrize('surface', ['anext', 'async for'])
+    async def test_wrap_run_raising_run_cancelled_leaves_the_node_error(self, surface: str):
+        """An error `wrap_run` raises in place of the node's is not what the run leaves with.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _CancelsFromStopCap()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        with pytest.raises(AgentRunError) as exc_info:
+            async with agent.iter('hello') as agent_run:
+                if surface == 'anext':
+                    await anext(agent_run)
+                    await anext(agent_run)
+                else:
+                    async for _ in agent_run:
+                        pass
+
+        assert not isinstance(exc_info.value, RunCancelled)
+        assert exc_info.value.__cause__ is cap.stop
+
+    async def test_on_run_error_raising_its_own_stop_async_iteration_keeps_its_traceback(self):
+        """The hook's own error is what the run leaves with, as `contextlib` reports it.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _RaisesFreshStopCap()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        with pytest.raises(RuntimeError, match='async generator raised StopAsyncIteration') as exc_info:
+            async with agent.iter('hello') as agent_run:
+                async for _ in agent_run:
+                    pass
+
+        assert exc_info.value.__cause__ is cap.fresh
+        assert 'on_run_error' in [frame.name for frame in traceback.extract_tb(cap.fresh.__traceback__)]
+
+    @pytest.mark.parametrize('surface', ['iter', 'run_stream_events'])
+    async def test_in_flight_work_raising(self, surface: str):
+        """The error of in-flight work reaches the iteration too, with no node hook at fault.
+
+        Not a VCR test: the behavior is independent of the model's response.
+        """
+        cap = _StopInFlightCap()
+        agent = Agent(TestModel(), capabilities=[cap])
+
+        with pytest.raises(AgentRunError, match='`StopAsyncIteration` was raised inside the run') as exc_info:
+            if surface == 'iter':
+                async with agent.iter('hello') as agent_run:
+                    async for _ in agent_run:
+                        pass
+            else:
+                async with agent.run_stream_events('hello') as events:
+                    async for _ in events:
+                        pass
+
+        assert exc_info.value.__cause__ is cap.stop
 
 
 # --- Model request error hook tests ---
