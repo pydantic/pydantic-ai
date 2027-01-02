@@ -58,7 +58,7 @@ OpenAI also gets none of the four, whatever the flag says, when:
 - `openai_native_tools` or a tool schema holds a value that can't be sent;
 - the history holds a computer call's output and the computer tool is no longer declared, in which case only that tool is sent.
 
-Even with the four fields, the compaction misses the cache after a change of reasoning effort or text verbosity. So does the part of the prefix holding stable instructions that the request sends as `input` items, as on `gpt-6.2-sol` without server-side state: compaction sends them as top-level `instructions`.
+Even with the four fields, the compaction misses the cache after a change of reasoning effort or text verbosity. Stable instructions that a request sends as `input` items stay top-level `instructions` on compaction.
 
 The compaction summarizes everything before the turn being answered, which it keeps as it was: the latest request, and the response whose tool calls it answers. The compacted history is the provider's [`CompactionPart`][pydantic_ai.messages.CompactionPart], in the `ModelResponse` it arrived in, followed by that turn. Like any `compact_history` hook, it compacts the history as the request shows it, and the run keeps the persistent originals of the turn it kept; see [request-only changes and compaction](custom.md#request-only-changes-and-compaction). Under [`ModelFallback`](model-fallback.md), it compacts for the model that will serve the request, not the run's model; a [`FallbackModel`][pydantic_ai.models.fallback.FallbackModel] isn't compacted for, as which of its models answers isn't known in advance.
 
