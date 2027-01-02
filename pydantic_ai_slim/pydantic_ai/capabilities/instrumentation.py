@@ -931,7 +931,7 @@ class Instrumentation(AbstractCapability[Any]):
             attributes=attributes,
             action=call_with_bound_span,
             serialize_result=lambda value: tool_return_ta.dump_json(
-                tool_result_otel_value(value, self.settings)
+                tool_result_otel_value(value, self.settings), warnings=False
             ).decode(),
             run_context=ctx,
             handle_tool_control_flow=True,

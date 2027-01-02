@@ -25,6 +25,7 @@ import base64
 import inspect
 import json
 import os
+import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -828,6 +829,96 @@ def test_request_telemetry_serializes_by_inference_beside_a_native_tool_type_wit
     serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
     assert isinstance(serialized, str)
     assert json.loads(serialized) == serialize_any(parameters)
+
+
+@pytest.mark.parametrize(
+    'siblings,recorded',
+    [pytest.param([], [], id='utf8'), pytest.param([b'\xff'], ['_w=='], id='beside-non-utf8-bytes')],
+)
+def test_serialize_any_emits_no_serializer_warning(siblings: list[bytes], recorded: list[str]) -> None:
+    """A value that doesn't match its schema is recorded without a warning that prints it to the process log.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    class SerializesAsCredentials:
+        __pydantic_serializer__ = Credentials.__pydantic_serializer__
+
+        def __init__(self) -> None:
+            self.token = b'b'
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        assert serialize_any([*siblings, SerializesAsCredentials()]) == [*recorded, {'token': 'b'}]
+
+    assert caught == []
+
+
+@pytest.mark.parametrize(
+    'native_tools',
+    [
+        pytest.param([], id='no-mcp'),
+        pytest.param([MCPServerTool(id='docs', url='https://mcp.example.test/mcp')], id='mcp'),
+    ],
+)
+def test_request_telemetry_emits_no_serializer_warning(native_tools: list[AbstractNativeTool]) -> None:
+    """Request parameters are recorded without a warning that prints a mismatched value to the process log.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    parameters = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='t', metadata={'c': Credentials.model_construct(token=b'b')})],
+        native_tools=native_tools,
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
+
+    assert isinstance(serialized, str)
+    assert json.loads(serialized)['function_tools'][0]['metadata'] == {'c': {'token': 'b'}}
+    assert caught == []
+
+
+def test_tool_span_result_emits_no_serializer_warning() -> None:
+    """Instrumenting a run adds no serializer warning for a tool result that doesn't match its schema.
+
+    Building the request to the model warns about such a value either way, so the uninstrumented run is the baseline.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    def get_credentials():
+        return Credentials.model_construct(token=b'b')
+
+    def run_warnings(capabilities: list[AbstractCapability[object]]) -> list[str]:
+        agent = Agent(TestModel(), tools=[get_credentials], capabilities=capabilities)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            agent.run_sync('go')
+        return [str(warning.message) for warning in caught]
+
+    settings, exporter = redacted_setup(include_content=True)
+    baseline = run_warnings([])
+    assert run_warnings([Instrumentation(settings)]) == baseline
+
+    (result,) = [
+        span.attributes['gen_ai.tool.call.result']
+        for span in exporter.get_finished_spans()
+        if span.attributes and 'gen_ai.tool.call.result' in span.attributes
+    ]
+    assert isinstance(result, str)
+    assert json.loads(result) == {'token': 'b'}
 
 
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:

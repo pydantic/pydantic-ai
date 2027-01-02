@@ -550,9 +550,9 @@ def _replace_in_container(
 def serialize_any(value: Any) -> str:
     try:
         try:
-            return ANY_ADAPTER.dump_python(value, mode='json')
+            return ANY_ADAPTER.dump_python(value, mode='json', warnings=False)
         except UnicodeDecodeError:
-            return _BASE64_ANY_ADAPTER.dump_python(value, mode='json')
+            return _BASE64_ANY_ADAPTER.dump_python(value, mode='json', warnings=False)
     except Exception:
         return serialize_unserializable(value)
 
@@ -1426,7 +1426,7 @@ def _serialize_model_request_parameters(model_request_parameters: ModelRequestPa
         # outside the affected MCP paths.
         try:
             return _model_request_parameters_adapter(native_tool_types).dump_python(
-                model_request_parameters, mode='json'
+                model_request_parameters, mode='json', warnings=False
             )
         except Exception:
             return serialize_any(model_request_parameters)
@@ -1459,7 +1459,9 @@ def _serialize_model_request_parameters(model_request_parameters: ModelRequestPa
         _telemetry_mcp_url_tool_names=set(),
     )
     try:
-        return _model_request_parameters_adapter(native_tool_types).dump_python(safe_parameters, mode='json')
+        return _model_request_parameters_adapter(native_tool_types).dump_python(
+            safe_parameters, mode='json', warnings=False
+        )
     except Exception:
         # A tool definition carrying something unserializable must not take the span down with it.
         return serialize_any(safe_parameters)
