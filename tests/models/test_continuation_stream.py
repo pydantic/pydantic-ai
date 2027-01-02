@@ -193,7 +193,20 @@ async def _no_sleep(delay: float) -> None:  # pragma: no cover
     return None
 
 
+@pytest.fixture
+async def streams() -> AsyncIterator[list[_ContinuationStreamedResponse]]:
+    """Closes every composite stream a test built.
+
+    An unclosed one leaves its async generators to close in arbitrary order at event loop shutdown, which can raise.
+    """
+    built: list[_ContinuationStreamedResponse] = []
+    yield built
+    for stream in built:
+        await stream.aclose()
+
+
 def _composite(
+    streams: list[_ContinuationStreamedResponse],
     model: Model,
     *,
     max_generation_continuations: int = 10,
@@ -202,7 +215,7 @@ def _composite(
     check_usage: Callable[[RequestUsage], None] = lambda usage: None,
     finalize_response: Callable[[ModelResponse], None] = lambda response: None,
 ) -> _ContinuationStreamedResponse:
-    return _ContinuationStreamedResponse(
+    stream = _ContinuationStreamedResponse(
         model_request_parameters=ModelRequestParameters(),
         model=model,
         model_settings=None,
@@ -214,6 +227,8 @@ def _composite(
         check_usage=check_usage,
         finalize_response=finalize_response,
     )
+    streams.append(stream)
+    return stream
 
 
 def _poll_segments(*, count: int, provider_response_id: str) -> list[_Segment]:
@@ -250,7 +265,7 @@ def _part_start_indices(events: list[ModelResponseStreamEvent]) -> list[int]:
     return [event.index for event in events if isinstance(event, PartStartEvent)]
 
 
-async def test_accumulate_offsets_indices_and_sums_usage() -> None:
+async def test_accumulate_offsets_indices_and_sums_usage(streams: list[_ContinuationStreamedResponse]) -> None:
     """Anthropic-style accumulate: the second segment's indices are offset past the first's parts."""
     model = _FakeModel(
         [
@@ -278,7 +293,7 @@ async def test_accumulate_offsets_indices_and_sums_usage() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     events = [event async for event in stream]
 
     # First segment keeps indices [0, 1]; second segment is offset by len(first.parts) == 2 → [2].
@@ -290,7 +305,7 @@ async def test_accumulate_offsets_indices_and_sums_usage() -> None:
     assert merged.state == 'complete'
 
 
-async def test_replace_reuses_indices_and_replaces_response() -> None:
+async def test_replace_reuses_indices_and_replaces_response(streams: list[_ContinuationStreamedResponse]) -> None:
     """OpenAI-style replace (same provider_response_id): the second segment reuses the index space."""
     model = _FakeModel(
         [
@@ -312,7 +327,7 @@ async def test_replace_reuses_indices_and_replaces_response() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     events = [event async for event in stream]
 
     # Offset stays 0: the second segment reuses indices [0, 1] rather than appending.
@@ -395,7 +410,9 @@ def test_merge_preserves_metadata_pin() -> None:
     assert updated.metadata == {'__pydantic_ai__': {'fallback_model_id': 'other'}}
 
 
-async def test_snapshot_preserves_metadata_pin_across_inflight_segment() -> None:
+async def test_snapshot_preserves_metadata_pin_across_inflight_segment(
+    streams: list[_ContinuationStreamedResponse],
+) -> None:
     """A mid-flight `get()` snapshot keeps the prior suspended segment's `FallbackModel` pin.
 
     The in-flight segment hasn't stamped its own pin yet (that happens post-yield when it ends
@@ -424,7 +441,7 @@ async def test_snapshot_preserves_metadata_pin_across_inflight_segment() -> None
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
 
     await iterator.__anext__()  # first (suspended) segment's only event
@@ -435,7 +452,7 @@ async def test_snapshot_preserves_metadata_pin_across_inflight_segment() -> None
     assert snapshot.metadata == pin
 
 
-async def test_model_change_replaces_indices() -> None:
+async def test_model_change_replaces_indices(streams: list[_ContinuationStreamedResponse]) -> None:
     """A segment from a different model *replaces* rather than accumulates, mirroring `merge_mode`.
 
     Unreachable through the public API today — every continuation pins to a single model (Anthropic and
@@ -463,7 +480,7 @@ async def test_model_change_replaces_indices() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     events = [event async for event in stream]
 
     # A different `model_name` (with a fresh id) is a replace signal, so the second segment reuses the
@@ -476,7 +493,7 @@ async def test_model_change_replaces_indices() -> None:
     assert merged.state == 'complete'
 
 
-async def test_replace_new_after_accumulation_reindexes_from_zero() -> None:
+async def test_replace_new_after_accumulation_reindexes_from_zero(streams: list[_ContinuationStreamedResponse]) -> None:
     """A `replace-new` segment following *multiple* accumulate segments emits its parts from index 0.
 
     `merge_responses` drops all prior parts on a replace, so the merged response indexes the replacing
@@ -511,7 +528,7 @@ async def test_replace_new_after_accumulation_reindexes_from_zero() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     events = [event async for event in stream]
 
     # Two accumulates put the second part at offset 1; the replacing third segment resets to offset 0
@@ -522,7 +539,7 @@ async def test_replace_new_after_accumulation_reindexes_from_zero() -> None:
     assert [p.content for p in merged.parts if isinstance(p, TextPart)] == ['x']
 
 
-async def test_get_state_transitions_incomplete_then_complete() -> None:
+async def test_get_state_transitions_incomplete_then_complete(streams: list[_ContinuationStreamedResponse]) -> None:
     """`get()` reports `incomplete` while a segment is in flight and `complete` once the loop exits."""
     model = _FakeModel(
         [
@@ -540,7 +557,7 @@ async def test_get_state_transitions_incomplete_then_complete() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
 
     await iterator.__anext__()
@@ -551,7 +568,7 @@ async def test_get_state_transitions_incomplete_then_complete() -> None:
     assert stream.get().state == 'complete'
 
 
-async def test_cancel_stops_loop_and_cancels_suspended_response() -> None:
+async def test_cancel_stops_loop_and_cancels_suspended_response(streams: list[_ContinuationStreamedResponse]) -> None:
     """Cancelling mid-segment cancels the server-side job once and issues no further continuation."""
     model = _FakeModel(
         [
@@ -569,7 +586,7 @@ async def test_cancel_stops_loop_and_cancels_suspended_response() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
 
     await iterator.__anext__()
@@ -585,7 +602,9 @@ async def test_cancel_stops_loop_and_cancels_suspended_response() -> None:
     assert stream.get().state == 'interrupted'
 
 
-async def test_close_stream_cancels_job_even_if_substream_teardown_fails() -> None:
+async def test_close_stream_cancels_job_even_if_substream_teardown_fails(
+    streams: list[_ContinuationStreamedResponse],
+) -> None:
     """A failing sub-stream connection teardown must not skip the server-side cancel (no job leak)."""
 
     class _RaisingCloseStream(_FakeStream):
@@ -614,7 +633,7 @@ async def test_close_stream_cancels_job_even_if_substream_teardown_fails() -> No
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
     await iterator.__anext__()
 
@@ -624,7 +643,9 @@ async def test_close_stream_cancels_job_even_if_substream_teardown_fails() -> No
     assert len(model.cancelled) == 1
 
 
-async def test_metadata_properties_track_current_segment_then_merged() -> None:
+async def test_metadata_properties_track_current_segment_then_merged(
+    streams: list[_ContinuationStreamedResponse],
+) -> None:
     """`model_name`/`provider_name`/`provider_url`/`timestamp` read the in-flight segment mid-stream,
     then fall back to the merged response once the continuation loop completes."""
     model = _FakeModel(
@@ -646,7 +667,7 @@ async def test_metadata_properties_track_current_segment_then_merged() -> None:
     assert model.model_name == 'fake'
     assert model.system == 'fake'
 
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
     # `__aiter__` is idempotent: a second call returns the already-built iterator.
     assert stream.__aiter__() is iterator
@@ -666,7 +687,9 @@ async def test_metadata_properties_track_current_segment_then_merged() -> None:
     assert stream.timestamp == _TIMESTAMP
 
 
-async def test_segment_transport_error_propagates_when_not_cancelled() -> None:
+async def test_segment_transport_error_propagates_when_not_cancelled(
+    streams: list[_ContinuationStreamedResponse],
+) -> None:
     """A genuine transport error from a segment (not caused by `cancel()`) propagates out of the composite."""
 
     class _ExplodingStream(_FakeStream):
@@ -697,14 +720,14 @@ async def test_segment_transport_error_propagates_when_not_cancelled() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
 
     with pytest.raises(httpx.ReadError, match='boom'):
         async for _ in stream:
             pass
 
 
-async def test_cancel_suppresses_segment_transport_error() -> None:
+async def test_cancel_suppresses_segment_transport_error(streams: list[_ContinuationStreamedResponse]) -> None:
     """When `cancel()` tears down an in-flight segment and the sub-stream raises a transport error, the guard suppresses it."""
 
     class _CancelRaisingStream(_FakeStream):
@@ -736,7 +759,7 @@ async def test_cancel_suppresses_segment_transport_error() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
 
     await iterator.__anext__()  # first segment in flight
@@ -751,7 +774,7 @@ async def test_cancel_suppresses_segment_transport_error() -> None:
     assert len(model.cancelled) == 1
 
 
-async def test_close_stream_after_completion_cancels_job() -> None:
+async def test_close_stream_after_completion_cancels_job(streams: list[_ContinuationStreamedResponse]) -> None:
     """`close_stream()` with no in-flight segment skips the sub teardown but still cancels the server-side job."""
     model = _FakeModel(
         [
@@ -763,7 +786,7 @@ async def test_close_stream_after_completion_cancels_job() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     async for _ in stream:
         pass
 
@@ -772,7 +795,9 @@ async def test_close_stream_after_completion_cancels_job() -> None:
     assert len(model.cancelled) == 1
 
 
-async def test_aclose_finalizes_usage_after_running_prefetch_unwinds() -> None:
+async def test_aclose_finalizes_usage_after_running_prefetch_unwinds(
+    streams: list[_ContinuationStreamedResponse],
+) -> None:
     """Closing a continuation cancels an in-flight pull and finalizes usage after it unwinds.
 
     This is a unit test rather than a VCR test because it deterministically creates the teardown race where the
@@ -807,6 +832,7 @@ async def test_aclose_finalizes_usage_after_running_prefetch_unwinds() -> None:
         response.usage.cost = Decimal(response.usage.output_tokens)
 
     stream = _composite(
+        streams,
         ConcurrencyLimitedModel(
             _LateUsageModel([_Segment(events=[], response=response)]),
             limiter=limiter,
@@ -841,7 +867,9 @@ async def test_aclose_finalizes_usage_after_running_prefetch_unwinds() -> None:
     assert response.usage == RequestUsage(input_tokens=1, output_tokens=2, cost=Decimal('2'))
 
 
-async def test_aclose_does_not_cancel_suspended_job_when_cancelling_active_pull() -> None:
+async def test_aclose_does_not_cancel_suspended_job_when_cancelling_active_pull(
+    streams: list[_ContinuationStreamedResponse],
+) -> None:
     """Detaching during a continuation pull closes the stream without cancelling the suspended job."""
     iterator_started = asyncio.Event()
     suspended_response = _response(
@@ -878,7 +906,7 @@ async def test_aclose_does_not_cancel_suspended_job_when_cancelling_active_pull(
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
     await anext(iterator)
     await anext(iterator)
@@ -903,7 +931,7 @@ async def test_aclose_does_not_cancel_suspended_job_when_cancelling_active_pull(
         await stream.aclose()
 
 
-async def test_exceeding_max_generation_continuations_raises() -> None:
+async def test_exceeding_max_generation_continuations_raises(streams: list[_ContinuationStreamedResponse]) -> None:
     """A model past `max_generation_continuations` raises `UnexpectedModelBehavior`."""
     model = _FakeModel(
         [
@@ -921,19 +949,21 @@ async def test_exceeding_max_generation_continuations_raises() -> None:
             ),
         ]
     )
-    stream = _composite(model, max_generation_continuations=1)
+    stream = _composite(streams, model, max_generation_continuations=1)
 
     with pytest.raises(UnexpectedModelBehavior, match='suspended more than the maximum'):
         async for _ in stream:
             pass
 
 
-async def test_replace_poll_chain_runs_past_max_generation_continuations() -> None:
+async def test_replace_poll_chain_runs_past_max_generation_continuations(
+    streams: list[_ContinuationStreamedResponse],
+) -> None:
     """A same-id background poll chain is bounded by `max_background_polls`, not
     `max_generation_continuations`, so a healthy long-running job isn't killed after 10 continuations."""
     # Eight same-id polls, far past the strict cap of 2, then completion.
     model = _FakeModel(_poll_segments(count=8, provider_response_id='job1'))
-    stream = _composite(model, max_generation_continuations=2, max_background_polls=1000)
+    stream = _composite(streams, model, max_generation_continuations=2, max_background_polls=1000)
 
     events = [event async for event in stream]
 
@@ -947,7 +977,7 @@ async def test_replace_poll_chain_runs_past_max_generation_continuations() -> No
     assert model.segments == []
 
 
-async def test_replace_poll_chain_bounded_by_replace_ceiling() -> None:
+async def test_replace_poll_chain_bounded_by_replace_ceiling(streams: list[_ContinuationStreamedResponse]) -> None:
     """The replace backstop still exists: a job stuck returning the same suspended id forever eventually raises.
 
     Usage limits wouldn't catch this (a pending poll adds no tokens), so `max_background_polls` is
@@ -965,7 +995,7 @@ async def test_replace_poll_chain_bounded_by_replace_ceiling() -> None:
             for _ in range(10)
         ]
     )
-    stream = _composite(model, max_generation_continuations=2, max_background_polls=3)
+    stream = _composite(streams, model, max_generation_continuations=2, max_background_polls=3)
 
     with pytest.raises(UnexpectedModelBehavior, match='remained suspended after polling the maximum'):
         async for _ in stream:
@@ -978,7 +1008,9 @@ async def test_replace_poll_chain_bounded_by_replace_ceiling() -> None:
 
 @pytest.mark.parametrize('polled', [False, True], ids=['continued', 'polled'])
 async def test_model_change_replace_chain_counts_against_strict_ceiling(
-    polled: bool, monkeypatch: pytest.MonkeyPatch
+    polled: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    streams: list[_ContinuationStreamedResponse],
 ) -> None:
     """A model-change replace chain counts against `max_generation_continuations`, not the generous backstop.
 
@@ -1035,7 +1067,7 @@ async def test_model_change_replace_chain_counts_against_strict_ceiling(
         monkeypatch.setattr(model, 'continuation_delay', poll_at_once)
     # A generous replace ceiling that a same-id poll chain would sail past — but a model-change chain must
     # be bound by the strict `max_generation_continuations=2` instead and raise, naming the current job id.
-    stream = _composite(model, max_generation_continuations=2, max_background_polls=1000)
+    stream = _composite(streams, model, max_generation_continuations=2, max_background_polls=1000)
 
     with pytest.raises(UnexpectedModelBehavior, match=r"Model response 'r3' was suspended more than the maximum"):
         async for _ in stream:
@@ -1094,7 +1126,9 @@ class _AwaitingTeardownModel(_FakeModel):
 
 
 @pytest.mark.parametrize('close', ['aclose', 'release_primed_segment'])
-async def test_a_primed_segment_is_closed_inside_a_cancelled_scope(close: str) -> None:
+async def test_a_primed_segment_is_closed_inside_a_cancelled_scope(
+    close: str, streams: list[_ContinuationStreamedResponse]
+) -> None:
     """Closing a primed stream the consumer never iterated finishes closing its segment inside a cancelled scope.
 
     Stream teardown can run inside a cancelled graph scope, where an unshielded await is cancelled again, so the
@@ -1110,7 +1144,7 @@ async def test_a_primed_segment_is_closed_inside_a_cancelled_scope(close: str) -
             )
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     await stream.prime()
     with anyio.CancelScope() as scope:
         scope.cancel()
@@ -1118,7 +1152,7 @@ async def test_a_primed_segment_is_closed_inside_a_cancelled_scope(close: str) -
     assert model.teardowns_finished == 1
 
 
-async def test_cancel_teardown_survives_scope_cancellation() -> None:
+async def test_cancel_teardown_survives_scope_cancellation(streams: list[_ContinuationStreamedResponse]) -> None:
     """A cancellation injected while parked in the cancel-teardown still runs the job cancel to completion.
 
     When a workflow/task cancellation is what tears the run down, awaiting the (activity-wrapped) job cancel
@@ -1149,7 +1183,7 @@ async def test_cancel_teardown_survives_scope_cancellation() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
     await iterator.__anext__()  # first (suspended) segment in flight
 
@@ -1166,7 +1200,7 @@ async def test_cancel_teardown_survives_scope_cancellation() -> None:
     assert [r.provider_response_id for r in model.cancelled] == ['r1']
 
 
-async def test_detach_records_suspended_when_job_pending() -> None:
+async def test_detach_records_suspended_when_job_pending(streams: list[_ContinuationStreamedResponse]) -> None:
     """Detaching (consumer stops iterating, `aclose()` without `cancel()`) with a still-pending suspended
     segment makes `get()` report `'suspended'` — resumable — without cancelling the server-side job."""
     model = _FakeModel(
@@ -1185,7 +1219,7 @@ async def test_detach_records_suspended_when_job_pending() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
 
     await iterator.__anext__()  # first (suspended) segment now in flight
@@ -1201,7 +1235,7 @@ async def test_detach_records_suspended_when_job_pending() -> None:
     assert len(model.segments) == 1  # detaching did not poll again
 
 
-async def test_later_segment_error_cancels_suspended_job() -> None:
+async def test_later_segment_error_cancels_suspended_job(streams: list[_ContinuationStreamedResponse]) -> None:
     """A later segment failing cancels the server-side job in hand, mirroring the non-streaming loop.
 
     The first segment ends suspended (a live server-side job); if a subsequent segment then raises,
@@ -1244,7 +1278,7 @@ async def test_later_segment_error_cancels_suspended_job() -> None:
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
 
     with pytest.raises(RuntimeError, match='segment 2 boom'):
         async for _ in stream:
@@ -1259,7 +1293,9 @@ async def test_later_segment_error_cancels_suspended_job() -> None:
     [('suspended', ['r2']), ('complete', [])],
 )
 async def test_check_usage_error_cancels_suspended_job(
-    second_state: Literal['suspended', 'complete'], expected_cancelled: list[str]
+    second_state: Literal['suspended', 'complete'],
+    expected_cancelled: list[str],
+    streams: list[_ContinuationStreamedResponse],
 ) -> None:
     """A `check_usage` failure between segments cancels the newest still-suspended job, and nothing once complete.
 
@@ -1288,7 +1324,7 @@ async def test_check_usage_error_cancels_suspended_job(
             ),
         ]
     )
-    stream = _composite(model, check_usage=_reject_second)
+    stream = _composite(streams, model, check_usage=_reject_second)
 
     with pytest.raises(UnexpectedModelBehavior, match='usage limit exceeded'):
         async for _ in stream:
@@ -1297,7 +1333,9 @@ async def test_check_usage_error_cancels_suspended_job(
     assert [response.provider_response_id for response in model.cancelled] == expected_cancelled
 
 
-async def test_cancel_during_between_segment_sleep_skips_next_request() -> None:
+async def test_cancel_during_between_segment_sleep_skips_next_request(
+    streams: list[_ContinuationStreamedResponse],
+) -> None:
     """A `cancel()` during the between-segment retry sleep must not open the next sub-stream.
 
     The loop re-checks `_cancelled`/`_stopped` after the sleep, so a cancel that lands while parked in
@@ -1331,7 +1369,7 @@ async def test_cancel_during_between_segment_sleep_skips_next_request() -> None:
             ),
         ]
     )
-    stream = _composite(model, sleep_func=_cancel_during_sleep)
+    stream = _composite(streams, model, sleep_func=_cancel_during_sleep)
     holder.append(stream)
 
     async for _ in stream:
@@ -1348,7 +1386,9 @@ async def test_cancel_during_between_segment_sleep_skips_next_request() -> None:
     [(False, True), (True, True), (True, False)],
     ids=['raw', 'wrapped-in-model-api-error', 'wrapped-not-cancelled'],
 )
-async def test_cancel_suppresses_non_httpx_segment_error(wrapped: bool, cancel: bool) -> None:
+async def test_cancel_suppresses_non_httpx_segment_error(
+    wrapped: bool, cancel: bool, streams: list[_ContinuationStreamedResponse]
+) -> None:
     """`cancel()` tearing down a non-httpx sub-stream suppresses the sub's own transport error type.
 
     Adapters wrap transport errors in `ModelAPIError`, so the error is suppressed when it arrives as that too.
@@ -1397,7 +1437,7 @@ async def test_cancel_suppresses_non_httpx_segment_error(wrapped: bool, cancel: 
             ),
         ]
     )
-    stream = _composite(model)
+    stream = _composite(streams, model)
     iterator = stream.__aiter__()
 
     await iterator.__anext__()  # first segment in flight
