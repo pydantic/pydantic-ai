@@ -7,12 +7,15 @@ import os
 import re
 import sys
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
+from pydantic import JsonValue, ValidationError
 
 import pydantic_ai_harness.modal_sandbox as modal_sandbox_package
 from pydantic_ai import Agent
@@ -44,6 +47,16 @@ from pydantic_ai.workspaces import (
 from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.modal_sandbox import ModalSandbox, ModalSandboxBackend, ModalSandboxNoToolsWarning
+from pydantic_ai_harness.resource_ledger import (
+    HoldsResources,
+    InMemoryResourceLedger,
+    ReleaseReport,
+    ResourceEntry,
+    ResourceEntryClosedError,
+    ResourceLedgerError,
+    ResourceOwner,
+    sweep_abandoned_resources,
+)
 
 from .._recording_durability import TokenDrawingDurability
 from .._tool_calls import call_tools
@@ -624,6 +637,7 @@ def test_agent_spec_schema_publishes_the_spec_expressible_fields() -> None:
         'description',
         'desktop',
         'env',
+        'environment_name',
         'id',
         'idle_timeout',
         'image',
@@ -723,3 +737,1053 @@ async def test_a_run_outside_durable_execution_names_its_sandbox_at_random(fake_
     names = [sandbox.name for sandbox in fake_modal.sandboxes]
     assert len(set(names)) == 2
     assert all(re.fullmatch(r'pydantic-ai-[0-9a-f]{32}', name or '') for name in names)
+
+
+# --- Resource ledger ---------------------------------------------------------------------------
+
+
+class _FailingResourceLedger(InMemoryResourceLedger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[str] = []
+        self.open_error: Exception | None = None
+        self.attach_error: Exception | None = None
+        self.attach_gate: anyio.Event | None = None
+        self.attach_started: anyio.Event | None = None
+
+    async def open(self, key: str, *, provider: str, owner: ResourceOwner, data: JsonValue) -> None:
+        self.events.append(f'open:{key}')
+        if self.open_error is not None:
+            error = self.open_error
+            self.open_error = None
+            raise error
+        await super().open(key, provider=provider, owner=owner, data=data)
+
+    async def attach(self, key: str, data: JsonValue, *, resource_id: str | None = None) -> None:
+        self.events.append(f'attach:{key}')
+        if self.attach_started is not None:
+            self.attach_started.set()
+        if self.attach_gate is not None:
+            await self.attach_gate.wait()
+        if self.attach_error is not None:
+            error = self.attach_error
+            self.attach_error = None
+            raise error
+        await super().attach(key, data, resource_id=resource_id)
+
+
+def test_modal_resource_ledger_validation(fake_modal: FakeModal) -> None:
+    cap = ModalSandbox(warn_if_no_tools=False)
+    assert isinstance(cap, HoldsResources)
+    assert cap.provider == 'modal'
+
+    # `ledger` and `resource_owner` do not participate in capability equality.
+    assert ModalSandbox(ledger=InMemoryResourceLedger()) == ModalSandbox()
+
+    with pytest.raises(UserError, match='`resource_owner` requires `ledger`'):
+        ModalSandbox(resource_owner=lambda ctx: ResourceOwner('run', ctx.run_id or 'x'))
+
+    with pytest.raises(UserError, match='spec cannot set `ledger`'):
+        ModalSandbox.from_spec(ledger=InMemoryResourceLedger())
+
+    with pytest.raises(UserError, match='spec cannot set `resource_owner`'):
+        ModalSandbox.from_spec(resource_owner=lambda _ctx: ResourceOwner('run', 'x'))  # pyright: ignore[reportUnknownLambdaType]
+
+    with pytest.raises(ValueError, match='pass `owner` with `ledger` when creating'):
+        ModalSandboxBackend(ledger=InMemoryResourceLedger())
+
+    with pytest.raises(ValueError, match='`owner` requires `ledger`'):
+        ModalSandboxBackend(owner=ResourceOwner('conversation', 'c-1'))
+
+    # Resuming by `ref` accepts `ledger` without `owner` (outside a run).
+    resumed_backend = ModalSandboxBackend(
+        ref=WorkspaceRef(provider='modal', id='sb-existing'),
+        ledger=InMemoryResourceLedger(),
+    )
+    assert resumed_backend.ref == WorkspaceRef(provider='modal', id='sb-existing')
+
+    with pytest.raises(ValueError, match='cannot be combined with a pre-existing `sandbox`'):
+        ModalSandboxBackend(
+            sandbox=fake_modal.module.Sandbox.from_id('sb-existing'),
+            ledger=InMemoryResourceLedger(),
+            owner=ResourceOwner('conversation', 'c-1'),
+        )
+
+
+async def test_modal_ledger_opens_before_create_and_attaches_sandbox_id(fake_modal: FakeModal) -> None:
+    ledger = _FailingResourceLedger()
+    seen_entries_at_create: list[tuple[str, bool]] = []
+    real_create = fake_modal.module.Sandbox.create.aio
+
+    async def recording_create(*args: Any, **kwargs: Any) -> Any:
+        entries = await ledger.entries()
+        seen_entries_at_create.extend((e.key, e.attached) for e in entries)
+        return await real_create(*args, **kwargs)
+
+    fake_modal.module.Sandbox.create.aio = recording_create
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+
+    owner = ResourceOwner('conversation', 'conv-1')
+    backend = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=owner)
+    sandbox = await backend.get_sandbox()
+
+    assert len(seen_entries_at_create) == 1
+    created_name, attached_before_create = seen_entries_at_create[0]
+    assert attached_before_create is False
+
+    [entry] = await ledger.entries(owner=owner)
+    assert entry.key == created_name
+    assert entry.provider == 'modal'
+    assert entry.owner == owner
+    assert entry.attached is True
+    assert entry.data == {
+        'app_name': 'my-app',
+        'app_id': 'ap-fake-1',
+        'name': created_name,
+        'environment': '',
+        'sandbox_id': sandbox.object_id,
+    }
+
+
+async def test_modal_ledger_open_failure_prevents_create_and_stays_retryable(fake_modal: FakeModal) -> None:
+    from pydantic_ai.durable_exec._workspace import error_as_data
+
+    ledger = _FailingResourceLedger()
+    ledger.open_error = OSError('dns lookup failed')
+    backend = ModalSandboxBackend(ledger=ledger, owner=ResourceOwner('conversation', 'conv-1'))
+
+    with pytest.raises(ResourceLedgerError, match='dns lookup failed') as exc_info:
+        await backend.get_sandbox()
+
+    # Wrapped in `ResourceLedgerError`, so durable execution retries it instead of journaling `OSError`.
+    assert error_as_data(exc_info.value) is None
+    assert fake_modal.sandboxes == []
+    assert fake_modal.create_kwargs == []
+    assert backend.ref is None
+    assert await ledger.entries() == ()
+
+
+async def test_modal_ledger_crash_during_create_sweeps_by_name(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = _FailingResourceLedger()
+    backend = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=ResourceOwner('conversation', 'conv-1'))
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal, 'create_reply_error', fake_modal.exception('ConnectionError')('reply lost'))
+        patch.setattr(fake_modal.module.Sandbox, 'from_name', _LostLookup())
+        with pytest.raises(fake_modal.exception('ConnectionError'), match='reply lost'):
+            await backend.get_sandbox()
+
+    assert len(fake_modal.sandboxes) == 1
+    [entry] = await ledger.entries()
+    assert entry.attached is False
+    assert entry.data == {
+        'app_name': 'my-app',
+        'app_id': 'ap-fake-1',
+        'name': fake_modal.sandboxes[0].name,
+        'environment': '',
+    }
+
+    # With `from_name` restored, `sweep_abandoned_resources` terminates the abandoned unattached sandbox past grace.
+    from datetime import UTC, datetime, timedelta
+
+    cap = ModalSandbox(warn_if_no_tools=False)
+    future = datetime.now(UTC) + timedelta(hours=2)
+    report = await sweep_abandoned_resources(ledger, [cap], now=lambda: future)
+    assert report == ReleaseReport(released=(entry.key,))
+    assert fake_modal.sandboxes[0].shutting_down is True
+    assert await ledger.entries() == ()
+
+
+async def test_modal_ledger_attach_failure_preserves_ref_and_retries_attach(fake_modal: FakeModal) -> None:
+    ledger = _FailingResourceLedger()
+    ledger.attach_error = RuntimeError('attach failed')
+    backend = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=ResourceOwner('conversation', 'conv-1'))
+
+    with pytest.raises(ResourceLedgerError, match='attach failed'):
+        await backend.get_sandbox()
+
+    # The billing sandbox's ref is ALREADY recorded so ref-based cleanup can find it.
+    assert len(fake_modal.sandboxes) == 1
+    assert backend.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[0].object_id)
+    [unattached] = await ledger.entries()
+    assert unattached.attached is False
+
+    # The next call completes `attach` against the already-created sandbox without creating another.
+    sandbox = await backend.get_sandbox()
+    assert sandbox is fake_modal.sandboxes[0]
+    assert len(fake_modal.sandboxes) == 1
+    [attached] = await ledger.entries()
+    assert attached.attached is True
+    assert attached.data == {
+        'app_name': 'my-app',
+        'app_id': 'ap-fake-1',
+        'name': fake_modal.sandboxes[0].name,
+        'environment': '',
+        'sandbox_id': sandbox.object_id,
+    }
+
+
+async def test_modal_ledger_cancel_during_attach_preserves_ref(fake_modal: FakeModal) -> None:
+    import asyncio
+
+    ledger = _FailingResourceLedger()
+    ledger.attach_started = anyio.Event()
+    ledger.attach_gate = anyio.Event()
+    backend = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=ResourceOwner('conversation', 'conv-1'))
+
+    caller = asyncio.create_task(backend.get_sandbox())
+    await ledger.attach_started.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    # Even though the caller was cancelled during `attach`, `backend.ref` is already recorded.
+    assert backend.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[0].object_id)
+    ledger.attach_gate.set()
+    await anyio.sleep(0)
+    [entry] = await ledger.entries()
+    assert entry.attached is True
+
+
+async def test_modal_ledger_early_close_during_create_terminates_or_keeps_ref_on_failure(
+    fake_modal: FakeModal,
+) -> None:
+    """If an entry is closed before `attach`, `attach` destroys the sandbox; if termination fails, `ref` is preserved."""
+    ledger = _FailingResourceLedger()
+    real_create = fake_modal.module.Sandbox.create.aio
+
+    async def create_then_close_entry(*args: Any, **kwargs: Any) -> Any:
+        sandbox = await real_create(*args, **kwargs)
+        for entry in await ledger.entries():
+            await ledger.close(entry.key)
+        return sandbox
+
+    fake_modal.module.Sandbox.create.aio = create_then_close_entry
+    backend = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=ResourceOwner('conversation', 'conv-1'))
+
+    with pytest.raises(WorkspaceUnavailableError, match='sandbox was terminated'):
+        await backend.get_sandbox()
+
+    assert fake_modal.sandboxes[0].shutting_down is True
+    assert backend.ref is None
+    assert await ledger.entries() == ()
+
+    # A second call after successful early-close termination stays permanently unavailable!
+    with pytest.raises(WorkspaceUnavailableError, match='ledger entry was closed'):
+        await backend.get_sandbox()
+    assert len(fake_modal.sandboxes) == 1
+
+    # If termination itself fails during early-close cleanup, `backend.ref` MUST stay set AND subsequent
+    # calls MUST refuse to use the untracked sandbox and retry termination until it succeeds!
+    fake_modal.attach_error = fake_modal.exception('ConnectionError')('terminate failed')
+    backend2 = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=ResourceOwner('conversation', 'conv-2'))
+    with pytest.raises(WorkspaceUnavailableError, match=r'automatic termination failed.*`backend\.ref` still holds'):
+        await backend2.get_sandbox()
+    assert backend2.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[1].object_id)
+
+    # Next call STILL refuses to attach while termination keeps failing:
+    with pytest.raises(WorkspaceUnavailableError, match='termination still failed'):
+        await backend2.get_sandbox()
+    assert backend2.ref == WorkspaceRef(provider='modal', id=fake_modal.sandboxes[1].object_id)
+
+    # Once termination succeeds on retry, `backend2.ref` is cleared and the call still raises unavailable!
+    fake_modal.attach_error = None
+    with pytest.raises(WorkspaceUnavailableError, match='has now been terminated'):
+        await backend2.get_sandbox()
+    assert fake_modal.sandboxes[1].shutting_down is True
+    assert backend2.ref is None
+
+
+async def test_modal_release_verifies_app_id_across_accounts_and_environments(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    from datetime import UTC, datetime
+
+    client_a: Any = object()
+    client_b: Any = object()
+    cap_a = ModalSandbox(app_name='my-app', client=client_a, warn_if_no_tools=False)
+    cap_b = ModalSandbox(app_name='my-app', client=client_b, warn_if_no_tools=False)
+
+    # First sandbox died (`poll_result = 0`), then a replacement was created under the same name before `attach`.
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    ledger = InMemoryResourceLedger()
+    backend1 = ModalSandboxBackend(
+        app_name='my-app', client=client_a, ledger=ledger, owner=ResourceOwner('conversation', 'c-1')
+    )
+    sb1 = await backend1.get_sandbox()
+    [entry] = await ledger.entries()
+    assert isinstance(entry.data, dict)
+    assert entry.data['app_id'] == 'ap-fake-1'
+    name = fake_modal.sandboxes[0].name
+    assert name is not None
+
+    # Releasing with another Modal account's client gets a different `app_id` -> raises `WorkspaceError`!
+    with pytest.raises(WorkspaceError, match='wrong Modal account or environment'):
+        await cap_b.release(entry)
+
+    # Releasing a default-env entry (`environment=''`) when sweeper has `MODAL_ENVIRONMENT=staging` fails `app_id`!
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            fake_modal.module,
+            'config',
+            types.SimpleNamespace(config={'environment': 'staging'}),
+            raising=False,
+        )
+        with pytest.raises(WorkspaceError, match='wrong Modal account or environment'):
+            await cap_a.release(entry)
+
+    # Mark sb1 dead and create a replacement sandbox with the same name without updating the ledger entry.
+    fake_modal.sandboxes[0].poll_result = 0
+    app_a = await fake_modal.module.App.lookup.aio('my-app', client=client_a)
+    sb2 = await fake_modal.module.Sandbox.create.aio(app=app_a, image=object(), name=name, client=client_a)
+    assert sb2.object_id != sb1.object_id
+
+    # `release(entry)` with matching account/app_id sees sb1 exited, falls through to name lookup, and terminates sb2!
+    outcome = await cap_a.release(entry)
+    assert outcome == 'released'
+    assert fake_modal.sandboxes[1].shutting_down is True
+
+    # Wrong provider, empty sandbox_id, or missing app_id are rejected.
+    with pytest.raises(ValueError, match='unsupported resource provider'):
+        await cap_a.release(
+            ResourceEntry(
+                key='k',
+                provider='docker',
+                owner=ResourceOwner('conversation', 'c-1'),
+                data={'name': 'x', 'daemon_id': 'd'},
+                opened_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+    with pytest.raises(ValidationError):
+        await cap_a.release(
+            ResourceEntry(
+                key='k',
+                provider='modal',
+                owner=ResourceOwner('conversation', 'c-1'),
+                data={'app_name': 'my-app', 'app_id': 'ap-1', 'name': 'n', 'sandbox_id': ''},
+                opened_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        )
+
+
+async def test_modal_capability_callable_ledger_custom_owner_and_reattach_skips_ledger(fake_modal: FakeModal) -> None:
+    ledger = InMemoryResourceLedger()
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+
+    cap: ModalSandbox[str] = ModalSandbox(
+        warn_if_no_tools=False,
+        ledger=lambda ctx: ledger if ctx.deps != 'skip' else None,
+        resource_owner=lambda ctx: ResourceOwner('tenant', ctx.deps),
+    )
+    agent = Agent(TestModel(), deps_type=str, capabilities=[cap])
+
+    res1 = await agent.run('go', deps='acme')
+    await res1.workspace.working_dir()
+    [entry] = await ledger.entries(owner=ResourceOwner('tenant', 'acme'))
+    assert entry.attached is True
+    assert res1.workspace.ref is not None
+
+    # Reattaching by ref does not open a second ledger entry.
+    res2 = await agent.run('again', deps='acme', workspace=res1.workspace.ref)
+    await res2.workspace.working_dir()
+    assert len(await ledger.entries()) == 1
+
+    # Factory returning None skips ledger tracking.
+    res3 = await agent.run('no ledger', deps='skip')
+    await res3.workspace.working_dir()
+    assert len(await ledger.entries()) == 1
+
+    # Missing conversation_id without custom `resource_owner` raises `UserError` instead of falling back to `'run'`.
+    from pydantic_ai.usage import RunUsage
+
+    plain_cap: ModalSandbox[None] = ModalSandbox(warn_if_no_tools=False, ledger=ledger)
+    ctx_no_conv = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='r-1', conversation_id=None)
+    with pytest.raises(UserError, match='conversation_id'):
+        plain_cap.get_workspace(ctx_no_conv, ref=None)
+
+
+async def test_modal_cross_owner_resume_reconciles_unattached_entry_and_blocks_releasing(
+    fake_modal: FakeModal,
+) -> None:
+    """Resuming by `ref` under a DIFFERENT owner (bare `workspace=ref`, forked conversation, or run-scoped owner)
+    still reconciles the original owner's unattached entry so sweeps never kill it, and refuses a `releasing` entry."""
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic_ai.durable_exec._workspace import error_as_data
+
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+
+    # Test all three cross-owner resume modes: bare workspace=ref (new conversation), forked conversation, run-scoped.
+    for mode in ('bare', 'fork', 'run-scoped'):
+        ledger = _FailingResourceLedger()
+        ledger.attach_error = RuntimeError('attach failed on run 1')
+        owner1 = ResourceOwner('run' if mode == 'run-scoped' else 'conversation', f'{mode}-orig')
+
+        backend1 = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=owner1)
+        with pytest.raises(ResourceLedgerError, match='attach failed on run 1'):
+            await backend1.get_sandbox()
+        assert backend1.ref is not None
+        [entry] = await ledger.entries(owner=owner1)
+        assert entry.attached is False
+
+        if mode == 'run-scoped':
+            cap = ModalSandbox(
+                app_name='my-app',
+                ledger=ledger,
+                resource_owner=lambda ctx: ResourceOwner('run', ctx.run_id or 'other'),
+                warn_if_no_tools=False,
+            )
+            agent = Agent(TestModel(), capabilities=[cap])
+            res2 = await agent.run('continue', run_id='run-2', workspace=backend1.ref)
+        elif mode == 'fork':
+            # Real fork: pass prior run's message_history with a brand-new conversation_id='new'.
+            cap = ModalSandbox(app_name='my-app', ledger=ledger, warn_if_no_tools=False)
+            agent = Agent(TestModel(), capabilities=[cap])
+            res_seed = await agent.run('seed', conversation_id='conv-seed', workspace=backend1.ref)
+            res2 = await agent.run(
+                'forked',
+                message_history=res_seed.all_messages(),
+                conversation_id='new',
+            )
+        else:
+            cap = ModalSandbox(app_name='my-app', ledger=ledger, warn_if_no_tools=False)
+            agent = Agent(TestModel(), capabilities=[cap])
+            res2 = await agent.run('bare resume', workspace=backend1.ref)
+
+        await res2.workspace.working_dir()
+        # Original owner's entry is now attached (and owner preserved)!
+        [reconciled] = await ledger.entries(owner=owner1)
+        assert reconciled.attached is True
+        assert reconciled.owner == owner1
+
+        # Sweeping 2 hours later leaves the live resumed sandbox completely untouched!
+        future = datetime.now(UTC) + timedelta(hours=2)
+        sweep = await sweep_abandoned_resources(ledger, [cap], now=lambda: future)
+        assert sweep == ReleaseReport()
+        assert fake_modal.sandboxes[-1].shutting_down is False
+
+    # Claiming an entry for release rejects BOTH a resumed run under another owner AND a retry `open`!
+    claimed = await ledger.claim_for_release(reconciled.key, expected_revision=reconciled.revision)
+    assert claimed is not None
+    resumed_claimed = ModalSandboxBackend(
+        app_name='my-app',
+        ref=backend1.ref,
+        ledger=ledger,
+        owner=ResourceOwner('conversation', 'other-owner'),
+    )
+    with pytest.raises(WorkspaceUnavailableError, match='claimed for release'):
+        await resumed_claimed.get_sandbox()
+
+    retry_backend = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=owner1)
+    retry_backend._create_name = reconciled.key  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(WorkspaceUnavailableError, match='claimed for release') as exc_info:
+        await retry_backend.get_sandbox()
+    assert error_as_data(exc_info.value) is not None
+
+
+async def test_modal_ledger_edge_branches_and_native_cancel(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover Pass 1 skipping `from_name`, Pass 2 refusing unattached `releasing` entry, native `Task.cancel()` during
+    early-close termination, `verify_modal_app` errors, missing `app_id`, `ResourceKeyConflictError`, and `resource_scope` TypeErrors."""
+    import asyncio
+    from datetime import UTC, datetime
+
+    from pydantic_ai_harness.modal_sandbox._backend import verify_modal_app
+    from pydantic_ai_harness.resource_ledger import ResourceKeyConflictError
+
+    # 1. `resource_scope` TypeError branches (bad ledger type, bad factory return, bad resource_owner return).
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), run_id='r', conversation_id='c')
+    with pytest.raises(TypeError, match='`ledger` must be'):
+        ModalSandbox(ledger='not-a-ledger', warn_if_no_tools=False).get_workspace(ctx, ref=None)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError, match='`ledger` factory must return'):
+        ModalSandbox(ledger=lambda _c: 'bad', warn_if_no_tools=False).get_workspace(ctx, ref=None)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError, match='`resource_owner` factory must return'):
+        ModalSandbox(
+            ledger=InMemoryResourceLedger(),
+            resource_owner=lambda _c: 'bad',  # pyright: ignore[reportArgumentType]
+            warn_if_no_tools=False,
+        ).get_workspace(ctx, ref=None)
+
+    # 2. Pass 1 skips `Sandbox.from_name` even when an unrelated unattached entry exists and `from_name` fails.
+    ledger = InMemoryResourceLedger()
+    owner = ResourceOwner('conversation', 'c-1')
+    b1 = ModalSandboxBackend(app_name='my-app', ledger=ledger, owner=owner)
+    sb1 = await b1.get_sandbox()
+    await ledger.open(
+        'unrelated-unattached',
+        provider='modal',
+        owner=ResourceOwner('conversation', 'other'),
+        data={'app_name': 'other', 'name': 'unrelated-unattached'},
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.Sandbox, 'from_name', _LostLookup())
+        resumed_ok = ModalSandboxBackend(
+            app_name='my-app', ref=WorkspaceRef(provider='modal', id=sb1.object_id), ledger=ledger, owner=owner
+        )
+        assert (await resumed_ok.get_sandbox()).object_id == sb1.object_id
+
+    # 3. Pass 2 refuses an unattached entry that is already `releasing=True` (owner deleted before first attach!).
+    unattached_ledger = _FailingResourceLedger()
+    unattached_ledger.attach_error = RuntimeError('attach failed')
+    b2 = ModalSandboxBackend(app_name='my-app', ledger=unattached_ledger, owner=owner)
+    with pytest.raises(ResourceLedgerError):
+        await b2.get_sandbox()
+    assert b2.ref is not None
+    [unattached_entry] = await unattached_ledger.entries(owner=owner)
+    assert await unattached_ledger.claim_for_release(unattached_entry.key, expected_revision=unattached_entry.revision)
+    resumed_pass2 = ModalSandboxBackend(
+        app_name='my-app', ref=b2.ref, ledger=unattached_ledger, owner=ResourceOwner('conversation', 'other')
+    )
+    with pytest.raises(WorkspaceUnavailableError, match='claimed for release'):
+        await resumed_pass2.get_sandbox()
+
+    # 4. Native `Task.cancel()` during early-close termination leaves `_ledger_cleanup_pending=True` so next call retries!
+    cancel_ledger = _FailingResourceLedger()
+    cancel_ledger.attach_error = ResourceEntryClosedError('closed early')
+    term_started = anyio.Event()
+    term_gate = anyio.Event()
+
+    async def gated_from_id(*args: Any, **kwargs: Any) -> Any:
+        term_started.set()
+        await term_gate.wait()
+
+    b3 = ModalSandboxBackend(app_name='my-app', ledger=cancel_ledger, owner=owner)
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.Sandbox.from_id, 'aio', gated_from_id)
+        task = asyncio.create_task(b3.get_sandbox())
+        await term_started.wait()
+        # Cancel the underlying acquisition task directly (native `Task.cancel()` pierces `CancelScope(shield=True)`).
+        assert b3._acquisition is not None  # pyright: ignore[reportPrivateUsage]
+        b3._acquisition.cancel()  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    # After native cancel during cleanup, `_ref` and `_ledger_cleanup_pending` stay set so next call finishes termination!
+    assert b3.ref is not None
+    with pytest.raises(WorkspaceUnavailableError, match='has now been terminated'):
+        await b3.get_sandbox()
+    assert b3.ref is None
+
+    # 5. `verify_modal_app` missing app and auth error, missing `app_id`, and `ResourceKeyConflictError`.
+    class _MissingApp:
+        async def aio(self, *args: object, **kwargs: object) -> Any:
+            raise fake_modal.exception('NotFoundError')('no such app')
+
+    class _AuthFailApp:
+        async def aio(self, *args: object, **kwargs: object) -> Any:
+            raise fake_modal.exception('AuthError')('bad token')
+
+    class _NoIdApp:
+        async def aio(self, *args: object, **kwargs: object) -> Any:
+            return object()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.App, 'lookup', _MissingApp())
+        with pytest.raises(WorkspaceError, match='was not found'):
+            await verify_modal_app('my-app', 'ap-1')
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.App, 'lookup', _AuthFailApp())
+        with pytest.raises(WorkspaceUnavailableError, match='rejected the credentials'):
+            await verify_modal_app('my-app', 'ap-1')
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.App, 'lookup', _NoIdApp())
+        b_no_id = ModalSandboxBackend(app_name='my-app', ledger=InMemoryResourceLedger(), owner=owner)
+        with pytest.raises(WorkspaceUnavailableError, match='returned no `app_id`'):
+            await b_no_id.get_sandbox()
+
+    conflict_ledger = InMemoryResourceLedger()
+    await conflict_ledger.open(
+        'dup-key',
+        provider='modal',
+        owner=ResourceOwner('conversation', 'other'),
+        data={'app_name': 'my-app', 'name': 'dup-key'},
+    )
+    b_conflict = ModalSandboxBackend(app_name='my-app', ledger=conflict_ledger, owner=owner)
+    b_conflict._create_name = 'dup-key'  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(ResourceKeyConflictError):
+        await b_conflict.get_sandbox()
+
+    # 6. Ledger read failure on resume raises `ResourceLedgerError`.
+    class _BrokenReadLedger(InMemoryResourceLedger):
+        async def entries(self, *, owner: ResourceOwner | None = None) -> Sequence[ResourceEntry]:
+            del owner
+            raise RuntimeError('db down')
+
+    b_broken_read = ModalSandboxBackend(
+        app_name='my-app',
+        ref=WorkspaceRef(provider='modal', id=sb1.object_id),
+        ledger=_BrokenReadLedger(),
+        owner=owner,
+    )
+    with pytest.raises(ResourceLedgerError, match='db down'):
+        await b_broken_read.get_sandbox()
+    del datetime, UTC
+
+
+async def test_modal_destroy_backend_cross_tenant_isolation_and_custom_client_env(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    from datetime import UTC, datetime, timedelta
+
+    fake_modal.responder = lambda argv, timeout: ('/root\n', '', 0)
+    ledger = _FailingResourceLedger()
+    client_a: Any = object()
+    client_b: Any = object()
+
+    # 1. Custom `client=` fails closed when the server sets `MODAL_ENVIRONMENT` and `environment_name` is omitted
+    # or empty; passing `environment_name=` creates in that environment and `release()` succeeds even from a
+    # process configured with a DIFFERENT `MODAL_ENVIRONMENT`!
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            fake_modal.module,
+            'config',
+            types.SimpleNamespace(config={'environment': 'server-staging'}),
+            raising=False,
+        )
+        cap_missing_env = ModalSandbox(app_name='app-a', client=client_a, ledger=ledger, warn_if_no_tools=False)
+        with pytest.raises(WorkspaceUnavailableError, match='environment_name'):
+            await (
+                await Agent(TestModel(), capabilities=[cap_missing_env]).run('go', conversation_id='c-fail')
+            ).workspace.working_dir()
+
+        cap_empty_env = ModalSandbox(
+            app_name='app-a', environment_name='', client=client_a, ledger=ledger, warn_if_no_tools=False
+        )
+        with pytest.raises(WorkspaceUnavailableError, match='environment_name'):
+            await (
+                await Agent(TestModel(), capabilities=[cap_empty_env]).run('go', conversation_id='c-fail2')
+            ).workspace.working_dir()
+
+        # Without a ledger, existing `client=` callers with `MODAL_ENVIRONMENT` keep working uninterrupted!
+        no_ledger_backend = ModalSandboxBackend(app_name='app-a', client=client_a)
+        assert (await no_ledger_backend.get_sandbox()).object_id.startswith('sb-')
+
+        cap_env = ModalSandbox(
+            app_name='app-a',
+            environment_name='tenant-env',
+            client=client_a,
+            ledger=ledger,
+            warn_if_no_tools=False,
+        )
+        res_env = await Agent(TestModel(), capabilities=[cap_env]).run('go', conversation_id='conv-env')
+        await res_env.workspace.working_dir()
+        [entry_env] = await ledger.entries(owner=ResourceOwner('conversation', 'conv-env'))
+        assert isinstance(entry_env.data, dict)
+        assert entry_env.data['environment'] == 'tenant-env'
+        assert res_env.workspace.ref is not None
+
+        # From a process with a DIFFERENT `MODAL_ENVIRONMENT`, `release()` still verifies `tenant-env` cleanly!
+        patch.setattr(
+            fake_modal.module,
+            'config',
+            types.SimpleNamespace(config={'environment': 'other-server-env'}),
+            raising=False,
+        )
+        assert await cap_env.release(entry_env) == 'released'
+        await ledger.close(entry_env.key)
+
+    # 2. Without ambient `MODAL_ENVIRONMENT`, custom `client=` records `''`; `destroy()` with the WRONG client
+    # raises `WorkspaceError` and leaves both the sandbox and the ledger entry intact!
+    cap_a = ModalSandbox(app_name='app-a', client=client_a, ledger=ledger, warn_if_no_tools=False)
+    cap_b = ModalSandbox(app_name='app-a', client=client_b, ledger=ledger, warn_if_no_tools=False)
+    res_a = await Agent(TestModel(), capabilities=[cap_a]).run('go', conversation_id='conv-a')
+    await res_a.workspace.working_dir()
+    ref_a = res_a.workspace.ref
+    assert ref_a is not None
+    [entry_a] = await ledger.entries(owner=ResourceOwner('conversation', 'conv-a'))
+    assert entry_a.resource_id == ref_a.id
+
+    with pytest.raises(WorkspaceError, match='wrong Modal account or environment'):
+        await cap_b.destroy(ref_a)
+    [still_open_a] = await ledger.entries(owner=ResourceOwner('conversation', 'conv-a'))
+    assert still_open_a.key == entry_a.key and still_open_a.releasing is False
+
+    # With the matching client, `destroy(ref)` terminates and closes the entry; repeating is a quiet no-op.
+    await cap_a.destroy(ref_a)
+    assert await ledger.entries(owner=ResourceOwner('conversation', 'conv-a')) == ()
+    await cap_a.destroy(ref_a)
+
+    # Per-run callable `self.ledger` raises `UserError` on `backend()` / `destroy()` unless `ledger=` is passed.
+    callable_cap: ModalSandbox[None] = ModalSandbox(
+        app_name='app-a', client=client_a, ledger=lambda _ctx: ledger, warn_if_no_tools=False
+    )
+    with pytest.raises(UserError, match='explicit `ledger=`'):
+        callable_cap.backend(ref_a)
+    with pytest.raises(UserError, match='explicit `ledger=`'):
+        await callable_cap.destroy(ref_a)
+
+    # 3. `destroy(old_ref)` during a retried `open` cannot close the entry covering the new create!
+    owner_retry = ResourceOwner('conversation', 'conv-retry')
+    b_r = ModalSandboxBackend(app_name='app-a', client=client_a, ledger=ledger, owner=owner_retry)
+    sb_old = await b_r.get_sandbox()
+    [e_old] = await ledger.entries(owner=owner_retry)
+    await ledger.open(
+        e_old.key,
+        provider='modal',
+        owner=owner_retry,
+        data={'app_name': 'app-a', 'app_id': 'ap-fake-1', 'name': e_old.key, 'environment': ''},
+    )
+    await cap_a.destroy(WorkspaceRef(provider='modal', id=sb_old.object_id))
+    # Entry still exists for the retry create (resource_id was cleared on retry open)!
+    assert await ledger.get(e_old.key) is not None
+    await ledger.close(e_old.key)
+
+    # 4. `backend(ref)` forwards static `self.ledger` without requiring `owner`, reconciling unattached entries.
+    ledger.attach_error = RuntimeError('attach transient')
+    owner_a = ResourceOwner('conversation', 'conv-a-resume')
+    b_unattached = ModalSandboxBackend(app_name='app-a', client=client_a, ledger=ledger, owner=owner_a)
+    with pytest.raises(ResourceLedgerError):
+        await b_unattached.get_sandbox()
+    assert b_unattached.ref is not None
+    outside_backend = cap_a.backend(b_unattached.ref)
+    await outside_backend.get_sandbox()
+    [reconciled_a] = await ledger.entries(owner=owner_a)
+    assert reconciled_a.attached is True and reconciled_a.resource_id == b_unattached.ref.id
+    await ModalSandbox(client=client_a).destroy(b_unattached.ref, ledger=ledger)
+    assert await ledger.entries(owner=owner_a) == ()
+
+    # 5. Redeploy with a new `app_name` (`app-old` -> `app-new` in same account): Pass 2 still finds and attaches
+    # the unattached entry from `app-old` so a subsequent sweep does NOT kill the live sandbox!
+    ledger.attach_error = RuntimeError('attach failed on old app')
+    owner_redeploy = ResourceOwner('conversation', 'conv-redeploy')
+    b_old_app = ModalSandboxBackend(app_name='app-old', client=client_a, ledger=ledger, owner=owner_redeploy)
+    with pytest.raises(ResourceLedgerError):
+        await b_old_app.get_sandbox()
+    assert b_old_app.ref is not None
+    cap_new_app = ModalSandbox(app_name='app-new', client=client_a, ledger=ledger, warn_if_no_tools=False)
+    await cap_new_app.backend(b_old_app.ref).get_sandbox()
+    [redeployed_entry] = await ledger.entries(owner=owner_redeploy)
+    assert redeployed_entry.attached is True and redeployed_entry.resource_id == b_old_app.ref.id
+    sweep = await sweep_abandoned_resources(ledger, [cap_new_app], now=lambda: datetime.now(UTC) + timedelta(hours=2))
+    assert sweep == ReleaseReport()
+    await cap_new_app.destroy(b_old_app.ref)
+    assert await ledger.entries(owner=owner_redeploy) == ()
+
+    # 6. Cross-tenant resume isolation — EVEN when `App.lookup` fails (auth error / network error), Tenant B's
+    # unattached entry is NEVER queried via `Sandbox.from_name` and NEVER blocks Tenant A's resume!
+    await ledger.open(
+        'tenant-b-unattached',
+        provider='modal',
+        owner=ResourceOwner('conversation', 'tenant-b'),
+        data={'app_name': 'app-b', 'app_id': 'ap-tenant-b', 'name': 'tenant-b-unattached', 'environment': ''},
+    )
+    untracked_b = ModalSandboxBackend(app_name='app-a', client=client_a)
+    sb_a = await untracked_b.get_sandbox()
+    spy_from_name = AsyncMock()
+
+    async def failing_app_lookup(app_name: str, **kwargs: Any) -> Any:
+        assert app_name == 'app-b'
+        raise fake_modal.exception('AuthError')('no access to tenant-b app')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.Sandbox.from_name, 'aio', spy_from_name)
+        patch.setattr(fake_modal.module.App.lookup, 'aio', failing_app_lookup)
+        resumed_a = cap_a.backend(WorkspaceRef(provider='modal', id=sb_a.object_id))
+        assert (await resumed_a.get_sandbox()).object_id == sb_a.object_id
+    spy_from_name.assert_not_called()
+
+    # Transient `App.lookup` error (e.g. `ConnectionError`) raises `ResourceLedgerError` so durable resume retries
+    # rather than silently skipping reconciliation and letting a sweep kill the live sandbox later!
+    async def transient_app_lookup(app_name: str, **kwargs: Any) -> Any:
+        del app_name, kwargs
+        raise fake_modal.exception('ConnectionError')('modal api blip')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_modal.module.App.lookup, 'aio', transient_app_lookup)
+        with pytest.raises(ResourceLedgerError, match='modal api blip'):
+            await cap_a.backend(WorkspaceRef(provider='modal', id=sb_a.object_id)).get_sandbox()
+
+    # Empty-environment ledger entry with custom `client=` when process sets `MODAL_ENVIRONMENT` also raises
+    # `ResourceLedgerError` instead of silently checking the wrong environment!
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            fake_modal.module,
+            'config',
+            types.SimpleNamespace(config={'environment': 'server-staging'}),
+            raising=False,
+        )
+        with pytest.raises(ResourceLedgerError, match='empty environment'):
+            await cap_a.backend(WorkspaceRef(provider='modal', id=sb_a.object_id)).get_sandbox()
+
+    # 7. Concurrent revision bump during `ModalSandbox.destroy()` retries `claim_for_release` instead of returning
+    # silently while the sandbox keeps billing; exhausted contention raises `ResourceLedgerError`!
+    class _RacyDestroyModalLedger(InMemoryResourceLedger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.raced = False
+            self.always_contend = False
+
+        async def claim_for_release(self, key: str, *, expected_revision: str) -> str | None:
+            if self.always_contend:
+                return None
+            if not self.raced:
+                self.raced = True
+                existing = await self.get(key)
+                assert existing is not None
+                await self.attach(key, existing.data, resource_id=existing.resource_id)
+                return None
+            return await super().claim_for_release(key, expected_revision=expected_revision)
+
+    racy_modal_ledger = _RacyDestroyModalLedger()
+    racy_cap = ModalSandbox(app_name='app-a', client=client_a, ledger=racy_modal_ledger, warn_if_no_tools=False)
+    racy_res = await Agent(TestModel(), capabilities=[racy_cap]).run('go', conversation_id='conv-racy-modal')
+    await racy_res.workspace.working_dir()
+    racy_ref = racy_res.workspace.ref
+    assert racy_ref is not None
+    await racy_cap.destroy(racy_ref)
+    assert await racy_modal_ledger.entries() == ()
+
+    racy_modal_ledger.always_contend = True
+    racy_res2 = await Agent(TestModel(), capabilities=[racy_cap]).run('go', conversation_id='conv-cont-modal')
+    await racy_res2.workspace.working_dir()
+    assert racy_res2.workspace.ref is not None
+    with pytest.raises(ResourceLedgerError, match='concurrent updates'):
+        await racy_cap.destroy(racy_res2.workspace.ref)
+
+
+async def test_modal_ledger_reconciliation_lookup_and_terminate_edge_cases(
+    fake_modal: FakeModal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover reconciliation fallbacks, `_lookup_app` failures, `_recover_create` env, and `terminate_named_sandbox` errors."""
+    import types
+
+    from pydantic_ai.workspaces import WorkspaceRef, WorkspaceUnavailableError
+    from pydantic_ai_harness.modal_sandbox._backend import (
+        ModalSandboxBackend,
+        _current_modal_environment,  # pyright: ignore[reportPrivateUsage]
+        terminate_named_sandbox,
+    )
+    from pydantic_ai_harness.resource_ledger import (
+        InMemoryResourceLedger,
+        ResourceEntryClosedError,
+        ResourceLedgerError,
+        ResourceOwner,
+    )
+
+    owner = ResourceOwner('conversation', 'edge-modal')
+
+    # 1. `_current_modal_environment` falls back to `MODAL_ENVIRONMENT` when `config` is absent or empty.
+    monkeypatch.setenv('MODAL_ENVIRONMENT', 'from-env-var')
+    assert _current_modal_environment(types.SimpleNamespace()) == 'from-env-var'
+    assert (
+        _current_modal_environment(types.SimpleNamespace(config=types.SimpleNamespace(config={'environment': ''})))
+        == 'from-env-var'
+    )
+    monkeypatch.delenv('MODAL_ENVIRONMENT', raising=False)
+
+    # 2. `terminate_named_sandbox` passes `environment_name`, returns `'not_found'` on `NotFoundError`,
+    # and maps `AuthError`, `InvalidError`, and `InvalidError` subclasses.
+    assert await terminate_named_sandbox('app-env', 'no-such-sb', environment_name='staging') == 'not_found'
+    await ModalSandboxBackend(app_name='app-env', environment_name='staging').get_sandbox()
+    env_sb_name = fake_modal.sandboxes[-1].name
+    assert env_sb_name is not None
+    assert await terminate_named_sandbox('app-env', env_sb_name, environment_name='staging') == 'released'
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            fake_modal.module.Sandbox.from_name,
+            'aio',
+            AsyncMock(side_effect=fake_modal.exception('AuthError')('bad token')),
+        )
+        with pytest.raises(WorkspaceUnavailableError, match='Credentials rejected'):
+            await terminate_named_sandbox('app-env', 'sb-x')
+
+        patch.setattr(
+            fake_modal.module.Sandbox.from_name,
+            'aio',
+            AsyncMock(side_effect=fake_modal.exception('InvalidError')('bad name')),
+        )
+        with pytest.raises(WorkspaceUnavailableError, match='rejected sandbox lookup'):
+            await terminate_named_sandbox('app-env', 'sb-x')
+
+        class _InvalidSub(fake_modal.exception('InvalidError')):
+            pass
+
+        patch.setattr(
+            fake_modal.module.Sandbox.from_name,
+            'aio',
+            AsyncMock(side_effect=_InvalidSub('conflict')),
+        )
+        with pytest.raises(_InvalidSub, match='conflict'):
+            await terminate_named_sandbox('app-env', 'sb-x')
+
+    # 3. `_lookup_app` error mapping (`_create_failure` returning failure vs `None`) and timeout (`app is None`).
+    b_err = ModalSandboxBackend(app_name='app-err', environment_name='staging')
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            fake_modal.module.App.lookup,
+            'aio',
+            AsyncMock(side_effect=fake_modal.exception('AuthError')('bad auth')),
+        )
+        with pytest.raises(WorkspaceUnavailableError, match='Credentials rejected'):
+            await b_err._lookup_app()  # pyright: ignore[reportPrivateUsage]
+
+        patch.setattr(
+            fake_modal.module.App.lookup,
+            'aio',
+            AsyncMock(side_effect=RuntimeError('unexpected lookup boom')),
+        )
+        with pytest.raises(RuntimeError, match='unexpected lookup boom'):
+            await b_err._lookup_app()  # pyright: ignore[reportPrivateUsage]
+
+        async def slow_lookup(*args: Any, **kwargs: Any) -> Any:
+            await anyio.sleep_forever()
+
+        patch.setattr('pydantic_ai_harness.modal_sandbox._backend._CREATE_TIMEOUT', 0.01)
+        patch.setattr(fake_modal.module.App.lookup, 'aio', slow_lookup)
+        with pytest.raises(TimeoutError, match='did not complete'):
+            await b_err._lookup_app()  # pyright: ignore[reportPrivateUsage]
+
+    # 4. `_recover_create` with explicit `environment_name` forwards `environment_name` to `Sandbox.from_name`.
+    rec_sb = await ModalSandboxBackend(app_name='app-rec', environment_name='staging').get_sandbox()
+    rec_sb_name = fake_modal.sandboxes[-1].name
+    assert rec_sb_name is not None
+    rec_backend = ModalSandboxBackend(app_name='app-rec', environment_name='staging')
+    found_rec = await rec_backend._recover_create(rec_sb_name)  # pyright: ignore[reportPrivateUsage]
+    assert found_rec is not None and found_rec.object_id == rec_sb.object_id
+
+    # 5. Pass 1 unattached `find_by_resource_id` match + `_attach_resumed_entry` closed/generic errors.
+    sb_live = await ModalSandboxBackend(app_name='app-rec').get_sandbox()
+
+    class _PreIndexedUnattachedLedger(InMemoryResourceLedger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_attach: Exception | None = None
+            self.fail_entries = False
+            self.hide_index = False
+
+        async def find_by_resource_id(self, *, provider: str, resource_id: str) -> ResourceEntry | None:
+            del provider, resource_id
+            if self.hide_index:
+                return None
+            return await self.get('k-pre')
+
+        async def entries(self, *, owner: ResourceOwner | None = None) -> Sequence[ResourceEntry]:
+            if self.fail_entries:
+                raise RuntimeError('entries db down')
+            return await super().entries(owner=owner)
+
+        async def attach(self, key: str, data: JsonValue, *, resource_id: str | None = None) -> None:
+            if self.fail_attach is not None:
+                raise self.fail_attach
+            await super().attach(key, data, resource_id=resource_id)
+
+    pre_ledger = _PreIndexedUnattachedLedger()
+    await pre_ledger.open(
+        'k-pre', provider='modal', owner=owner, data={'sandbox_id': sb_live.object_id, 'app_name': 'app-rec'}
+    )
+    # `_attach_resumed_entry` closed error -> WorkspaceUnavailableError
+    pre_ledger.fail_attach = ResourceEntryClosedError('closed')
+    with pytest.raises(WorkspaceUnavailableError, match='was closed'):
+        await ModalSandboxBackend(
+            ref=WorkspaceRef(provider='modal', id=sb_live.object_id), ledger=pre_ledger
+        ).get_sandbox()
+    # `_attach_resumed_entry` generic error -> ResourceLedgerError
+    pre_ledger.fail_attach = RuntimeError('attach db blip')
+    with pytest.raises(ResourceLedgerError, match='attach db blip'):
+        await ModalSandboxBackend(
+            ref=WorkspaceRef(provider='modal', id=sb_live.object_id), ledger=pre_ledger
+        ).get_sandbox()
+    # Now let Pass 1 attach succeed!
+    pre_ledger.fail_attach = None
+    await ModalSandboxBackend(ref=WorkspaceRef(provider='modal', id=sb_live.object_id), ledger=pre_ledger).get_sandbox()
+    pre_entry = await pre_ledger.get('k-pre')
+    assert pre_entry is not None and pre_entry.attached
+
+    # 6. Pass 2 `entries()` failure -> ResourceLedgerError.
+    pre_ledger.hide_index = True
+    pre_ledger.fail_entries = True
+    with pytest.raises(ResourceLedgerError, match='entries db down'):
+        await ModalSandboxBackend(
+            ref=WorkspaceRef(provider='modal', id=sb_live.object_id), ledger=pre_ledger
+        ).get_sandbox()
+    pre_ledger.fail_entries = False
+
+    # 7. Pass 2 `_reconcile_resumed_by_id`: non-matching skipped, already-attached returns True, unattached attaches, releasing raises.
+    await pre_ledger.open('k-other', provider='modal', owner=owner, data={'sandbox_id': 'sb-other'})
+    # Already-attached `k-pre` matches via `_reconcile_resumed_by_id` and returns without re-attaching.
+    await ModalSandboxBackend(ref=WorkspaceRef(provider='modal', id=sb_live.object_id), ledger=pre_ledger).get_sandbox()
+
+    sb_by_id = await ModalSandboxBackend(app_name='app-rec').get_sandbox()
+    await pre_ledger.open('k-by-id', provider='modal', owner=owner, data={'sandbox_id': sb_by_id.object_id})
+    await ModalSandboxBackend(
+        ref=WorkspaceRef(provider='modal', id=sb_by_id.object_id), ledger=pre_ledger
+    ).get_sandbox()
+    by_id_entry = await pre_ledger.get('k-by-id')
+    assert by_id_entry is not None and by_id_entry.attached
+    await pre_ledger.claim_for_release('k-by-id', expected_revision=by_id_entry.revision)
+    with pytest.raises(WorkspaceUnavailableError, match='claimed for release'):
+        await ModalSandboxBackend(
+            ref=WorkspaceRef(provider='modal', id=sb_by_id.object_id), ledger=pre_ledger
+        ).get_sandbox()
+
+    # 8. Pass 2 `_matching_unattached_entries` (empty unattached, missing app_name, app_id cache hit, legacy no app_id)
+    # and `_lookup_unattached_entry_id` (missing name, non-empty env, NotFoundError, generic error -> ResourceLedgerError, mismatched id).
+    await ModalSandboxBackend(app_name='app-p2', environment_name='staging').get_sandbox()
+    sb_other_name = fake_modal.sandboxes[-1].name
+    assert sb_other_name is not None
+    sb_target = await ModalSandboxBackend(app_name='app-p2', environment_name='staging').get_sandbox()
+    app_p2 = await fake_modal.module.App.lookup.aio('app-p2', environment_name='staging')
+    p2_ledger = InMemoryResourceLedger()
+    # Empty unattached list hits `if not unattached: return []`.
+    await ModalSandboxBackend(
+        ref=WorkspaceRef(provider='modal', id=sb_target.object_id), ledger=p2_ledger
+    ).get_sandbox()
+
+    await p2_ledger.open('bad-no-app', provider='modal', owner=owner, data={'name': 'x'})
+    await p2_ledger.open(
+        'bad-no-name',
+        provider='modal',
+        owner=owner,
+        data={'app_name': 'app-p2', 'app_id': app_p2.app_id, 'environment': 'staging'},
+    )
+    await p2_ledger.open(
+        'legacy-missing',
+        provider='modal',
+        owner=owner,
+        data={'app_name': 'app-p2', 'name': 'does-not-exist', 'environment': 'staging'},
+    )
+    await p2_ledger.open(
+        'other-sb',
+        provider='modal',
+        owner=owner,
+        data={'app_name': 'app-p2', 'app_id': app_p2.app_id, 'name': sb_other_name, 'environment': 'staging'},
+    )
+    # All 4 entries fail to match `sb_target`: bad-no-app skipped, bad-no-name returns (None, None),
+    # legacy-missing hits NotFoundError, other-sb hits `found_id != sandbox.object_id` + app_id cache hit!
+    await ModalSandboxBackend(
+        ref=WorkspaceRef(provider='modal', id=sb_target.object_id), ledger=p2_ledger
+    ).get_sandbox()
+
+    # Transient `from_name` error raises `ResourceLedgerError` after scanning entries.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            fake_modal.module.Sandbox.from_name,
+            'aio',
+            AsyncMock(side_effect=RuntimeError('from_name transient')),
+        )
+        with pytest.raises(ResourceLedgerError, match='from_name transient'):
+            await ModalSandboxBackend(
+                ref=WorkspaceRef(provider='modal', id=sb_target.object_id), ledger=p2_ledger
+            ).get_sandbox()
+
+    # 9. Internal guard branches in `_retry_pending_cleanup`, `_ensure_ledger_attached`, and `_acquire`.
+    guard_b = ModalSandboxBackend(app_name='app-p2', ledger=p2_ledger, owner=owner)
+    await guard_b._retry_pending_cleanup()  # pyright: ignore[reportPrivateUsage]
+    guard_sb = await guard_b.get_sandbox()
+    # `_ensure_ledger_attached` when already attached returns `_sandbox`; when cleanup pending raises.
+    assert await guard_b._ensure_ledger_attached() is guard_sb  # pyright: ignore[reportPrivateUsage]
+    assert await guard_b._acquire() is guard_sb  # pyright: ignore[reportPrivateUsage]
+    guard_b._ledger_pending_attach = ('pending-k', guard_sb.object_id, '', app_p2.app_id)  # pyright: ignore[reportPrivateUsage]
+    await p2_ledger.open('pending-k', provider='modal', owner=owner, data={'app_name': 'app-p2'})
+    assert await guard_b._acquire() is guard_sb  # pyright: ignore[reportPrivateUsage]
+    guard_b._ledger_closed = True  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(WorkspaceUnavailableError, match='was closed'):
+        await guard_b._acquire()  # pyright: ignore[reportPrivateUsage]
+    guard_b._ledger_cleanup_pending = True  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(WorkspaceUnavailableError, match='awaits termination'):
+        await guard_b._ensure_ledger_attached()  # pyright: ignore[reportPrivateUsage]
+    with pytest.raises(WorkspaceUnavailableError, match='awaits termination'):
+        await guard_b._acquire()  # pyright: ignore[reportPrivateUsage]

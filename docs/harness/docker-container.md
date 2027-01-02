@@ -186,6 +186,10 @@ If your program stops before it stores the ref, for example after a crash, Ctrl-
 
 Then remove it: `await DockerContainer().destroy(WorkspaceRef(provider='docker', id='<name>'))`.
 
+### Crash-safe cleanup with `ResourceLedger`
+
+Pass a durable [`ResourceLedger`][pydantic_ai_harness.resource_ledger.ResourceLedger] subclass to `DockerContainer(image=..., ledger=...)` to record `(name, daemon_id)` before `docker run`. Use [`release_owner_resources`][pydantic_ai_harness.resource_ledger.release_owner_resources] on owner deletion and [`sweep_abandoned_resources`][pydantic_ai_harness.resource_ledger.sweep_abandoned_resources] (optionally with `is_adopted=` and `min_unadopted_age=`) on a periodic timer. `DockerContainer.release` verifies the connected Docker or Podman daemon matches `daemon_id` so a sweeper on another host raises instead of closing an entry for a live container. Calling `destroy(ref)` on a `DockerContainer` with a static `ledger` (or passing `ledger=`) verifies the daemon via `verify_daemon_id`, claims the entry, removes the container via `remove_container`, and closes the entry (leaving an unattached entry open as `releasing=True` when no container was found yet so a late create is still swept; callable `self.ledger` requires an explicit `ledger=` argument).
+
 ## Work on a project directory
 
 Mount a directory on your machine with `docker_args`, extra `docker run` arguments:

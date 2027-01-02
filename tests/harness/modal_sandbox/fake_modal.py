@@ -420,6 +420,7 @@ class FakeSandbox:
         self._control = control
         self.object_id = object_id
         self.name = name
+        self.environment: str = ''
         self.exec_calls: list[ExecCall] = []
         self.start_scripts: list[str] = []
         self.exec = _HangingExec(self._exec) if control.exec_hangs else _AioCallable(self._exec)
@@ -593,6 +594,20 @@ class FakeSandbox:
         return None
 
 
+class _FakeApp:
+    def __init__(self, name: str, app_id: str, environment: str) -> None:
+        self.name = name
+        self.app_id = app_id
+        self.environment = environment
+
+
+def _resolved_env(module: types.ModuleType, environment_name: str | None) -> str:
+    if environment_name:
+        return environment_name
+    cfg: dict[str, str] | None = getattr(getattr(module, 'config', None), 'config', None)
+    return (cfg.get('environment') or '') if isinstance(cfg, dict) else ''
+
+
 class FakeModal:
     """Control surface for the injected fake `modal` module."""
 
@@ -628,6 +643,7 @@ class FakeModal:
         self.stdout_error: Exception | None = None
         # When set, sandboxes run commands and file operations on the host under this directory.
         self.host_root: Path | None = None
+        self.apps: dict[tuple[object, str, str], str] = {}
         self.module = self._build_module()
 
     def exception(self, name: str) -> type[Exception]:
@@ -638,10 +654,22 @@ class FakeModal:
         control = self
         module = types.ModuleType('modal')
 
-        def app_lookup(name: str, *, create_if_missing: bool = False, client: object = None) -> object:
+        def app_lookup(
+            name: str,
+            *,
+            create_if_missing: bool = False,
+            environment_name: str | None = None,
+            client: object = None,
+        ) -> _FakeApp:
             control.clients.append(client)
             control.app_lookups.append({'name': name, 'create_if_missing': create_if_missing})
-            return object()
+            env = _resolved_env(module, environment_name)
+            key = (client, env, name)
+            app_id = control.apps.get(key)
+            if app_id is None:
+                app_id = f'ap-fake-{len(control.apps) + 1}'
+                control.apps[key] = app_id
+            return _FakeApp(name, app_id, env)
 
         def image_from_registry(tag: str) -> object:
             # Closed signature on purpose, like `sandbox_create` below: signature drift in
@@ -682,6 +710,7 @@ class FakeModal:
             control.owned_creates += 1
             suffix = '' if control.owned_creates == 1 else f'-{control.owned_creates}'
             workspace = FakeSandbox(control, f'sb-owned{suffix}', name=name)
+            workspace.environment = getattr(app, 'environment', '')
             # In host mode the host root stands in for the default image's `/root`.
             host_home = workdir == '/root' and control.host_root is not None
             workspace.workdir = str(control.host_root) if host_home else workdir
@@ -701,9 +730,26 @@ class FakeModal:
             control.sandboxes.append(sandbox)
             return sandbox
 
-        def workspace_from_name(app_name: str, name: str, client: object = None) -> FakeSandbox:
+        def workspace_from_name(
+            app_name: str,
+            name: str,
+            *,
+            environment_name: str | None = None,
+            include_terminated: bool = False,
+            client: object = None,
+        ) -> FakeSandbox:
             control.clients.append(client)
-            existing = next((sandbox for sandbox in control.sandboxes if sandbox.name == name), None)
+            env = _resolved_env(module, environment_name)
+            existing = next(
+                (
+                    sandbox
+                    for sandbox in control.sandboxes
+                    if sandbox.name == name
+                    and getattr(sandbox, 'environment', '') == env
+                    and (include_terminated or sandbox.poll_result is None)
+                ),
+                None,
+            )
             if existing is None:
                 raise _EXCEPTIONS['NotFoundError']('name not found')
             return existing

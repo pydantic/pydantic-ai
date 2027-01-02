@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Annotated, Any
+
+from pydantic import StringConstraints, TypeAdapter
+from typing_extensions import TypedDict
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
@@ -13,7 +18,9 @@ from pydantic_ai_harness._workspace import authority_workspace
 from pydantic_ai_harness._workspace_provider import (
     check_provider,
     check_working_dir,
+    claim_for_destroy,
     reject_defer_loading,
+    resource_scope,
     workspace_authority,
 )
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
@@ -22,11 +29,29 @@ from pydantic_ai_harness.docker_container._backend import (
     DockerContainerBackend,
     remove_container,
     resolve_executable,
+    verify_daemon_id,
 )
+from pydantic_ai_harness.resource_ledger import (
+    HoldsResources,
+    ReleaseOutcome,
+    ResourceEntry,
+    ResourceLedger,
+    ResourceOwner,
+)
+
+_NonEmptyStr = Annotated[str, StringConstraints(min_length=1)]
+
+
+class _DockerLedgerData(TypedDict):
+    name: _NonEmptyStr
+    daemon_id: _NonEmptyStr
+
+
+_docker_ledger_data_adapter = TypeAdapter(_DockerLedgerData)
 
 
 @dataclass(kw_only=True)
-class DockerContainer(AbstractCapability[AgentDepsT]):
+class DockerContainer(AbstractCapability[AgentDepsT], HoldsResources):
     """Supply a local [Docker](https://www.docker.com/) container as the run's workspace, created on first use.
 
     ```python {test="skip"}
@@ -86,26 +111,159 @@ class DockerContainer(AbstractCapability[AgentDepsT]):
     """Give the container a graphical display, for [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]: `True`
     for 1280x800, or its `(width, height)`."""
 
+    ledger: ResourceLedger | Callable[[RunContext[AgentDepsT]], ResourceLedger | None] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Optional [`ResourceLedger`][pydantic_ai_harness.resource_ledger.ResourceLedger] (or per-run factory) to record
+    containers before creation and attach them once started, for crash-safe cleanup via [`release`][pydantic_ai_harness.docker_container.DockerContainer.release].
+    A spec cannot set it."""
+
+    resource_owner: Callable[[RunContext[AgentDepsT]], ResourceOwner] | None = field(
+        default=None, repr=False, compare=False
+    )
+    """Optional per-run factory for the [`ResourceOwner`][pydantic_ai_harness.resource_ledger.ResourceOwner] recorded in
+    `ledger`; defaults to `ResourceOwner('conversation', ctx.conversation_id)`. Requires `ledger` to be set.
+    A spec cannot set it."""
+
     _executable_path: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         reject_defer_loading('DockerContainer', self.defer_loading)
+        if self.resource_owner is not None and self.ledger is None:
+            raise UserError('`resource_owner` requires `ledger` to be set.')
         check_working_dir(self.working_dir)
         self.authority = workspace_authority('DockerContainer', self.authority, self.path_authority)  # pyright: ignore[reportIncompatibleVariableOverride]
         self.path_authority = None
         checked_desktop_size(self.desktop)
         self._executable_path = resolve_executable(self.executable)
 
-    def backend(self, ref: WorkspaceRef) -> DockerContainerBackend:
-        """Attach lazily to an existing container by ref, starting it on first use if it is stopped."""
-        return DockerContainerBackend(
-            ref=ref, working_dir=self.working_dir, env=self.env, executable=self._executable_path, desktop=self.desktop
+    @classmethod
+    def from_spec(
+        cls,
+        *,
+        id: str | None = None,
+        description: str | None = None,
+        image: str | None = None,
+        working_dir: str | None = '/workspace',
+        env: Mapping[str, str] | None = None,
+        allow_internet_access: bool = True,
+        docker_args: Sequence[str] = (),
+        executable: str = 'docker',
+        authority: Authority | Mapping[str, Authority] = 'operator',
+        path_authority: Mapping[str, Authority] | None = None,
+        desktop: bool | tuple[int, int] = False,
+        **kwargs: Any,
+    ) -> DockerContainer[Any]:
+        """Build from an agent spec, naming the fields a spec can express."""
+        for unsupported in ('ledger', 'resource_owner'):
+            if unsupported in kwargs:
+                raise UserError(f'`DockerContainer` spec cannot set `{unsupported}`.')
+        return cls(
+            id=id,
+            description=description,
+            image=image,
+            working_dir=working_dir,
+            env=env,
+            allow_internet_access=allow_internet_access,
+            docker_args=docker_args,
+            executable=executable,
+            authority=authority,
+            path_authority=path_authority,
+            desktop=desktop,
+            **kwargs,
         )
 
-    async def destroy(self, ref: WorkspaceRef) -> None:
-        """Remove a container and its anonymous volumes, whether it is running or not."""
+    def _static_or_explicit_ledger(self, ledger: ResourceLedger | None, *, caller: str) -> ResourceLedger | None:
+        if ledger is not None:
+            return ledger
+        if isinstance(self.ledger, ResourceLedger):
+            return self.ledger
+        if callable(self.ledger):
+            raise UserError(
+                f'`DockerContainer.{caller}()` requires an explicit `ledger=` argument when `self.ledger` is a per-run callable.'
+            )
+        return None
+
+    def backend(
+        self,
+        ref: WorkspaceRef,
+        *,
+        ledger: ResourceLedger | None = None,
+    ) -> DockerContainerBackend:
+        """Attach lazily to an existing container by ref, starting it on first use if it is stopped.
+
+        Forwards a static `self.ledger` automatically (or uses an explicit `ledger=` override) so resumed
+        containers reconcile unattached entries and refuse entries claimed for release even outside a run.
+        Raises `UserError` if `self.ledger` is a per-run callable and `ledger=` is not passed.
+        """
+        active_ledger = self._static_or_explicit_ledger(ledger, caller='backend')
+        return DockerContainerBackend(
+            ref=ref,
+            working_dir=self.working_dir,
+            env=self.env,
+            executable=self._executable_path,
+            desktop=self.desktop,
+            ledger=active_ledger,
+        )
+
+    async def destroy(self, ref: WorkspaceRef, *, ledger: ResourceLedger | None = None) -> None:
+        """Remove a container and its anonymous volumes, whether it is running or not.
+
+        If `ledger` (or a static `self.ledger`) is configured, looks up the matching ledger entry,
+        verifies the connected daemon matches the entry's `daemon_id` via `verify_daemon_id`, claims
+        the entry (retrying on concurrent updates), removes the container via `remove_container`, and
+        closes the entry (leaving an unattached entry open as `releasing=True` when no container was
+        found yet so a late create is still swept). Leaves the entry untouched if the daemon does not
+        match. Raises `UserError` if `self.ledger` is a per-run callable and `ledger=` is not passed.
+        """
         check_provider(ref, PROVIDER)
+        active_ledger = self._static_or_explicit_ledger(ledger, caller='destroy')
+        if active_ledger is not None:
+
+            async def _lookup() -> ResourceEntry | None:
+                found = await active_ledger.get(ref.id)
+                return found if found is not None and found.provider == PROVIDER else None
+
+            async def _verify(entry: ResourceEntry) -> None:
+                parsed = _docker_ledger_data_adapter.validate_python(entry.data)
+                await verify_daemon_id(
+                    parsed['daemon_id'], executable=self._executable_path, container_name=parsed['name']
+                )
+
+            claimed = await claim_for_destroy(active_ledger, _lookup, _verify)
+            if claimed is not None:
+                entry, claimed_rev = claimed
+                parsed = _docker_ledger_data_adapter.validate_python(entry.data)
+                outcome = await remove_container(
+                    parsed['name'], executable=self._executable_path, expected_daemon_id=parsed['daemon_id']
+                )
+                # If an unattached create was not found yet, leave the claimed entry open so a late container
+                # created by the daemon after `destroy()` is still swept after `min_unattached_age`.
+                if outcome == 'released' or entry.attached:
+                    await active_ledger.close(entry.key, expected_revision=claimed_rev)
+                return
         await remove_container(ref.id, executable=self._executable_path)
+
+    @property
+    def provider(self) -> str:
+        """Resource provider name (`'docker'`), matching `WorkspaceRef.provider`."""
+        return PROVIDER
+
+    async def release(self, entry: ResourceEntry) -> ReleaseOutcome:
+        """Remove a Docker container from a [`ResourceEntry`][pydantic_ai_harness.resource_ledger.ResourceEntry].
+
+        Validates `entry.provider == 'docker'` and verifies the connected Docker daemon matches
+        the recorded `daemon_id`, raising `WorkspaceError` on a mismatch so a sweeper on another
+        host or context cannot close an entry for a live container.
+        """
+        if entry.provider != self.provider:
+            raise ValueError(f'unsupported resource provider {entry.provider!r}; expected {self.provider!r}')
+        parsed = _docker_ledger_data_adapter.validate_python(entry.data)
+        return await remove_container(
+            parsed['name'],
+            executable=self._executable_path,
+            expected_daemon_id=parsed['daemon_id'],
+        )
 
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """The backend for this run, in an `AuthorityWorkspace` when `authority` asks for one."""
@@ -113,11 +271,24 @@ class DockerContainer(AbstractCapability[AgentDepsT]):
 
     def _run_backend(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Build the backend for this run. No I/O here: it creates or attaches on first use."""
-        del ctx
         if ref is not None:
-            return self.backend(ref) if ref.provider == PROVIDER else None
+            if ref.provider != PROVIDER:
+                return None
+            # Pass the ledger even when resuming by `ref` so an earlier run whose `attach` failed completes
+            # attachment on resume and cannot be swept while still in use.
+            ledger, owner = resource_scope(ctx, self.ledger, self.resource_owner)
+            return DockerContainerBackend(
+                ref=ref,
+                working_dir=self.working_dir,
+                env=self.env,
+                executable=self._executable_path,
+                desktop=self.desktop,
+                ledger=ledger,
+                owner=owner,
+            )
         if self.image is None and not self.desktop:
             return None
+        ledger, owner = resource_scope(ctx, self.ledger, self.resource_owner)
         return DockerContainerBackend(
             image=self.image,
             working_dir=self.working_dir,
@@ -126,4 +297,6 @@ class DockerContainer(AbstractCapability[AgentDepsT]):
             docker_args=self.docker_args,
             executable=self._executable_path,
             desktop=self.desktop,
+            ledger=ledger,
+            owner=owner,
         )

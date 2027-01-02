@@ -20,6 +20,7 @@ import importlib
 import importlib.util
 import logging
 import math
+import os
 import posixpath
 import sys
 import time
@@ -31,6 +32,7 @@ from uuid import uuid4
 
 import anyio
 import anyio.to_thread
+from pydantic import JsonValue
 
 from pydantic_ai.workspaces import (
     CommandResult,
@@ -61,6 +63,15 @@ from pydantic_ai_harness._workspace_provider import (
 from pydantic_ai_harness.computer_use import Display, SupportsDisplay
 from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.computer_use._x11 import DESKTOP_PACKAGES, DISPLAY, x11_display
+from pydantic_ai_harness.resource_ledger import (
+    ReleaseOutcome,
+    ResourceEntry,
+    ResourceEntryClosedError,
+    ResourceKeyConflictError,
+    ResourceLedger,
+    ResourceLedgerError,
+    ResourceOwner,
+)
 
 # Checked without importing: importing Modal reads `~/.modal.toml`, so the import itself is
 # deferred to a worker thread on first use. A `None` entry in `sys.modules` blocks the import.
@@ -219,6 +230,40 @@ def _check_image(image: str | modal.Image | None) -> None:
             raise TypeError('image must be a registry tag or modal.Image')
 
 
+def _validate_modal_backend_args(
+    *,
+    sandbox: modal.Sandbox | None,
+    ref: WorkspaceRef | None,
+    sandbox_timeout: int,
+    idle_timeout: int | None,
+    allow_internet_access: bool,
+    image: str | modal.Image | None,
+    env: Mapping[str, str] | None,
+    ledger: ResourceLedger | None,
+    owner: ResourceOwner | None,
+) -> None:
+    if ref is not None:
+        check_provider(ref, 'modal')
+    if sandbox is not None and ref is not None:
+        raise ValueError('pass either `sandbox` or `ref`, not both')
+    if owner is not None and ledger is None:
+        raise ValueError('`owner` requires `ledger` to be set')
+    if ledger is not None and ref is None and sandbox is None and owner is None:
+        raise ValueError('pass `owner` with `ledger` when creating a sandbox')
+    if ledger is not None and sandbox is not None:
+        raise ValueError('`ledger` and `owner` cannot be combined with a pre-existing `sandbox`')
+    if type(sandbox_timeout) is not int or not MIN_SANDBOX_TIMEOUT <= sandbox_timeout <= MAX_SANDBOX_TIMEOUT:
+        raise ValueError(
+            f'sandbox_timeout must be an integer between {MIN_SANDBOX_TIMEOUT} and {MAX_SANDBOX_TIMEOUT} seconds'
+        )
+    if idle_timeout is not None and (type(idle_timeout) is not int or idle_timeout < 1):
+        raise ValueError('idle_timeout must be a positive integer or None')
+    if type(allow_internet_access) is not bool:
+        raise ValueError('allow_internet_access must be a bool')
+    _check_image(image)
+    check_env_types(env)
+
+
 # Subclassing the structural protocols makes a signature drift fail the type check on this class.
 class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem, SupportsDisplay):
     """A Modal sandbox implementing Pydantic AI's `WorkspaceBackend` protocol.
@@ -241,6 +286,10 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         image: Registry tag, or a `modal.Image`, a newly created sandbox runs. `None` (the default)
             is Debian slim with Python 3.12, `git`, and `ripgrep`.
         app_name: Modal app a newly created sandbox belongs to.
+        environment_name: Optional Modal environment name for creating and looking up the app. When
+            omitted with a custom `client=` and a `ledger`, raises `WorkspaceUnavailableError` if the
+            server process has a `MODAL_ENVIRONMENT` configured so sandboxes are never silently created
+            in the server's environment.
         create_app_if_missing: Create the Modal app when it does not exist yet.
         sandbox_timeout: Total lifetime of a newly created sandbox, in seconds (Modal's `timeout`).
             Defaults to Modal's maximum, 24 hours.
@@ -255,6 +304,11 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         desktop: Whether the sandbox has a display for
             [`ComputerUse`][pydantic_ai_harness.computer_use.ComputerUse]: `True` for 1280x800, or its
             `(width, height)`.
+        ledger: Optional [`ResourceLedger`][pydantic_ai_harness.resource_ledger.ResourceLedger] to record
+            created sandboxes before calling Modal and attach their sandbox ID after creation. Requires
+            `owner` when creating a sandbox (`ref is None`); when resuming by `ref`, `owner` may be omitted.
+        owner: [`ResourceOwner`][pydantic_ai_harness.resource_ledger.ResourceOwner] under which created
+            sandboxes are recorded in `ledger`. Requires `ledger`.
     """
 
     def __init__(
@@ -265,6 +319,7 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         ref: WorkspaceRef | None = None,
         image: str | modal.Image | None = None,
         app_name: str = DEFAULT_APP_NAME,
+        environment_name: str | None = None,
         create_app_if_missing: bool = True,
         sandbox_timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         idle_timeout: int | None = None,
@@ -272,27 +327,26 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         working_dir: str | None = None,
         env: Mapping[str, str] | None = None,
         desktop: bool | tuple[int, int] = False,
+        ledger: ResourceLedger | None = None,
+        owner: ResourceOwner | None = None,
     ) -> None:
-        if ref is not None:
-            check_provider(ref, 'modal')
-        if sandbox is not None and ref is not None:
-            raise ValueError('pass either `sandbox` or `ref`, not both')
-        if type(sandbox_timeout) is not int or not MIN_SANDBOX_TIMEOUT <= sandbox_timeout <= MAX_SANDBOX_TIMEOUT:
-            raise ValueError(
-                f'sandbox_timeout must be an integer between {MIN_SANDBOX_TIMEOUT} and {MAX_SANDBOX_TIMEOUT} seconds'
-            )
-        # Checked here, as `ModalSandbox` does, so a bad value fails before any app lookup or image build.
-        if idle_timeout is not None and (type(idle_timeout) is not int or idle_timeout < 1):
-            raise ValueError('idle_timeout must be a positive integer or None')
-        if type(allow_internet_access) is not bool:
-            raise ValueError('allow_internet_access must be a bool')
-        _check_image(image)
-        check_env_types(env)
+        _validate_modal_backend_args(
+            sandbox=sandbox,
+            ref=ref,
+            sandbox_timeout=sandbox_timeout,
+            idle_timeout=idle_timeout,
+            allow_internet_access=allow_internet_access,
+            image=image,
+            env=env,
+            ledger=ledger,
+            owner=owner,
+        )
         self._ref = ref if sandbox is None else WorkspaceRef(provider='modal', id=sandbox.object_id)
         self._sandbox: modal.Sandbox | None = sandbox
         self._client = client
         self._image = image
         self._app_name = app_name
+        self._environment_name = environment_name
         self._create_app_if_missing = create_app_if_missing
         self._sandbox_timeout = sandbox_timeout
         self._idle_timeout = idle_timeout
@@ -313,6 +367,11 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         # Callers awaiting the acquisition, so a create that outlives all of them can say so.
         self._waiters = 0
         self._create_name: str | None = None
+        self._ledger = ledger
+        self._owner = owner
+        self._ledger_pending_attach: tuple[str, str, str, str] | None = None
+        self._ledger_cleanup_pending: bool = False
+        self._ledger_closed: bool = False
         # The default Debian image includes setsid; custom and attached images need a probe.
         self._setsid_available: bool | None = True if image is None and ref is None and sandbox is None else None
 
@@ -331,7 +390,13 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         """
         # Every operation acquires the sandbox first, so this one check covers them all.
         require_asyncio(_ASYNCIO_ONLY)
+        if self._ledger_cleanup_pending:
+            await self._retry_pending_cleanup()
+        if self._ledger_closed:
+            raise WorkspaceUnavailableError('Modal sandbox ledger entry was closed; this workspace is unavailable.')
         if (sandbox := self._sandbox) is not None:
+            if self._ledger_pending_attach is not None:
+                return await self._ensure_ledger_attached()
             return sandbox
         task = self._acquisition
         if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
@@ -345,24 +410,303 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         finally:
             self._waiters -= 1
 
+    async def _retry_pending_cleanup(self) -> None:
+        """Retry termination of a sandbox whose ledger entry was closed early; refuse all work until cleaned up."""
+        async with self._lock:
+            if not self._ledger_cleanup_pending:
+                return
+            ref = self._ref
+            assert ref is not None
+            try:
+                await terminate_sandbox(ref.id, client=self._client)
+            except Exception as exc:
+                raise WorkspaceUnavailableError(
+                    f'Modal sandbox {ref.id!r} was closed before attachment completed and termination still failed '
+                    f'({exc}); `backend.ref` still holds its ID.'
+                ) from exc
+            self._ref = None
+            self._ledger_cleanup_pending = False
+            raise WorkspaceUnavailableError(
+                f'Modal sandbox {ref.id!r} was closed before attachment completed and has now been terminated.'
+            )
+
+    async def _ensure_ledger_attached(self) -> modal.Sandbox:
+        """Retry a pending ledger `attach` under `self._lock` for an already-created sandbox."""
+        async with self._lock:
+            if self._ledger_cleanup_pending:
+                ref_id = self._ref.id if self._ref is not None else '(unknown)'
+                raise WorkspaceUnavailableError(
+                    f'Modal sandbox {ref_id!r} was closed before attachment completed and awaits termination.'
+                )
+            if self._sandbox is not None and self._ledger_pending_attach is not None:
+                await self._complete_ledger_attach(self._sandbox)
+            assert self._sandbox is not None
+            return self._sandbox
+
+    async def _complete_ledger_attach(self, sandbox: modal.Sandbox) -> None:
+        """Attach the confirmed sandbox ID in `self._ledger`; destroy if entry was closed early."""
+        assert self._ledger is not None and self._ledger_pending_attach is not None
+        name, sandbox_id, environment, app_id = self._ledger_pending_attach
+        payload: dict[str, JsonValue] = {
+            'app_name': self._app_name,
+            'app_id': app_id,
+            'name': name,
+            'environment': environment,
+            'sandbox_id': sandbox_id,
+        }
+        try:
+            await self._ledger.attach(name, payload, resource_id=sandbox_id)
+        except ResourceEntryClosedError as error:
+            # Latch BOTH `_ledger_closed` and `_ledger_cleanup_pending` BEFORE awaiting termination so
+            # even a native `Task.cancel()` (which bypasses AnyIO shields) leaves cleanup pending on retry.
+            self._sandbox = None
+            self._ledger_pending_attach = None
+            self._ledger_closed = True
+            self._ledger_cleanup_pending = True
+            term_error: Exception | None = None
+            with anyio.CancelScope(shield=True):
+                try:
+                    await terminate_sandbox(sandbox_id, client=self._client)
+                except Exception as exc:
+                    term_error = exc
+                    logger.warning(
+                        'Could not terminate Modal sandbox %s whose ledger entry %r was closed before attach',
+                        sandbox_id,
+                        name,
+                        exc_info=True,
+                    )
+            if term_error is None:
+                self._ref = None
+                self._ledger_cleanup_pending = False
+                raise WorkspaceUnavailableError(
+                    f'Modal sandbox {sandbox_id!r} ledger entry {name!r} was closed before creation attached; '
+                    'the sandbox was terminated.'
+                ) from error
+            raise WorkspaceUnavailableError(
+                f'Modal sandbox {sandbox_id!r} ledger entry {name!r} was closed before creation attached, '
+                f'and automatic termination failed ({term_error}); `backend.ref` still holds its ID.'
+            ) from error
+        except Exception as error:
+            raise ResourceLedgerError(
+                f'Could not attach Modal sandbox {sandbox_id!r} to ledger entry {name!r}: {error}'
+            ) from error
+        self._ledger_pending_attach = None
+
+    async def _reconcile_resumed_ledger(self, sandbox: modal.Sandbox) -> None:
+        """Complete any unattached ledger entry for a sandbox resumed by `ref`.
+
+        Pass 1 looks up `sandbox.object_id` directly by `resource_id`. Pass 2 checks unattached Modal entries
+        matching this client's apps (skipping missing/unauthorized/mismatched apps, while failing closed on
+        transient Modal errors or an empty-environment entry when a custom `client=` runs in a process with
+        `MODAL_ENVIRONMENT` set).
+        """
+        if self._ledger is None:
+            return
+        # Pass 1: O(1) indexed lookup by provider `resource_id`, never scanning other tenants' entries.
+        try:
+            matched = await self._ledger.find_by_resource_id(provider='modal', resource_id=sandbox.object_id)
+        except Exception as error:
+            raise ResourceLedgerError(f'Could not read resource ledger entries: {error}') from error
+        if matched is not None:
+            if matched.releasing:
+                self._ledger_closed = True
+                raise WorkspaceUnavailableError(
+                    f'Modal sandbox {sandbox.object_id!r} has been claimed for release and is no longer available.'
+                )
+            if not matched.attached and isinstance(matched.data, dict):
+                await self._attach_resumed_entry(
+                    matched.key, sandbox.object_id, {**matched.data, 'sandbox_id': sandbox.object_id}
+                )
+            return
+
+        # Pass 2: Check unattached Modal entries only if any exist, checking each distinct `(app_name, environment)`
+        # once so missing, unauthorized, or mismatched apps are skipped without calling `Sandbox.from_name`.
+        try:
+            all_entries = await self._ledger.entries()
+        except Exception as error:
+            raise ResourceLedgerError(f'Could not read resource ledger entries: {error}') from error
+        modal_entries = [e for e in all_entries if e.provider == 'modal' and isinstance(e.data, dict)]
+        if await self._reconcile_resumed_by_id(sandbox, modal_entries):
+            return
+        await self._reconcile_resumed_by_name(sandbox, modal_entries)
+
+    async def _reconcile_resumed_by_id(self, sandbox: modal.Sandbox, modal_entries: Sequence[ResourceEntry]) -> bool:
+        """Fallback ID match for ledgers that recorded `data['sandbox_id']` without `resource_id`."""
+        for entry in modal_entries:
+            if not isinstance(entry.data, dict) or entry.data.get('sandbox_id') != sandbox.object_id:
+                continue
+            if entry.releasing:
+                self._ledger_closed = True
+                raise WorkspaceUnavailableError(
+                    f'Modal sandbox {sandbox.object_id!r} has been claimed for release and is no longer available.'
+                )
+            if not entry.attached:
+                await self._attach_resumed_entry(
+                    entry.key, sandbox.object_id, {**entry.data, 'sandbox_id': sandbox.object_id}
+                )
+            return True
+        return False
+
+    async def _lookup_app_id(self, app_name: str, environment_name: str) -> str | None:
+        """Look up `(app_name, environment_name)` with `self._client`, returning its `app_id` or `None` if absent/unauthorized.
+
+        Transient errors (connection, rate-limit, server errors) raise `ResourceLedgerError` so durable
+        resume retries instead of silently skipping an entry that belongs to this sandbox.
+        """
+        import modal
+
+        if not environment_name and self._client is not None:
+            ambient = _current_modal_environment(modal)
+            if ambient:
+                raise ResourceLedgerError(
+                    f'Cannot verify Modal ledger entry for app {app_name!r} with empty environment while '
+                    f'process has Modal environment {ambient!r} configured.'
+                )
+        kwargs: dict[str, object] = {'create_if_missing': False, 'client': self._client}
+        if environment_name:
+            kwargs['environment_name'] = environment_name
+        try:
+            app = await modal.App.lookup.aio(app_name, **kwargs)  # pyright: ignore[reportArgumentType]
+        except (modal.exception.NotFoundError, modal.exception.AuthError, modal.exception.PermissionDeniedError):
+            return None
+        except Exception as error:
+            raise ResourceLedgerError(
+                f'Could not look up Modal app {app_name!r} while reconciling ledger entries: {error}'
+            ) from error
+        raw_app_id = getattr(app, 'app_id', None)
+        return raw_app_id if isinstance(raw_app_id, str) and raw_app_id else None
+
+    async def _lookup_unattached_entry_id(self, data: dict[str, JsonValue]) -> tuple[str | None, Exception | None]:
+        """Look up a Modal sandbox ID for an unattached ledger entry; returns `(object_id, error)`."""
+        import modal
+
+        app_name = data.get('app_name')
+        entry_name = data.get('name')
+        if not (isinstance(app_name, str) and app_name and isinstance(entry_name, str) and entry_name):
+            return None, None
+        env_name = data.get('environment')
+        kwargs: dict[str, object] = {'client': self._client}
+        if isinstance(env_name, str) and env_name:
+            kwargs['environment_name'] = env_name
+        try:
+            found = await modal.Sandbox.from_name.aio(app_name, entry_name, **kwargs)  # pyright: ignore[reportArgumentType]
+        except modal.exception.NotFoundError:
+            return None, None
+        except Exception as error:
+            return None, error
+        return found.object_id, None
+
+    async def _entry_matches_client_app(
+        self, entry: ResourceEntry, app_id_cache: dict[tuple[str, str], str | None]
+    ) -> bool:
+        """Return whether an unattached Modal entry belongs to an app accessible to `self._client`."""
+        assert isinstance(entry.data, dict)
+        app_name = entry.data.get('app_name')
+        if not (isinstance(app_name, str) and app_name):
+            return False
+        entry_app_id = entry.data.get('app_id')
+        if isinstance(entry_app_id, str) and entry_app_id:
+            raw_env = entry.data.get('environment')
+            env_name = raw_env if isinstance(raw_env, str) else ''
+            cache_key = (app_name, env_name)
+            if cache_key not in app_id_cache:
+                app_id_cache[cache_key] = await self._lookup_app_id(app_name, env_name)
+            return app_id_cache[cache_key] == entry_app_id
+        return True
+
+    async def _matching_unattached_entries(self, modal_entries: Sequence[ResourceEntry]) -> list[ResourceEntry]:
+        """Keep only unattached entries whose `(app_name, environment)` resolves to the entry's `app_id` on `self._client`.
+
+        Verifying each distinct `(app_name, environment)` once per resume skips missing, unauthorized, or
+        mismatched apps without calling `Sandbox.from_name` (while propagating transient lookup errors via
+        `ResourceLedgerError`) and still reconciles sandboxes created under an earlier `app_name` in the same
+        Modal account.
+        """
+        unattached = [e for e in modal_entries if not e.attached and isinstance(e.data, dict)]
+        if not unattached:
+            return []
+        app_id_cache: dict[tuple[str, str], str | None] = {}
+        candidates = [entry for entry in unattached if await self._entry_matches_client_app(entry, app_id_cache)]
+        return sorted(
+            candidates,
+            key=lambda e: 0 if isinstance(e.data, dict) and e.data.get('app_name') == self._app_name else 1,
+        )
+
+    async def _reconcile_resumed_by_name(self, sandbox: modal.Sandbox, modal_entries: Sequence[ResourceEntry]) -> None:
+        """Pass 2: check unattached Modal entries matching this client's `app_id`, isolating unrelated tenants."""
+        ordered = await self._matching_unattached_entries(modal_entries)
+        lookup_error: Exception | None = None
+        for entry in ordered:
+            assert isinstance(entry.data, dict)
+            found_id, err = await self._lookup_unattached_entry_id(entry.data)
+            if err is not None:
+                lookup_error = lookup_error or err
+                continue
+            if found_id != sandbox.object_id:
+                continue
+            if entry.releasing:
+                self._ledger_closed = True
+                raise WorkspaceUnavailableError(
+                    f'Modal sandbox {sandbox.object_id!r} has been claimed for release and is no longer available.'
+                )
+            await self._attach_resumed_entry(
+                entry.key, sandbox.object_id, {**entry.data, 'sandbox_id': sandbox.object_id}
+            )
+            return
+        if lookup_error is not None:
+            raise ResourceLedgerError(
+                f'Could not verify unattached Modal ledger entries while resuming {sandbox.object_id!r}: {lookup_error}'
+            ) from lookup_error
+
+    async def _attach_resumed_entry(self, key: str, sandbox_id: str, data: dict[str, JsonValue]) -> None:
+        assert self._ledger is not None
+        try:
+            await self._ledger.attach(key, data, resource_id=sandbox_id)
+        except ResourceEntryClosedError as error:
+            self._ledger_closed = True
+            raise WorkspaceUnavailableError(f'Modal sandbox {sandbox_id!r} ledger entry {key!r} was closed.') from error
+        except Exception as error:
+            raise ResourceLedgerError(
+                f'Could not attach resumed Modal sandbox {sandbox_id!r} to ledger entry {key!r}: {error}'
+            ) from error
+
     async def _acquire(self) -> modal.Sandbox:
         async with self._lock:
+            if self._ledger_cleanup_pending:
+                # Re-checked outside `_lock` in `get_sandbox`, or if two callers raced.
+                ref_id = self._ref.id if self._ref is not None else '(unknown)'
+                raise WorkspaceUnavailableError(
+                    f'Modal sandbox {ref_id!r} was closed before attachment completed and awaits termination.'
+                )
+            if self._ledger_closed:
+                raise WorkspaceUnavailableError('Modal sandbox ledger entry was closed; this workspace is unavailable.')
             if (sandbox := self._sandbox) is not None:
-                # `get_sandbox` returns a stored handle itself and starts this only when no acquisition is pending.
-                return sandbox  # pragma: no cover
+                if self._ledger_pending_attach is not None:
+                    await self._complete_ledger_attach(sandbox)
+                return sandbox
             ref = self._ref
             with lifecycle_span(self, 'modal', attach=ref is not None):
                 await _import_modal()
                 if ref is not None:
                     sandbox = await self._attach(ref.id)
+                    await self._reconcile_resumed_ledger(sandbox)
+                    self._sandbox = sandbox
+                    self._ref = WorkspaceRef(provider='modal', id=sandbox.object_id)
                 else:
-                    sandbox = await self._create()
+                    sandbox, environment, app_id = await self._create()
+                    # Record `_sandbox` and `_ref` before any further `await` so a caller cancelled
+                    # during `ledger.attach` still sees the ref and never strands a billing sandbox.
+                    self._sandbox = sandbox
+                    self._ref = WorkspaceRef(provider='modal', id=sandbox.object_id)
+                    if self._ledger is not None:
+                        assert self._create_name is not None
+                        self._ledger_pending_attach = (self._create_name, sandbox.object_id, environment, app_id)
                     # Logged at creation, so the ID survives whatever later ends the run.
                     logger.info('Created Modal sandbox %s', sandbox.object_id)
                     if not self._waiters:
                         # Every caller was cancelled while Modal created it, so no `finally` or error hook
                         # saw a ref to terminate; this log is the only record of a sandbox that bills. A
-                        # caller still counted here resumes only after the ref below is recorded, as nothing
+                        # caller still counted here resumes only after the ref above is recorded, as nothing
                         # in between awaits, so its own cleanup finds it.
                         logger.warning(
                             'Created Modal sandbox %s after every caller waiting for it was cancelled; it keeps '
@@ -370,8 +714,8 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
                             "`ModalSandbox().destroy(WorkspaceRef(provider='modal', id=...))`",
                             sandbox.object_id,
                         )
-                self._sandbox = sandbox
-                self._ref = WorkspaceRef(provider='modal', id=sandbox.object_id)
+                    if self._ledger_pending_attach is not None:
+                        await self._complete_ledger_attach(sandbox)
             return sandbox
 
     @property
@@ -504,8 +848,69 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
             return False
         return True
 
-    async def _create(self) -> modal.Sandbox:
-        """Provision a fresh Modal sandbox."""
+    async def _open_ledger_entry(self, name: str, app_id: str, environment: str) -> None:
+        if self._ledger is None:
+            return
+        assert self._owner is not None
+        if not app_id:
+            raise WorkspaceUnavailableError(
+                f'Modal app {self._app_name!r} returned no `app_id`; cannot safely track sandbox in `ResourceLedger`.'
+            )
+        open_data: dict[str, JsonValue] = {
+            'app_name': self._app_name,
+            'app_id': app_id,
+            'name': name,
+            'environment': environment,
+        }
+        try:
+            await self._ledger.open(name, provider='modal', owner=self._owner, data=open_data)
+        except ResourceKeyConflictError:
+            raise
+        except ResourceEntryClosedError as error:
+            # Terminal: the entry was claimed for release (e.g. owner deleted), so durable retries must stop.
+            self._ledger_closed = True
+            raise WorkspaceUnavailableError(
+                f'Modal sandbox ledger entry {name!r} was claimed for release; creation cancelled.'
+            ) from error
+        except Exception as error:
+            raise ResourceLedgerError(f'Could not open resource ledger entry {name!r}: {error}') from error
+
+    async def _lookup_app(self) -> tuple[modal.App, str]:
+        """Resolve the Modal app before opening the ledger entry so we record its globally unique `app_id`."""
+        import modal
+
+        app: modal.App | None = None
+        lookup_kwargs: dict[str, object] = {
+            'create_if_missing': self._create_app_if_missing,
+            'client': self._client,
+        }
+        if self._environment_name:
+            lookup_kwargs['environment_name'] = self._environment_name
+        try:
+            with anyio.move_on_after(_CREATE_TIMEOUT):
+                app = await modal.App.lookup.aio(self._app_name, **lookup_kwargs)  # pyright: ignore[reportArgumentType]
+        except Exception as error:
+            if (failure := _create_failure(error)) is None:
+                raise
+            raise failure from error
+        if app is None:
+            raise TimeoutError(f'Modal app lookup for {self._app_name!r} did not complete within {_CREATE_TIMEOUT}s.')
+        raw_app_id = getattr(app, 'app_id', None)
+        return app, raw_app_id if isinstance(raw_app_id, str) else ''
+
+    def _build_image(self) -> modal.Image:
+        import modal
+
+        if self._image is None:
+            return modal.Image.debian_slim(python_version='3.12').apt_install(
+                'git', 'ripgrep', *(DESKTOP_PACKAGES if self._display else ())
+            )
+        if isinstance(self._image, str):
+            return modal.Image.from_registry(self._image)  # pyright: ignore[reportUnknownMemberType]
+        return self._image
+
+    async def _create(self) -> tuple[modal.Sandbox, str, str]:
+        """Provision a fresh Modal sandbox and return `(sandbox, environment_name, app_id)`."""
         import modal
 
         sandbox: modal.Sandbox | None = None
@@ -513,24 +918,21 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
         if self._create_name is None:
             self._create_name = new_create_name()
         name = self._create_name
+        environment = _resolve_modal_environment(
+            modal,
+            environment_name=self._environment_name,
+            client=self._client,
+            has_ledger=self._ledger is not None,
+        )
+        app, app_id = await self._lookup_app()
+        await self._open_ledger_entry(name, app_id, environment)
         try:
             # Shielded so that a caller cancelled mid-create still gets the sandbox Modal made:
             # `get_sandbox` records it before the cancellation is delivered, so `ref` names it and
             # a retry reuses it. Only the local deadline interrupts the call; a sandbox created
             # after it fires is reaped at its `sandbox_timeout`.
             with anyio.CancelScope(shield=True), anyio.move_on_after(_CREATE_TIMEOUT):
-                app = await modal.App.lookup.aio(
-                    self._app_name, create_if_missing=self._create_app_if_missing, client=self._client
-                )
-                if self._image is None:
-                    # Built on create, not at import: Modal caches it per workspace after the first build.
-                    built = modal.Image.debian_slim(python_version='3.12').apt_install(
-                        'git', 'ripgrep', *(DESKTOP_PACKAGES if self._display else ())
-                    )
-                elif isinstance(self._image, str):
-                    built = modal.Image.from_registry(self._image)  # pyright: ignore[reportUnknownMemberType]
-                else:
-                    built = self._image
+                built = self._build_image()
                 variables: dict[str, str | None] | None = dict(self._env) if self._env else None
                 create_attempted = True
                 sandbox = await modal.Sandbox.create.aio(  # pyright: ignore[reportUnknownMemberType]
@@ -547,19 +949,19 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
                 )
         except Exception as error:
             if create_attempted and (recovered := await self._recover_create(name)) is not None:
-                return recovered
+                return recovered, environment, app_id
             if (failure := _create_failure(error)) is None:
                 raise
             raise failure from error
         if sandbox is None:
             if create_attempted and (recovered := await self._recover_create(name)) is not None:
-                return recovered
+                return recovered, environment, app_id
             # Keep the name across retries, so a late commit can still be recovered.
             raise TimeoutError(
                 f'Modal sandbox creation did not complete within {_CREATE_TIMEOUT}s; '
                 'an image build or pull may still be running. Check for an existing sandbox before retrying.'
             )
-        return sandbox
+        return sandbox, environment, app_id
 
     async def _recover_create(self, name: str) -> modal.Sandbox | None:
         """Reattach a sandbox whose create RPC committed but whose response was lost."""
@@ -567,7 +969,10 @@ class ModalSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesystem
 
         try:
             with anyio.move_on_after(_RECOVER_CREATE_TIMEOUT):
-                sandbox = await modal.Sandbox.from_name.aio(self._app_name, name, client=self._client)
+                kwargs: dict[str, object] = {'client': self._client}
+                if self._environment_name:
+                    kwargs['environment_name'] = self._environment_name
+                sandbox = await modal.Sandbox.from_name.aio(self._app_name, name, **kwargs)  # pyright: ignore[reportArgumentType]
                 return sandbox if await sandbox.poll.aio() is None else None
             return None
         except modal.exception.NotFoundError:
@@ -948,8 +1353,92 @@ async def _import_modal() -> None:
 _ASYNCIO_ONLY = 'Modal needs the asyncio event loop: the Modal SDK runs its calls on asyncio tasks.'
 
 
-async def terminate_sandbox(sandbox_id: str, *, client: modal.Client | None = None) -> None:
-    """Terminate a sandbox by ID without attaching; one that no longer exists returns quietly."""
+def _resolve_modal_environment(
+    modal_sdk: object, *, environment_name: str | None, client: object | None, has_ledger: bool
+) -> str:
+    """Resolve the Modal environment to use and record, refusing implicit server-environment leaks when a ledger is set.
+
+    Modal's SDK reads the process's `MODAL_ENVIRONMENT` (or `~/.modal.toml`) whenever `environment_name` is
+    omitted or `''`, even when a custom `client=` is supplied. When a `ResourceLedger` is configured, raising
+    prevents silently provisioning a tenant's sandbox in the server's environment or recording a mismatched
+    environment in the ledger; without a ledger, existing `client=` callers keep their prior behavior.
+    """
+    ambient = _current_modal_environment(modal_sdk)
+    if not has_ledger:
+        return environment_name or ambient
+    if environment_name is not None:
+        if environment_name == '' and client is not None and ambient:
+            raise WorkspaceUnavailableError(
+                f'Cannot leave `environment_name` empty with a custom Modal `client=` while the process '
+                f'has Modal environment {ambient!r} configured; pass `environment_name=` explicitly.'
+            )
+        return environment_name or ambient
+    if client is not None and ambient:
+        raise WorkspaceUnavailableError(
+            f'Cannot omit `environment_name` with a custom Modal `client=` while the process has Modal '
+            f'environment {ambient!r} configured; pass `environment_name=` explicitly so the sandbox is not '
+            "created in the server's environment."
+        )
+    return ambient
+
+
+def _current_modal_environment(modal_sdk: object) -> str:
+    """Active Modal environment name from Modal's config or `MODAL_ENVIRONMENT`, or `''` for workspace default."""
+    config_mod = getattr(modal_sdk, 'config', None)
+    config = getattr(config_mod, 'config', None)
+    if config is not None:
+        getter = getattr(config, 'get', None)
+        value = getter('environment') if callable(getter) else None
+        if isinstance(value, str) and value:
+            return value
+    return os.environ.get('MODAL_ENVIRONMENT') or ''
+
+
+async def verify_modal_app(
+    app_name: str,
+    expected_app_id: str,
+    *,
+    environment_name: str = '',
+    client: modal.Client | None = None,
+) -> None:
+    """Verify `client` resolves `(app_name, environment_name)` to the exact `expected_app_id`.
+
+    A Modal `app_id` uniquely identifies `(workspace, environment, app_name)` across token rotations
+    and dedicated sweeper tokens. Any mismatch (wrong Modal account, wrong environment, or missing
+    app) raises `WorkspaceError` so a misconfigured sweeper never treats a lookup miss as deleted.
+    """
+    require_asyncio(_ASYNCIO_ONLY)
+    await _import_modal()
+    import modal
+
+    try:
+        kwargs: dict[str, object] = {'create_if_missing': False, 'client': client}
+        if environment_name:
+            kwargs['environment_name'] = environment_name
+        app = await modal.App.lookup.aio(app_name, **kwargs)  # pyright: ignore[reportArgumentType]
+    except modal.exception.NotFoundError as error:
+        raise WorkspaceError(
+            f'Modal app {app_name!r} (expected {expected_app_id!r}) was not found for this client/environment; '
+            'refusing to treat its sandboxes as missing.'
+        ) from error
+    except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as error:
+        raise _auth_error(error) from error
+
+    actual_app_id = getattr(app, 'app_id', None)
+    if actual_app_id != expected_app_id:
+        raise WorkspaceError(
+            f'Modal app {app_name!r} resolved to {actual_app_id!r}, expected {expected_app_id!r} '
+            '(wrong Modal account or environment).'
+        )
+
+
+async def terminate_sandbox(
+    sandbox_id: str,
+    *,
+    check_running: bool = False,
+    client: modal.Client | None = None,
+) -> ReleaseOutcome:
+    """Terminate a sandbox by ID without attaching; one that no longer exists returns `'not_found'`."""
     require_asyncio(_ASYNCIO_ONLY)
     await _import_modal()
     import modal
@@ -957,9 +1446,11 @@ async def terminate_sandbox(sandbox_id: str, *, client: modal.Client | None = No
     try:
         # A dead sandbox cannot be opened for work, but its ID still identifies the resource to terminate.
         sandbox = await modal.Sandbox.from_id.aio(sandbox_id, client=client)
+        finished = await sandbox.poll.aio() if check_running else None
         await sandbox.terminate.aio()
+        return 'not_found' if finished is not None else 'released'
     except modal.exception.NotFoundError:
-        return
+        return 'not_found'
     except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as error:
         raise _auth_error(error) from error
     except modal.exception.InvalidError as error:
@@ -970,6 +1461,38 @@ async def terminate_sandbox(sandbox_id: str, *, client: modal.Client | None = No
         raise WorkspaceUnavailableError(
             f'Modal does not recognize {sandbox_id!r} as a sandbox ID, so there is no sandbox to terminate. '
             'Pass the ref of a sandbox this provider created or attached to.'
+        ) from error
+
+
+async def terminate_named_sandbox(
+    app_name: str,
+    name: str,
+    *,
+    environment_name: str | None = None,
+    client: modal.Client | None = None,
+) -> ReleaseOutcome:
+    """Terminate a sandbox by app name and sandbox name; one that does not exist returns `'not_found'`."""
+    require_asyncio(_ASYNCIO_ONLY)
+    await _import_modal()
+    import modal
+
+    try:
+        kwargs: dict[str, object] = {'client': client}
+        if environment_name:
+            kwargs['environment_name'] = environment_name
+        sandbox = await modal.Sandbox.from_name.aio(app_name, name, **kwargs)  # pyright: ignore[reportArgumentType]
+        finished = await sandbox.poll.aio()
+        await sandbox.terminate.aio()
+        return 'not_found' if finished is not None else 'released'
+    except modal.exception.NotFoundError:
+        return 'not_found'
+    except (modal.exception.AuthError, modal.exception.PermissionDeniedError) as error:
+        raise _auth_error(error) from error
+    except modal.exception.InvalidError as error:
+        if type(error) is not modal.exception.InvalidError:
+            raise
+        raise WorkspaceUnavailableError(
+            f'Modal rejected sandbox lookup for {name!r} in app {app_name!r}: {error}'
         ) from error
 
 
