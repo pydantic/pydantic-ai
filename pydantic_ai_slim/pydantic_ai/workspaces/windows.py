@@ -215,19 +215,29 @@ class _JobObjects:
         self._close(job)
 
 
+def _which_extensions(name: str, env: Mapping[str, str]) -> list[str]:
+    """Candidate filename suffixes to try for `name` under `env`'s `PATHEXT`."""
+    pathext = [ext for ext in (env.get('PATHEXT') or '.COM;.EXE').split(';') if ext]
+    if any(name.lower().endswith(ext.lower()) for ext in pathext):
+        return ['']
+    return [*pathext, ''] if ntpath.splitext(name)[1] else pathext
+
+
 def _which(name: str, env: Mapping[str, str]) -> str | None:
-    """`name` in an absolute directory on `env`'s `PATH`, trying each `PATHEXT` extension when it has none.
+    """`name` in an absolute directory on `env`'s `PATH`, trying `PATHEXT` extensions unless it already has one.
 
     Unlike `shutil.which`, never in the current directory: from there, a checkout's `rg.exe` would run in
     place of the real one.
     """
-    extensions = [''] if ntpath.splitext(name)[1] else env.get('PATHEXT', '.COM;.EXE').split(';')
-    for directory in env.get('PATH', '').split(';'):
-        if ntpath.splitdrive(directory)[0] and ntpath.isabs(directory):
-            for extension in extensions:
-                candidate = ntpath.join(directory, name + extension)
-                if not _is_batch(candidate) and os.path.isfile(candidate):
-                    return candidate
+    extensions = _which_extensions(name, env)
+    for raw_dir in env.get('PATH', '').split(';'):
+        directory = raw_dir.strip('"')
+        if not (ntpath.splitdrive(directory)[0] and ntpath.isabs(directory)):
+            continue
+        for extension in extensions:
+            candidate = ntpath.join(directory, name + extension)
+            if not _is_batch(candidate) and os.path.isfile(candidate):
+                return candidate
     return None
 
 
