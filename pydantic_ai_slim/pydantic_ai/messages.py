@@ -10447,13 +10447,15 @@ differ.
 
 
 def _narrow_loaded_part(part: ModelRequestPart | ModelResponsePart) -> ModelRequestPart | ModelResponsePart:
-    """The typed part a loaded event's tool part promotes to, or `part` as it is when its class doesn't change.
+    """The typed part a loaded event's tool part promotes to, or `part` itself when more than its class would change.
 
-    `narrow_type` also drops a core `tool_kind` that the part's data doesn't fit, which would change what an event
-    dumps after a round trip.
+    Promotion can parse a core kind's JSON string `content`, or drop a core `tool_kind` that the part's data doesn't
+    fit, and either would change what the event dumps after a round trip.
     """
     narrowed = _promote_base_tool_part(part)
-    return part if type(narrowed) is type(part) else narrowed
+    if all(getattr(narrowed, f.name) == getattr(part, f.name) for f in dataclasses.fields(part)):
+        return narrowed
+    return part
 
 
 @dataclass(repr=False, kw_only=True)

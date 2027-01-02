@@ -1239,7 +1239,7 @@ async def test_loaded_events_keep_typed_tool_parts_through_the_temporal_payload_
 
 
 def test_loaded_events_leave_a_part_that_cannot_be_promoted_as_it_was() -> None:
-    """Only a change of class replaces a loaded part, so one that stays a base part dumps as it did.
+    """A loaded part is replaced only when nothing but its class changes, so every event dumps as it did.
 
     Not a VCR test: no provider produces these parts, they are built by hand.
     """
@@ -1250,16 +1250,30 @@ def test_loaded_events_leave_a_part_that_cannot_be_promoted_as_it_was() -> None:
         FunctionToolResultEvent(part=failed),
         FunctionToolCallEvent(part=ToolCallPart('search_tools', {'a': 1}, tool_call_id='c', tool_kind='tool-search')),
         FunctionToolResultEvent(part=ToolReturnPart('search_tools', 'nope', tool_call_id='c', tool_kind='tool-search')),
+        FunctionToolCallEvent(
+            part=ToolCallPart('search_tools', '{"queries": ["a"]', tool_call_id='c', tool_kind='gone.kind')
+        ),
+        FunctionToolResultEvent(
+            part=ToolReturnPart('search_tools', '{"discovered_tools": []}', tool_call_id='c', tool_kind='tool-search')
+        ),
     ]
+    # A call's arguments are never rewritten, so a JSON string of them is promoted and stays a string.
+    string_args_call = FunctionToolCallEvent(
+        part=ToolCallPart('search_tools', '{"queries": ["a"]}', tool_call_id='c', tool_kind='tool-search')
+    )
+    dumped = JSON_CODEC.dump(AgentStreamEvent, string_args_call)
+    loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+    assert _carried_classes(loaded) == [ToolSearchCallPart]
+    assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
     promotable = FunctionToolCallEvent(
         part=ToolCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='c', tool_kind=_stock_kind.id)
     )
     for event in base_parts_by_event:
         dumped = JSON_CODEC.dump(AgentStreamEvent, event)
         loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
         assert _carried_classes(loaded) == _carried_classes(event)
         assert loaded == event
-        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
     loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, promotable))
     assert _carried_classes(loaded) == [_StockCallPart]
 
