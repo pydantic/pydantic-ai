@@ -2293,8 +2293,10 @@ failed or was cancelled has no result, so Pax gives it one saying its outcome is
 unknown, that it was not run again, and to check its effects before calling it
 again, and names it in the output: `Outcome unknown, not run again: TOOL.` Where
 the session's step store recorded the call's tool effect as completed or failed,
-the result says that instead. No such call is run again, by the next prompt or by
-a turn that starts without one. Other unanswered tool calls in retained failed or
+the result says that instead. A call stopped while `Permissions` held it for
+approval gets a result saying that it did not run, and isn't named there. When
+Pax can't confirm that the call never started, its outcome stays unknown. No such
+call is run again, by the next prompt or by a turn that starts without one. Other unanswered tool calls in retained failed or
 interrupted turns are closed out by core on the next prompt, without replaying
 those tools. External application cancellation still propagates, and completed
 tool side effects cannot be undone.
@@ -6105,7 +6107,8 @@ including interrupted responses and tool results. A failed turn is retained the 
 model has answered, so the next prompt does not re-run tools that already finished; one that
 fails before that leaves the previous history intact. A tool call a failed or cancelled turn left
 running gets a result saying its outcome is unknown and never runs again; `session.unknown_outcome_calls`
-names those tools until the next prompt. Drop a retained turn that keeps failing with
+names those tools until the next prompt. A call stopped while `Permissions` held it for approval gets a result saying
+that it did not run, and isn't in that list, unless Pax can't confirm that it never started. Drop a retained turn that keeps failing with
 `session.replace_messages(...)`.
 External tool side effects may already have occurred. History is in memory
 only. Structured outputs are supported and displayed after completion.
