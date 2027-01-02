@@ -207,6 +207,11 @@ class NudgePart(InstructionCapabilityPart, namespace='test_parts'):
 
 
 @dataclass(kw_only=True)
+class BareMarkerPart(DataCapabilityPart, namespace='test_parts', tag='bare_marker'):
+    pass
+
+
+@dataclass(kw_only=True)
 class RetriedReportPart(TaskReportPart, name='retried_report'):
     pass
 
@@ -1209,6 +1214,52 @@ def test_an_unknown_kind_dumps_the_bytes_it_was_stored_as() -> None:
     with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.task_report'"):
         loaded = ModelMessagesTypeAdapter.validate_json(elsewhere)
     assert isinstance(loaded[0].parts[0], UnknownCapabilityPart)
+    assert ModelMessagesTypeAdapter.dump_json(loaded) == elsewhere
+
+
+def test_an_unknown_kind_without_payload_dumps_the_bytes_it_was_stored_as() -> None:
+    """A payload-less part loaded as unknown dumps the bytes it was stored as, with no synthetic `data` key."""
+    stored = ModelMessagesTypeAdapter.dump_json(
+        [ModelRequest(parts=[BareMarkerPart(content='Hi.', source=OperatorSource(), timestamp=TIMESTAMP)])]
+    )
+    elsewhere = stored.replace(b'"test_parts.bare_marker"', b'"elsewhere.bare_marker"')
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.bare_marker'"):
+        loaded = ModelMessagesTypeAdapter.validate_json(elsewhere)
+    assert isinstance(loaded[0].parts[0], UnknownCapabilityPart)
+    assert loaded[0].parts[0].data is None
+    assert ModelMessagesTypeAdapter.dump_json(loaded) == elsewhere
+
+
+def test_an_unknown_kind_without_payload_reloads_with_data_none() -> None:
+    """Re-dumping a payload-less unknown part leaves no `data` key, so a second load keeps `data` as None."""
+    stored = ModelMessagesTypeAdapter.dump_json(
+        [ModelRequest(parts=[BareMarkerPart(content='Hi.', source=OperatorSource(), timestamp=TIMESTAMP)])]
+    )
+    elsewhere = stored.replace(b'"test_parts.bare_marker"', b'"elsewhere.bare_marker"')
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.bare_marker'"):
+        loaded = ModelMessagesTypeAdapter.validate_json(elsewhere)
+    redumped = ModelMessagesTypeAdapter.dump_json(loaded)
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.bare_marker'"):
+        reloaded = ModelMessagesTypeAdapter.validate_json(redumped)
+    assert isinstance(reloaded[0].parts[0], UnknownCapabilityPart)
+    assert reloaded[0].parts[0].data is None
+
+
+def test_an_agent_emitted_part_without_payload_roundtrips_when_the_kind_is_unimported() -> None:
+    """A payload-less part a capability enqueues keeps its bytes and its absent payload when read as unknown."""
+    agent = Agent(
+        FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('Done.')])),
+        capabilities=[Reporter([BareMarkerPart(content='Hi.', source=OperatorSource(), timestamp=TIMESTAMP)])],
+    )
+    result = agent.run_sync('Run the tests.')
+    stored = ModelMessagesTypeAdapter.dump_json(result.all_messages())
+    elsewhere = stored.replace(b'"test_parts.bare_marker"', b'"elsewhere.bare_marker"')
+    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.bare_marker'"):
+        loaded = ModelMessagesTypeAdapter.validate_json(elsewhere)
+    [part] = [
+        part for message in loaded for part in getattr(message, 'parts', []) if isinstance(part, UnknownCapabilityPart)
+    ]
+    assert part.data is None
     assert ModelMessagesTypeAdapter.dump_json(loaded) == elsewhere
 
 

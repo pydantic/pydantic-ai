@@ -266,6 +266,7 @@ def event_family_schema(
     family: str = 'event',
     late_registration: pydantic.ConfigDict | None = None,
     skip_unbuildable: bool = True,
+    omit_absent_payload: bool = False,
 ) -> pydantic_core.core_schema.CoreSchema:
     """Build the tagged union over an event registry, degrading unregistered tags to `unknown_type`.
 
@@ -293,7 +294,7 @@ def event_family_schema(
         _gather_unknown_payload(tag_field, unknown_type, envelope_fields, family),
         handler.generate_schema(unknown_type),
         serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(
-            _flatten_unknown(unknown_type, envelope_fields)
+            _flatten_unknown(unknown_type, envelope_fields, omit_absent_payload=omit_absent_payload)
         ),
     )
     if late_class is not None and late_registration is not None:
@@ -591,7 +592,7 @@ def _gather_unknown_payload(
 
 
 def _flatten_unknown(
-    unknown_type: type[Any], envelope_fields: frozenset[str]
+    unknown_type: type[Any], envelope_fields: frozenset[str], *, omit_absent_payload: bool = False
 ) -> Callable[[Any, pydantic_core.core_schema.SerializerFunctionWrapHandler], Any]:
     """Serializer for the unknown-event envelope: re-flatten `data` so the typed event can be recovered.
 
@@ -612,7 +613,9 @@ def _flatten_unknown(
             # The envelope's fields come first, then the payload's, as the class that defines the event writes them, so
             # the event dumps the same bytes in a process that imported that class and in one that didn't.
             return {**dumped, **{key: field for key, field in data.items() if key not in dumped}}
-        if not live_instance:
+        # A capability part with no payload omits `data` rather than writing a synthetic `data: null`, so re-loading
+        # and dumping it again keeps the bytes it was stored as and its payload stays absent.
+        if not live_instance and not (omit_absent_payload and data is None):
             dumped['data'] = data
         return dumped
 
