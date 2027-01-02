@@ -9,7 +9,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 import anyio.to_thread
-from pydantic_core import PydanticSerializationError
+from pydantic import ConfigDict, TypeAdapter
+from pydantic_core import PydanticSerializationError, to_json
 
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -27,6 +28,7 @@ from pydantic_ai.exceptions import (
     ToolRetryError,
 )
 from pydantic_ai.messages import (
+    BaseToolCallPart,
     CachePoint,
     ModelResponse,
     NativeToolCallPart,
@@ -74,6 +76,12 @@ _ARGS_CHARS = 200
 DEFAULT_MAX_SCANNED_ENTRIES = 2_000
 """How many of the newest matching entries one search scores by default: `ConversationSearch`'s `max_scanned_messages`."""
 _EXCERPT_CHARS = 300
+
+# `constants` keeps `NaN` and `Infinity`, as `args_as_json_str()` writes them.
+_ARG_ADAPTER = TypeAdapter[object](object, config=ConfigDict(ser_json_inf_nan='constants'))
+_BASE64_ARG_ADAPTER = TypeAdapter[object](
+    object, config=ConfigDict(ser_json_bytes='base64', ser_json_inf_nan='constants')
+)
 
 
 @dataclass
@@ -235,7 +243,7 @@ class WorkLog(AbstractCapability[AgentDepsT]):
                     content=_result_text(part.content),
                     tool_name=part.tool_name,
                     tool_call_id=part.tool_call_id,
-                    args=None if call is None else call.args_as_json_str(),
+                    args=None if call is None else _args_json(call),
                     outcome='failed' if part.outcome == 'failed' else 'success',
                 )
             elif isinstance(part, TextPart) and self.record_text:
@@ -414,9 +422,37 @@ def _tool_record(
         tool_name=call.tool_name,
         tool_call_id=call.tool_call_id,
         parent_tool_call_id=dispatcher.tool_call_id if dispatcher is not None else None,
-        args=call.args_as_json_str(),
+        args=_args_json(call),
         outcome=outcome,
     )
+
+
+def _args_json(call: BaseToolCallPart) -> str:
+    """A call's arguments as the log records them."""
+    try:
+        return call.args_as_json_str()
+    except PydanticSerializationError:
+        # `bytes` that aren't UTF-8, a lone surrogate, or a type with no JSON form.
+        args = {name: _encoded_arg(value) for name, value in call.args_as_dict().items()}
+        try:
+            return to_json(args).decode()
+        except PydanticSerializationError:
+            # Only the stdlib encoder escapes a lone surrogate.
+            return json.dumps(args, separators=(',', ':'))
+
+
+def _encoded_arg(value: object) -> object:
+    """One argument in JSON form, or only its type name when it has none.
+
+    Never its `str()`, which shows values that a field serializer masks or that an excluded field holds.
+    """
+    try:
+        try:
+            return _ARG_ADAPTER.dump_python(value, mode='json')
+        except UnicodeDecodeError:
+            return _BASE64_ARG_ADAPTER.dump_python(value, mode='json')
+    except Exception:
+        return f'Unable to serialize: {type(value).__name__}'
 
 
 def _ranked(entries: list[WorkLogEntry], query: str | None) -> list[WorkLogEntry]:
