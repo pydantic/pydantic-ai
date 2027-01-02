@@ -266,7 +266,6 @@ def event_family_schema(
     family: str = 'event',
     late_registration: pydantic.ConfigDict | None = None,
     skip_unbuildable: bool = True,
-    omit_absent_payload: bool = False,
 ) -> pydantic_core.core_schema.CoreSchema:
     """Build the tagged union over an event registry, degrading unregistered tags to `unknown_type`.
 
@@ -283,8 +282,6 @@ def event_family_schema(
     With `late_registration`, a class registered after this schema was built still validates to, and serializes
     as, itself rather than the unknown envelope, through an adapter of its own built with that config. Without it,
     such a class degrades to the unknown envelope in a schema built before it, as described on [`EventRegistry`][].
-
-    With `omit_absent_payload`, an unknown envelope without a payload dumps no `data` key instead of `data: null`.
     """
     # Snapshot the registry: the union's choices are fixed once this schema is built, so a class
     # registered later must degrade to the unknown envelope rather than produce a dangling tag.
@@ -296,7 +293,7 @@ def event_family_schema(
         _gather_unknown_payload(tag_field, unknown_type, envelope_fields, family),
         handler.generate_schema(unknown_type),
         serialization=pydantic_core.core_schema.wrap_serializer_function_ser_schema(
-            _flatten_unknown(unknown_type, envelope_fields, omit_absent_payload=omit_absent_payload)
+            _flatten_unknown(unknown_type, envelope_fields)
         ),
     )
     if late_class is not None and late_registration is not None:
@@ -594,7 +591,7 @@ def _gather_unknown_payload(
 
 
 def _flatten_unknown(
-    unknown_type: type[Any], envelope_fields: frozenset[str], *, omit_absent_payload: bool = False
+    unknown_type: type[Any], envelope_fields: frozenset[str]
 ) -> Callable[[Any, pydantic_core.core_schema.SerializerFunctionWrapHandler], Any]:
     """Serializer for the unknown-event envelope: re-flatten `data` so the typed event can be recovered.
 
@@ -615,9 +612,9 @@ def _flatten_unknown(
             # The envelope's fields come first, then the payload's, as the class that defines the event writes them, so
             # the event dumps the same bytes in a process that imported that class and in one that didn't.
             return {**dumped, **{key: field for key, field in data.items() if key not in dumped}}
-        # A capability part with no payload omits `data` rather than writing a synthetic `data: null`, so re-loading
-        # and dumping it again keeps the bytes it was stored as and its payload stays absent.
-        if not live_instance and not (omit_absent_payload and data is None):
+        # No payload omits `data` rather than writing a synthetic `data: null`, so re-loading and dumping it again
+        # keeps the bytes it was stored as and its payload stays absent.
+        if not live_instance and data is not None:
             dumped['data'] = data
         return dumped
 

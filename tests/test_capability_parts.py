@@ -1230,21 +1230,8 @@ def test_an_unknown_kind_without_payload_dumps_the_bytes_it_was_stored_as() -> N
         loaded = ModelMessagesTypeAdapter.validate_json(elsewhere)
     assert isinstance(loaded[0].parts[0], UnknownCapabilityPart)
     assert loaded[0].parts[0].data is None
-    assert ModelMessagesTypeAdapter.dump_json(loaded) == elsewhere
-
-
-def test_an_unknown_kind_without_payload_reloads_with_data_none() -> None:
-    """Re-dumping a payload-less unknown part leaves no `data` key, so a second load keeps `data` as None.
-
-    Not a VCR test: it checks message serialization, which makes no provider request.
-    """
-    stored = ModelMessagesTypeAdapter.dump_json(
-        [ModelRequest(parts=[BareMarkerPart(content='Hi.', source=OperatorSource(), timestamp=TIMESTAMP)])]
-    )
-    elsewhere = stored.replace(b'"test_parts.bare_marker"', b'"elsewhere.bare_marker"')
-    with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.bare_marker'"):
-        loaded = ModelMessagesTypeAdapter.validate_json(elsewhere)
     redumped = ModelMessagesTypeAdapter.dump_json(loaded)
+    assert redumped == elsewhere
     with pytest.warns(UserWarning, match="Unknown capability part kind 'elsewhere.bare_marker'"):
         reloaded = ModelMessagesTypeAdapter.validate_json(redumped)
     assert isinstance(reloaded[0].parts[0], UnknownCapabilityPart)
