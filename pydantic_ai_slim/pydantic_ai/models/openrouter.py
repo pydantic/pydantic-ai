@@ -1570,7 +1570,8 @@ class OpenRouterModel(OpenAIChatModel):
 
     @override
     def _renders_thinking_as_text(self, message: ModelResponse, part: ThinkingPart) -> bool:
-        return not self.accepts_stateless_artifacts(message, part) and super()._renders_thinking_as_text(message, part)
+        native = self.accepts_stateless_artifacts(message, part) and into_reasoning_detail(part)
+        return not native and super()._renders_thinking_as_text(message, part)
 
     @dataclass
     class _MapModelResponseContext(OpenAIChatModel._MapModelResponseContext):  # type: ignore[reportPrivateUsage]
@@ -1587,10 +1588,9 @@ class OpenRouterModel(OpenAIChatModel):
         @override
         def _map_response_thinking_part(self, item: ThinkingPart) -> None:
             assert isinstance(self._model, OpenRouterModel)
-            if self.accepts_stateless_artifacts(item):
-                if reasoning_detail := into_reasoning_detail(item):  # pragma: lax no cover
-                    self.reasoning_details.append(reasoning_detail.model_dump())
-            else:  # pragma: lax no cover
+            if self.accepts_stateless_artifacts(item) and (reasoning_detail := into_reasoning_detail(item)):
+                self.reasoning_details.append(reasoning_detail.model_dump())
+            else:
                 super()._map_response_thinking_part(item)
 
     @property

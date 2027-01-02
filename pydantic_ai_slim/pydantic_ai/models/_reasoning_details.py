@@ -11,7 +11,7 @@ from __future__ import annotations as _annotations
 
 from typing import Literal, assert_never
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ..messages import ThinkingPart
 
@@ -81,10 +81,13 @@ def from_reasoning_detail(reasoning: ReasoningDetail, provider_name: str) -> Thi
 
 
 def into_reasoning_detail(thinking_part: ThinkingPart) -> ReasoningDetail | None:
-    if thinking_part.provider_details is None:  # pragma: lax no cover
+    if thinking_part.provider_details is None:
         return None
 
-    data = BaseReasoningDetail.model_validate(thinking_part.provider_details)
+    try:
+        data = BaseReasoningDetail.model_validate(thinking_part.provider_details)
+    except ValidationError:
+        return None
 
     if data.type == 'reasoning.text':
         return ReasoningText(
@@ -104,7 +107,8 @@ def into_reasoning_detail(thinking_part: ThinkingPart) -> ReasoningDetail | None
             summary=thinking_part.content,
         )
     elif data.type == 'reasoning.encrypted':
-        assert thinking_part.signature is not None
+        if thinking_part.signature is None:
+            return None
         return ReasoningEncrypted(
             type=data.type,
             id=thinking_part.id,
