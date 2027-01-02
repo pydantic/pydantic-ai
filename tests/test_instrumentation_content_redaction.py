@@ -38,11 +38,14 @@ from inline_snapshot import snapshot
 from opentelemetry.context import Context
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     PlainSerializer,
     TypeAdapter,
     ValidationInfo,
+    WrapSerializer,
     computed_field,
+    field_serializer,
     field_validator,
     model_serializer,
 )
@@ -94,7 +97,13 @@ from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
 from pydantic_ai.embeddings import EmbeddingSettings, InstrumentedEmbeddingModel, TestEmbeddingModel
-from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    ModelHTTPError,
+    ModelRetry,
+    ToolFailed,
+    UnexpectedModelBehavior,
+)
 from pydantic_ai.images import ImageGenerationSettings, InstrumentedImageGenerationModel, TestImageGenerationModel
 from pydantic_ai.messages import (
     BinaryContent,
@@ -485,6 +494,53 @@ class _ReadsInSerializer(BaseModel):
     items: Annotated[object, PlainSerializer(list)]
 
 
+class _MasksField(BaseModel):
+    data: object = int
+    token: str = 'SENTINEL-masked'
+
+    @field_serializer('token')
+    def mask(self, value: str) -> str:
+        return '***'
+
+
+class _InheritsMask(_MasksField):
+    pass
+
+
+class _MasksModel(BaseModel):
+    data: object = int
+    token: str = 'SENTINEL-masked'
+
+    @model_serializer
+    def mask(self) -> dict[str, object]:
+        return {'data': self.data, 'token': '***'}
+
+
+class _MasksByPlainSerializer(BaseModel):
+    data: object = int
+    token: Annotated[str, PlainSerializer(lambda value: '***')] = 'SENTINEL-masked'
+
+
+class _MasksByWrapSerializer(BaseModel):
+    data: object = int
+    token: Annotated[str, WrapSerializer(lambda value, handler: '***')] = 'SENTINEL-masked'
+
+
+@pydantic_dataclass(config=ConfigDict(arbitrary_types_allowed=True))
+class _MasksFieldDataclass:
+    data: object = int
+    token: str = 'SENTINEL-masked'
+
+    @field_serializer('token')
+    def mask(self, value: str) -> str:
+        return '***'
+
+
+class _MasksInList(BaseModel):
+    data: object = int
+    tokens: list[Annotated[str, PlainSerializer(lambda value: '***')]] = ['nested']
+
+
 def _recorded_attribute(exporter: InMemorySpanExporter, name: str) -> object:
     """The decoded value of attribute `name` on the only root span."""
     (recorded,) = [(span.attributes or {}).get(name) for span in exporter.get_finished_spans() if span.parent is None]
@@ -582,7 +638,7 @@ async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type
         ),
     ],
 )
-async def test_unserializable_value_without_excluded_fields_is_recorded_as_its_str(value: object) -> None:
+async def test_unserializable_value_without_a_custom_dump_is_recorded_as_its_str(value: object) -> None:
     """Not a VCR test: the value is run metadata, which no provider sees."""
     recorded = await _recorded_run_metadata(value)
 
@@ -624,6 +680,67 @@ async def test_unserializable_value_that_cannot_be_checked_is_recorded_as_its_ty
     unbuilt = _Holds.__new__(_Holds)
 
     assert await _recorded_run_metadata([int, unbuilt]) == 'Unable to serialize: dict'
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        pytest.param(_MasksField(), id='field-serializer'),
+        pytest.param(_InheritsMask(), id='inherited-serializer'),
+        pytest.param(_MasksModel(), id='model-serializer'),
+        pytest.param(_MasksByPlainSerializer(), id='plain-serializer'),
+        pytest.param(_MasksByWrapSerializer(), id='wrap-serializer'),
+        pytest.param(_MasksFieldDataclass(), id='pydantic-dataclass'),
+        pytest.param([_MasksField(data=1), object()], id='beside-an-undumpable-value'),
+    ],
+)
+async def test_unserializable_value_with_a_custom_serializer_is_recorded_as_its_type(value: object) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    assert await _recorded_run_metadata(value) == 'Unable to serialize: dict'
+
+
+async def test_serializable_value_with_a_custom_serializer_is_recorded_as_its_dump() -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    assert await _recorded_run_metadata(_MasksField(data=1)) == snapshot({'value': {'data': 1, 'token': '***'}})
+
+
+async def test_unserializable_value_keeps_serializers_the_fallback_does_not_read() -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    value = _MasksInList()
+
+    assert await _recorded_run_metadata(value) == str({'value': value})
+
+
+async def _recorded_deferral_metadata(value: object) -> object:
+    """What the tool span records for an approval request whose metadata holds `value`."""
+    settings, exporter = redacted_setup(include_content=True)
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings)], output_type=[str, DeferredToolRequests])
+
+    @agent.tool_plain
+    def guarded() -> str:
+        raise ApprovalRequired(metadata={'value': value})
+
+    await agent.run('go')
+    (recorded,) = [
+        span.attributes['pydantic_ai.tool.deferral.metadata']
+        for span in exporter.get_finished_spans()
+        if span.attributes and 'pydantic_ai.tool.deferral.metadata' in span.attributes
+    ]
+    return recorded
+
+
+@pytest.mark.parametrize(
+    'value',
+    [pytest.param(_MasksField(), id='masked-field'), pytest.param(_HidesField(data=int), id='excluded-field')],
+)
+async def test_unserializable_deferral_metadata_with_a_custom_dump_is_recorded_as_its_type(value: object) -> None:
+    """Not a VCR test: the value is deferral metadata, which no provider sees."""
+    assert await _recorded_deferral_metadata(value) == 'Unable to serialize: dict'
+
+
+async def test_unserializable_deferral_metadata_is_recorded_as_its_str() -> None:
+    """Not a VCR test: the value is deferral metadata, which no provider sees."""
+    assert await _recorded_deferral_metadata(int) == snapshot("{'value': <class 'int'>}")
 
 
 async def test_unserializable_value_itself_is_recorded_as_its_str() -> None:
