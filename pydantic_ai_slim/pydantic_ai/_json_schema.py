@@ -528,8 +528,7 @@ class JsonSchemaTransformer(ABC):
             handled['$defs'] = {k: self._handle(v) for k, v in self.defs.items()}
             return handled
 
-        # Only these definitions survive inlining. `discriminator.mapping` keeps its entries for the others, although
-        # their definitions are gone, because each variant of a Pydantic union keeps its own tag.
+        # `discriminator.mapping` isn't walked, so its entries can name dropped definitions.
         defs = {key: self._copy_walked_def(key) for key in self.recursive_refs}
         if (writer := self._unwalked_ref_writer) is not None and writer.kept:
             handled = self._add_kept_definitions(writer, defs, handled)
@@ -1012,7 +1011,7 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     makes no copy.
 
     An OpenAPI `discriminator.mapping` is left as written, so its entries can name definitions that are no longer in
-    the output. In a schema Pydantic generates, each variant also states its own tag, as a `const` or an `enum`.
+    the output.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):
