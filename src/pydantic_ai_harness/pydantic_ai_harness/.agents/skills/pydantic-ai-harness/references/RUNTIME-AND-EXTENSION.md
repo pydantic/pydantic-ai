@@ -32,6 +32,8 @@ within the model `RetryPolicy`, on Absurd and pgtask as a recorded failed attemp
 the task, at most as many times per model request as the task has attempts left. Render Workflows can't, so its
 task `Retry` applies. Set `model_settings={'max_retries': 0}` so the provider SDK doesn't also retry inside the
 durable unit.
+With `RetryOnModelErrors` on the agent, Absurd and pgtask instead save the failed request (Pydantic AI's own model
+errors only), the capability does the waiting up to `max_delay`, and task retries add no model attempts.
 
 Every harness engine refuses a realtime session, and `answer_webrtc_offer()`, `create_client_secret()` and
 `hang_up()`, with a `UserError` in its handler, task, orchestration or workflow code: a live provider connection

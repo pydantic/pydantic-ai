@@ -24,11 +24,13 @@ from pydantic_ai.durable_exec import (
     UnitRunner,
     conversation_id_from_run_id,
 )
+from pydantic_ai.durable_exec._utils import has_retry_on_model_errors
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai_harness._durable import run_in_unit_scope
 
+from .._non_retryable import retrying_model_errors
 from .._replay_divergence import ReplayDivergenceError
 from ._context import ENGINE_NAME, PatchAnswers, RecordingFailed, TaskSteps, TaskSuspended, current_task_steps
 from ._external_events import PGTaskExternalEventWaiter
@@ -208,7 +210,11 @@ class PGTaskDurability(BaseDurabilityCapability[AgentDepsT]):
         """Apply the configured parallel-execution mode to every run."""
         agent = self.agent
         assert agent is not None
-        with agent.parallel_tool_call_execution_mode(self._parallel_execution_mode):
+        assert ctx.root_capability is not None
+        with (
+            agent.parallel_tool_call_execution_mode(self._parallel_execution_mode),
+            retrying_model_errors(has_retry_on_model_errors(ctx.root_capability)),
+        ):
             return await super().wrap_run(ctx, handler=handler)
 
     def external_event_waiter(self) -> PGTaskExternalEventWaiter:

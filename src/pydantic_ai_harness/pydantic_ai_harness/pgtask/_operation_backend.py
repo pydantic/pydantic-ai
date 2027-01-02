@@ -15,7 +15,7 @@ from pydantic_ai.durable_exec import (
     ToolsetCallToolId,
 )
 
-from .._non_retryable import step_recording_non_retryable
+from .._non_retryable import journaling_model_errors, step_recording_non_retryable
 from .._replay_divergence import step_checking_args, tool_args_digest
 from .._retry_after import (
     MINIMUM_RETRY_AFTER_CAP,
@@ -83,9 +83,11 @@ class PGTaskOperationBackend(JournalCallableOperationBackend[None]):
         steps = current_task_steps()
         assert steps is not None
         step: Step = steps.step
+        model_errors = False
         if isinstance(operation_id, ToolsetCallToolId):
             step = partial(step_checking_args, step=steps.step, digest=tool_args_digest(args_as_sent))
         if isinstance(operation_id, MODEL_OPERATION_IDS):
+            model_errors = journaling_model_errors()
             # The task's `retry_delay` is set where its handler is registered, out of reach here, so a wait is
             # capped at a minute. Each model request waits at most as many times as the task has attempts left
             # after the current one.
@@ -97,4 +99,4 @@ class PGTaskOperationBackend(JournalCallableOperationBackend[None]):
                 maximum=MINIMUM_RETRY_AFTER_CAP,
             )
         # pgtask retries a task, not a step, whatever the error, so a step that a retry can't fix records its failure.
-        return await step_recording_non_retryable(name, body, step=step)
+        return await step_recording_non_retryable(name, body, step=step, model_errors=model_errors)

@@ -18,6 +18,7 @@ from pydantic_ai.messages import _FILE_DIGESTS_KEY  # pyright: ignore[reportPriv
 from .._durable import scoped_step_name
 from .._non_retryable import (
     is_recorded_failure,
+    journaling_model_errors,
     journals_failure,
     raise_recorded_failure,
     recorded_failure,
@@ -185,7 +186,7 @@ class AbsurdOperationBackend(JournalCallableOperationBackend[None]):
                 max_waits=max_waits,
                 maximum=maximum,
             )
-            return await step_recording_non_retryable(name, body, step=step)
+            return await step_recording_non_retryable(name, body, step=step, model_errors=journaling_model_errors())
         if not isinstance(operation_id, ToolsetCallToolId):
             return await step_recording_non_retryable(name, body, step=task_ctx.step)
 
