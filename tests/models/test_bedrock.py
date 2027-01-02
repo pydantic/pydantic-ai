@@ -19,7 +19,7 @@ import anyio.from_thread
 import anyio.to_thread
 import pytest
 from _pytest.mark import ParameterSet
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
@@ -66,6 +66,7 @@ from pydantic_ai import (
     WebCitationSource,
 )
 from pydantic_ai._framing import lookalike_note_announcement
+from pydantic_ai._json_schema import InlinedSchemaTooLargeError, InlinedValues
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import AbstractCapability, NativeTool
 from pydantic_ai.direct import model_request
@@ -9098,6 +9099,7 @@ def test_bedrock_minimax_writes_out_top_level_refs():
 
     A `$ref` that isn't into `$defs`, even an empty one beside a definition with an empty name, stays as written.
     A `null` where `properties` or a union would be stays too.
+    The first use of `Text` is inlined by the shared walk itself, before the top-level refs are looked at.
 
     Not a VCR test: these are schema shapes, which cassette matching would not check.
     """
@@ -9149,14 +9151,43 @@ def test_bedrock_minimax_writes_out_top_level_refs():
 
 
 def test_bedrock_minimax_keeps_top_level_ref_past_inlining_limit(monkeypatch: pytest.MonkeyPatch):
-    """A copy that would pass the inlining size limit is not made, and nothing is raised.
+    """A copy that would pass the inlining size limit is not made or tried again, and nothing is raised.
 
     Not a VCR test: the limit is lowered so that a small schema reaches it.
     """
     monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 40)
 
-    schema = _minimax_tool_schema(Tool(_save_two_trees).function_schema.json_schema)
+    too_large = 0
+    add_copy = InlinedValues.add_copy
 
+    def count_too_large(inlined: InlinedValues, definition: JsonValue) -> None:
+        nonlocal too_large
+        try:
+            add_copy(inlined, definition)
+        except InlinedSchemaTooLargeError:
+            too_large += 1
+            raise
+
+    monkeypatch.setattr(InlinedValues, 'add_copy', count_too_large)
+    json_schema = Tool(_save_two_trees).function_schema.json_schema
+    ref = json_schema['properties']['b']
+    json_schema['properties'] |= {'c': ref, 'd': {'anyOf': [ref, {'type': 'null'}]}}
+
+    schema = _minimax_tool_schema(json_schema)
+
+    assert too_large == 1
+    assert schema['$defs'] == snapshot(
+        {
+            '_RecursiveNode': {
+                'properties': {
+                    'n': {'type': 'integer'},
+                    'next': {'default': None, 'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}]},
+                },
+                'required': ['n'],
+                'type': 'object',
+            }
+        }
+    )
     assert schema['properties'] == snapshot(
         {
             'a': {
@@ -9168,6 +9199,8 @@ def test_bedrock_minimax_keeps_top_level_ref_past_inlining_limit(monkeypatch: py
                 'type': 'object',
             },
             'b': {'$ref': '#/$defs/_RecursiveNode'},
+            'c': {'$ref': '#/$defs/_RecursiveNode'},
+            'd': {'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}]},
         }
     )
 

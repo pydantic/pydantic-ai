@@ -248,7 +248,8 @@ class _BedrockMiniMaxJsonSchemaTransformer(
         Bedrock MiniMax returns such an argument as a JSON string. A `$ref` deeper down stays. See
         https://github.com/pydantic/pydantic-ai/issues/21070 and https://github.com/pydantic/pydantic-ai/issues/12077.
         """
-        definitions: dict[str, JsonSchema] = schema.get('$defs', {})
+        # A copy, as `_write_out_ref` drops the definitions too large to write out, which `schema` keeps.
+        definitions: dict[str, JsonSchema] = dict(schema.get('$defs', {}))
         properties: dict[str, JsonSchema | bool] = schema.get('properties') or {}
         for name, prop in properties.items():
             if isinstance(prop, bool):
@@ -269,17 +270,20 @@ class _BedrockMiniMaxJsonSchemaTransformer(
     def _write_out_ref(self, schema: JsonSchema, definitions: dict[str, JsonSchema]) -> JsonSchema:
         """`schema` with the object definition its `$ref` names written out in its place, or `schema` as it is.
 
-        It is as it is too when the copy would pass the inlining size limit, so that the request is still sent.
+        It is as it is too when the copy would pass the inlining size limit, so that the request is still sent. That
+        definition is then dropped from `definitions`: the count only grows, so it would never fit later.
         """
         ref: str | None = schema.get('$ref')
         if ref is None or not ref.startswith('#/$defs/'):
             return schema
-        definition = definitions.get(definition_key(ref, definitions))
+        name = definition_key(ref, definitions)
+        definition = definitions.get(name)
         if definition is None or definition.get('type') != 'object':
             return schema
         try:
             self._inlined.add_copy(definition)
         except InlinedSchemaTooLargeError:
+            del definitions[name]
             return schema
         return merge_definition(definition, {key: value for key, value in schema.items() if key != '$ref'})
 
