@@ -290,7 +290,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     """System prompt forwarded to the Exa agent run; `None` uses the API default."""
 
     poll_interval: int = 1000
-    """Milliseconds between polls while resolving a run inline. Must be positive."""
+    """Milliseconds between polls while resolving a run inline. Must be positive and finite."""
 
     guidance: str | None = None
     """Custom delegation guidance for the system prompt.
@@ -307,7 +307,7 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
     """
 
     timeout: float = _DEFAULT_TIMEOUT
-    """Seconds to wait for each run to finish when resolving inline. Must be positive.
+    """Seconds to wait for each run to finish when resolving inline. Must be positive and finite.
 
     Calls are polled one after another, each with its own timeout, so a model
     response that starts several runs can wait up to this long per run.
@@ -321,7 +321,8 @@ class ExaAgent(AbstractCapability[AgentDepsT]):
 
     def __post_init__(self) -> None:
         """Validate the inline polling bounds."""
-        if self.poll_interval <= 0:
+        # A comparison, not `math.isfinite`, which raises `OverflowError` on an `int` too large for a float.
+        if not 0 < self.poll_interval < math.inf:
             raise ValueError(f'poll_interval must be positive, got {self.poll_interval}')
         if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError(f'timeout must be positive, got {self.timeout}')
