@@ -13,6 +13,7 @@ from typing import Annotated, Any, cast
 
 import pytest
 from pydantic import Discriminator, JsonValue, TypeAdapter, ValidationError
+from typing_extensions import TypedDict
 
 from pydantic_ai import (
     Agent,
@@ -145,8 +146,11 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
     ToolAvailabilityDeltaEvent,
     ToolAvailabilityDeltaPart,
+    ToolCallEvent,
     ToolCallPart,
     ToolCallPartDelta,
+    ToolKind,
+    ToolResultEvent,
     ToolReturn,
     ToolReturnPart,
     ToolSearchCallPart,
@@ -164,8 +168,14 @@ from pydantic_ai.toolsets._dynamic import DynamicToolset
 from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
 
+from ..conftest import try_import
 from ..manifests import union_members
 from ..workspace_fakes import FakeWorkspace
+
+with try_import() as temporal_imports_successful:
+    from temporalio.converter import DataConverter
+
+    from pydantic_ai.durable_exec.temporal import PydanticAIPayloadConverter
 
 
 def test_public_engine_builder_exports() -> None:
@@ -1153,6 +1163,105 @@ def test_event_payload_goldens() -> None:
         'event_kind': 'capability',
         'label': 'start',
     }
+
+
+class _StockArgs(TypedDict):
+    sku: str
+
+
+class _StockResult(TypedDict):
+    in_stock: bool
+
+
+_stock_kind = ToolKind('durable_compat', 'stock', args=_StockArgs, content=_StockResult)
+
+
+class _StockCallPart(ToolCallPart[_StockArgs], kind=_stock_kind):
+    pass
+
+
+class _StockReturnPart(ToolReturnPart[_StockResult], kind=_stock_kind):
+    pass
+
+
+def _typed_part_events() -> list[AgentStreamEvent]:
+    """Each event field that carries a tool part, holding the typed part of a core kind and of a namespaced one."""
+    calls: list[ToolCallPart] = [
+        ToolSearchCallPart(args={'queries': ['weather']}, tool_call_id='search'),
+        LoadCapabilityCallPart(args={'id': 'refunds'}, tool_call_id='load'),
+        _StockCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='stock', tool_kind=_stock_kind.id),
+    ]
+    returns: list[ToolReturnPart] = [
+        ToolSearchReturnPart(content={'discovered_tools': []}, tool_call_id='search'),
+        LoadCapabilityReturnPart(content={'instructions': 'loaded'}, tool_call_id='load'),
+        _StockReturnPart('check_stock', {'in_stock': True}, tool_call_id='stock', tool_kind=_stock_kind.id),
+    ]
+    return [
+        *(PartStartEvent(index=0, part=part) for part in calls),
+        *(PartEndEvent(index=0, part=part) for part in calls),
+        *(FunctionToolCallEvent(part=part) for part in calls),
+        *(OutputToolCallEvent(part=part) for part in calls),
+        *(FunctionToolResultEvent(part=part) for part in returns),
+        *(OutputToolResultEvent(part=part) for part in returns),
+        EnqueuedMessagesEvent(enqueue_id='enqueued', messages=(), parts=tuple(returns)),
+    ]
+
+
+def _carried_classes(event: AgentStreamEvent) -> list[type]:
+    if isinstance(event, EnqueuedMessagesEvent):
+        return [type(part) for part in event.parts]
+    assert isinstance(event, PartStartEvent | PartEndEvent | ToolCallEvent | ToolResultEvent)
+    return [type(event.part)]
+
+
+def test_loaded_events_keep_typed_tool_parts_through_the_json_codec() -> None:
+    """A handler behind a durable boundary reads the same typed parts as one in the run.
+
+    Not a VCR test: the round trip happens between engine and worker, never on a provider request.
+    """
+    for event in _typed_part_events():
+        loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, event))
+        assert _carried_classes(loaded) == _carried_classes(event)
+        assert loaded == event
+
+
+@pytest.mark.skipif(not temporal_imports_successful(), reason='temporalio not installed')
+async def test_loaded_events_keep_typed_tool_parts_through_the_temporal_payload_converter() -> None:
+    """An activity or a stream subscriber decodes an event as `AgentStreamEvent`.
+
+    Not a VCR test: the conversion happens between workflow and worker, never on a provider request.
+    """
+    converter = DataConverter(payload_converter_class=PydanticAIPayloadConverter)
+    events = _typed_part_events()
+    [loaded] = await converter.decode(await converter.encode([events]), [list[AgentStreamEvent]])
+    assert [_carried_classes(event) for event in loaded] == [_carried_classes(event) for event in events]
+    assert loaded == events
+
+
+def test_loaded_events_leave_a_part_that_cannot_be_promoted_as_it_was() -> None:
+    """Only a change of class replaces a loaded part, so one that stays a base part dumps as it did.
+
+    Not a VCR test: no provider produces these parts, they are built by hand.
+    """
+    failed = ToolReturnPart('check_stock', 'boom', tool_call_id='c', tool_kind=_stock_kind.id, outcome='failed')
+    base_parts_by_event: list[AgentStreamEvent] = [
+        FunctionToolCallEvent(part=ToolCallPart('tool', {'a': 1}, tool_call_id='c', tool_kind='gone.kind')),
+        FunctionToolCallEvent(part=ToolCallPart('check_stock', {'a': 1}, tool_call_id='c', tool_kind=_stock_kind.id)),
+        FunctionToolResultEvent(part=failed),
+        FunctionToolCallEvent(part=ToolCallPart('search_tools', {'a': 1}, tool_call_id='c', tool_kind='tool-search')),
+        FunctionToolResultEvent(part=ToolReturnPart('search_tools', 'nope', tool_call_id='c', tool_kind='tool-search')),
+    ]
+    promotable = FunctionToolCallEvent(
+        part=ToolCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='c', tool_kind=_stock_kind.id)
+    )
+    for event in base_parts_by_event:
+        dumped = JSON_CODEC.dump(AgentStreamEvent, event)
+        loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+        assert _carried_classes(loaded) == _carried_classes(event)
+        assert loaded == event
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
+    loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, promotable))
+    assert _carried_classes(loaded) == [_StockCallPart]
 
 
 def test_every_stream_event_and_message_part_round_trips_through_the_json_codec() -> None:

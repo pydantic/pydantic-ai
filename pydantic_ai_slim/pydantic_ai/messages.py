@@ -10446,6 +10446,16 @@ differ.
 """
 
 
+def _narrow_loaded_part(part: ModelRequestPart | ModelResponsePart) -> ModelRequestPart | ModelResponsePart:
+    """The typed part a loaded event's tool part promotes to, or `part` as it is when its class doesn't change.
+
+    `narrow_type` also drops a core `tool_kind` that the part's data doesn't fit, which would change what an event
+    dumps after a round trip.
+    """
+    narrowed = _promote_base_tool_part(part)
+    return part if type(narrowed) is type(part) else narrowed
+
+
 @dataclass(repr=False, kw_only=True)
 class PartStartEvent:
     """An event indicating that a new part has started.
@@ -10458,7 +10468,7 @@ class PartStartEvent:
     index: int
     """The index of the part within the overall response parts list."""
 
-    part: ModelResponsePart
+    part: Annotated[ModelResponsePart, pydantic.AfterValidator(_narrow_loaded_part)]
     """The newly started `ModelResponsePart`."""
 
     previous_part_kind: (
@@ -10530,7 +10540,7 @@ class PartEndEvent:
     index: int
     """The index of the part within the overall response parts list."""
 
-    part: ModelResponsePart
+    part: Annotated[ModelResponsePart, pydantic.AfterValidator(_narrow_loaded_part)]
     """The complete `ModelResponsePart`."""
 
     next_part_kind: (
@@ -10634,7 +10644,7 @@ class EnqueuedMessagesEvent:
     """The delivered messages: the ones added to the run's message history, or, for content that went into a
     tool call's request, a request of its own holding the delivered `parts`."""
 
-    parts: tuple[ModelRequestPart, ...] = ()
+    parts: tuple[Annotated[ModelRequestPart, pydantic.AfterValidator(_narrow_loaded_part)], ...] = ()
     """The parts added to an existing request (the one carrying a tool call's return, or the one holding the
     user prompt), as they sit in history, or `()` when the content was added as its own `messages`."""
 
@@ -10662,7 +10672,7 @@ class ToolCallEvent:
     and [`OutputToolCallEvent`][pydantic_ai.messages.OutputToolCallEvent] together.
     """
 
-    part: ToolCallPart
+    part: Annotated[ToolCallPart, pydantic.AfterValidator(_narrow_loaded_part)]
     """The tool call to make."""
 
     _: KW_ONLY
@@ -10715,7 +10725,7 @@ class ToolResultEvent:
     and [`OutputToolResultEvent`][pydantic_ai.messages.OutputToolResultEvent] together.
     """
 
-    part: ToolReturnPart
+    part: Annotated[ToolReturnPart, pydantic.AfterValidator(_narrow_loaded_part)]
     """The tool result part that will be sent back to the model."""
 
     @property
