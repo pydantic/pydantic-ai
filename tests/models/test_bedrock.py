@@ -9262,7 +9262,7 @@ async def test_bedrock_minimax_recursive_tool_call_non_strict(
     )
 
     [tool_call] = [part for part in response.parts if isinstance(part, ToolCallPart)]
-    assert tool_call.args_as_dict() == snapshot({'n': 1, 'next': {'n': 2, 'next': {'n': 3}}})
+    assert tool_call.args_as_dict() == snapshot({'n': 1, 'next': {'n': 2, 'next': {'n': 3, 'next': None}}})
 
 
 @pytest.mark.vcr()
