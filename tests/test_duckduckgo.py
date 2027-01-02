@@ -121,11 +121,14 @@ def test_imports_with_legacy_package_without_exceptions_module(monkeypatch: pyte
 
     `duckduckgo_search` releases before 3.9.8 have no `exceptions` module, so the fallback must not need one.
     """
-    legacy_client = Mock()
+
+    class LegacyDDGS:
+        """A class, as the module's annotations need `DDGS | None` to work."""
+
     legacy = ModuleType('duckduckgo_search')
     # A traceback through an import of this module reads its spec.
     legacy.__spec__ = ModuleSpec('duckduckgo_search', None)
-    monkeypatch.setattr(legacy, 'DDGS', legacy_client, raising=False)
+    monkeypatch.setattr(legacy, 'DDGS', LegacyDDGS, raising=False)
     monkeypatch.setitem(sys.modules, 'ddgs.ddgs', None)
     monkeypatch.setitem(sys.modules, 'duckduckgo_search', legacy)
     monkeypatch.setitem(sys.modules, 'duckduckgo_search.exceptions', None)
@@ -136,4 +139,4 @@ def test_imports_with_legacy_package_without_exceptions_module(monkeypatch: pyte
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    assert module.DDGS is legacy_client
+    assert module.DDGS is LegacyDDGS
