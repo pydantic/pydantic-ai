@@ -21,7 +21,9 @@ from pydantic_ai._run_context import RunContext
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import (
     HandleDeferredToolCalls,
+    RawOutput,
     ToolSearch,
+    WrapOutputValidateHandler,
 )
 from pydantic_ai.capabilities.abstract import AbstractCapability
 from pydantic_ai.capabilities.hooks import Hooks
@@ -1361,6 +1363,132 @@ class TestWrapOutputValidate:
         result = await agent.run('hello')
         # The wrap recovery bypasses Pydantic validation, so the output is the raw dict
         assert result.output == {'value': 0}
+
+    @pytest.mark.parametrize(
+        'keep_last_validated_member,expected,second_is_str,return_later_result',
+        [
+            pytest.param(False, 'second:1', False, False, id='earlier-result-returned-after-later-validation'),
+            pytest.param(True, 'first:1', False, False, id='kept-member-validated-last'),
+            pytest.param(False, 'first:1', True, False, id='earlier-result-type-mismatch-with-last-validated'),
+            pytest.param(False, 'second:two', True, True, id='later-result-second-member-str'),
+        ],
+    )
+    async def test_wrap_multiple_handler_calls_union_member_dispatch(
+        self, keep_last_validated_member: bool, expected: str, second_is_str: bool, return_later_result: bool
+    ):
+        """With repeated handler calls, the last validated member processes a value of its type; another value is matched by type.
+
+        Not a VCR test: which member processes the value is in-memory framework behavior.
+        """
+        first_json = '{"result":{"kind":"first","data":{"x":1}}}'
+        second_json = '{"result":{"kind":"second","data":{"x":2}}}'
+        second_str_json = '{"result":{"kind":"second_str","data":{"x":"two"}}}'
+
+        def first(x: int) -> str:
+            return f'first:{x}'
+
+        def second(x: int) -> str:
+            return f'second:{x}'
+
+        def second_str(x: str) -> str:
+            return f'second:{x}'
+
+        @dataclass
+        class RepeatedHandlerCap(AbstractCapability[object]):
+            keep_last: bool
+            second_candidate: str
+            return_later: bool
+
+            async def wrap_output_validate(
+                self,
+                ctx: RunContext[object],
+                *,
+                output_context: OutputContext,
+                output: RawOutput,
+                handler: WrapOutputValidateHandler,
+            ) -> object:
+                if self.return_later:
+                    await handler(output)
+                    return await handler(self.second_candidate)
+                if self.keep_last:
+                    await handler(self.second_candidate)
+                    return await handler(output)
+                result = await handler(output)
+                await handler(self.second_candidate)
+                return result
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(content=first_json)])
+
+        capabilities = [
+            RepeatedHandlerCap(
+                keep_last_validated_member, second_str_json if second_is_str else second_json, return_later_result
+            )
+        ]
+        output_type = PromptedOutput([first, second_str]) if second_is_str else PromptedOutput([first, second])
+        agent = Agent(FunctionModel(model_fn), output_type=output_type, capabilities=capabilities)
+        result = await agent.run('hello')
+        assert result.output == expected
+
+        async def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield first_json
+
+        stream_agent = Agent(
+            FunctionModel(stream_function=stream_fn),
+            output_type=output_type,
+            capabilities=capabilities,
+        )
+        async with stream_agent.run_stream('hello') as stream:
+            outputs = [output async for output in stream.stream_output(debounce_by=None)]
+        assert outputs[-1] == expected
+
+    async def test_wrap_recovered_handler_call_keeps_previous_member_pick(self):
+        """A handler call recovered by `on_output_validate_error` picks no member, so the previous pick stays.
+
+        Not a VCR test: which member processes the value is in-memory framework behavior.
+        """
+        first_json = '{"result":{"kind":"first","data":{"x":1}}}'
+        second_json = '{"result":{"kind":"second","data":{"x":2}}}'
+
+        def first(x: int) -> str:  # pragma: no cover
+            return f'first:{x}'
+
+        def second(x: int) -> str:
+            return f'second:{x}'
+
+        @dataclass
+        class RecoveredCallCap(AbstractCapability[object]):
+            async def wrap_output_validate(
+                self,
+                ctx: RunContext[object],
+                *,
+                output_context: OutputContext,
+                output: RawOutput,
+                handler: WrapOutputValidateHandler,
+            ) -> object:
+                result = await handler(output)
+                await handler(second_json)
+                await handler('not json')
+                return result
+
+            async def on_output_validate_error(
+                self,
+                ctx: RunContext[object],
+                *,
+                output_context: OutputContext,
+                output: RawOutput,
+                error: ValidationError | ModelRetry,
+            ) -> object:
+                return 3
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(content=first_json)])
+
+        agent = Agent(
+            FunctionModel(model_fn), output_type=PromptedOutput([first, second]), capabilities=[RecoveredCallCap()]
+        )
+        result = await agent.run('hello')
+        assert result.output == 'second:1'
 
 
 class TestAfterOutputProcess:
