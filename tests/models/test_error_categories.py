@@ -3763,7 +3763,7 @@ async def test_google_credential_refresh_error_on_interactions_continuation(allo
 
 @pytest.mark.parametrize('wrapped', [False, True], ids=['google-auth', 'continuation'])
 async def test_google_interactions_stream_leaves_callers_google_auth_error(allow_model_requests: None, wrapped: bool):
-    """A google-auth error raised by the caller's own code while it reads a model stream is not the model's.
+    """A google-auth error, bare or wrapped by `google.genai`, that the caller raises inside `request_stream` is theirs.
 
     Not a VCR test: the error is raised by the test, not by a provider.
     """
