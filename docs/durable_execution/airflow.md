@@ -18,7 +18,7 @@ This is useful for long-running agents and for runs where a repeated model reque
 
 ## Durable Agent
 
-You make an agent durable by running it through Airflow's `AgentOperator` (or the `@task.agent` decorator) with `durable=True`. Install the provider alongside Airflow:
+You make an agent durable by running it through Airflow's `AgentOperator` (or the `@task.agent` decorator). On Airflow 3.3 and above with `apache-airflow-providers-common-ai` 1.3.0 or newer, durable execution is on by default for any of these tasks that can retry, except in the [cases where it cannot apply](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/durable_execution.html#durable-not-journaled). `durable=True` turns it on for every Airflow version, even with no retries, and `durable=False` turns it off. Install the provider alongside Airflow:
 
 ```bash
 uv add "apache-airflow-providers-common-ai"
@@ -88,7 +88,9 @@ def durable_agent_decorator():
 durable_agent_decorator()
 ```
 
-The agent's retries are Airflow task retries: configure them with the task's `retries` and `retry_delay`. On each retry the cached steps are replayed and the run continues from the first operation that has not completed. For the full reference, see the Airflow [`AgentOperator` durable execution docs](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/operators/agent.html#durable-execution).
+The agent's retries are Airflow task retries: configure them with the task's `retries` and `retry_delay`. On each retry the cached steps are replayed and the run continues from the first operation that has not completed. For the full reference, see the Airflow [durable execution docs](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/durable_execution.html).
+
+To make a Pydantic AI agent you build yourself in a plain `@task` durable, attach Airflow's [`AirflowDurability`](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/durable_execution.html) capability to it. It's the capability `AgentOperator` and `@task.agent` attach for you.
 
 ## Tools and side effects
 
@@ -96,15 +98,11 @@ Durable execution caches the result of each Pydantic AI tool call, including too
 
 ## Human-in-the-loop
 
-Airflow's `AgentOperator` has a separate human-in-the-loop review mode (`enable_hitl_review=True`) that pauses an agent run for human approval, rejection, or change requests through Airflow's HITL UI.
-
-!!! warning
-
-    `durable=True` and `enable_hitl_review=True` cannot be combined today. A durable run replays deterministically from its cache and does not pause for human input; a human-in-the-loop run is interactive and is not yet captured by the step cache. Choose one per task.
+Airflow's `AgentOperator` has a human-in-the-loop review mode (`enable_hitl_review=True`) that pauses an agent run for human approval, rejection, or change requests through Airflow's HITL UI. With `apache-airflow-providers-common-ai` 1.2.0 or newer, it works with durable execution, as do tools that need approval. See Airflow's [tool approval and HITL review](https://airflow.apache.org/docs/apache-airflow-providers-common-ai/stable/durable_execution.html#durable-approvals) docs for how a retry handles answers already given.
 
 ## Streaming
 
-Streaming is not yet supported under `durable=True`. The durable model wrapper records complete model requests, not streamed events. Run streaming agents as non-durable tasks.
+With `apache-airflow-providers-common-ai` 1.0.0 or newer, streamed model requests are recorded and replayed like other model requests.
 
 ## Requirements and Constraints
 
@@ -114,7 +112,5 @@ When running a Pydantic AI agent as a durable Airflow task:
 * Define the agent with a concrete model, for example via a connection that resolves to `Agent('{{ openai:small }}', ...)`. The model must be set when `durable=True`.
 * On Airflow 3.3 and above with `apache-airflow-providers-common-ai` 0.7.0 or newer, no cache storage configuration is needed, since the step cache uses the task state store. Otherwise (older Airflow, or an older provider), set `[common.ai] durable_cache_path` to an object-storage location the workers can read and write.
 * On a retry, a cached model request or tool call is replayed when its stored fingerprint matches the current request, and re-runs live when it diverges. Requests that can't be serialized to a fingerprint fall back to unverified positional replay, so keep runs deterministic across retries.
-* `durable=True` and `enable_hitl_review=True` are mutually exclusive.
-* Streaming is not supported under `durable=True`.
 * [Batched model requests](../batch.md#durable-execution) aren't cached, so a retry submits a request that was waiting on its batch again, in a new batch that's billed too.
 * The step cache is scoped to a single task instance and is deleted when the task succeeds. On Airflow 3.3 and above it lives in the task state store, and entries left by a run that ultimately fails are removed when the DAG run is deleted.
