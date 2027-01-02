@@ -771,8 +771,8 @@ class PreCancelledRunWorkflow:
         try:
             await _pre_cancelled_agents[agent].run('hi', cancellation_token=token, deps=started)
         except RunCancelled:
-            return started
-        return ['not cancelled']
+            started.append('RunCancelled')
+        return started
 
 
 @pytest.mark.parametrize('agent', ['plain', 'wrapper'])
@@ -792,7 +792,7 @@ async def test_temporal_pre_cancelled_token_still_starts_run_hooks(client: Clien
             task_queue=TASK_QUEUE,
         )
 
-    assert result == ['before_run']
+    assert result == ['before_run', 'RunCancelled']
 
 
 def _signal_cancellation_worker(client: Client) -> Worker:

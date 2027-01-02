@@ -5961,13 +5961,14 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
         keeps its hooks: landing the cancel earlier would change which operations the engine records.
         `in_durable_context` only covers the agent's own durability capability, so two more checks are needed here.
         """
+        if self.cancellation_token is None or not self.cancellation_token.cancelled:
+            return
+        # Imported only here, so a run that isn't cancelled doesn't load the module.
         from ..durable_exec._patches import default_sleep_records_timer
 
         if (
-            self.cancellation_token is not None
-            and self.cancellation_token.cancelled
             # A durability capability passed to the run reports its container here.
-            and durable_container_spec([self.run_capability]) is None
+            durable_container_spec([self.run_capability]) is None
             # True in any Temporal workflow, including under a plain `Agent` or a `TemporalAgent`, which have no
             # durability capability: the name is about timers, but what it asks is whether this is workflow code.
             and not default_sleep_records_timer()

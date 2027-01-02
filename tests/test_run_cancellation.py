@@ -514,7 +514,7 @@ class _RunHookRecorder(AbstractCapability[object]):
         self.events.append('after_run')
         return result
 
-    async def on_run_error(self, ctx: RunContext[object], *, error: BaseException) -> AgentRunResult[Any]:
+    async def on_run_error(self, ctx: object, *, error: BaseException) -> AgentRunResult[Any]:  # pragma: no cover
         self.events.append('on_run_error')
         raise error
 
@@ -588,19 +588,21 @@ class _InContainer(AbstractCapability[object]):
 
 
 async def test_pre_cancelled_token_keeps_run_hooks_in_a_reported_durable_container():
-    """With `DBOSDurability` passed to the run, `in_durable_context` is false in a workflow that records the run hooks.
+    """A capability passed to the run that reports a durable container keeps the run hooks.
+
+    `DBOSDurability` passed this way reports its workflow while `ctx.in_durable_context` stays false there.
 
     Skipping them there would drop the operations they record, so replay would diverge.
 
     Not a VCR test: the run is cancelled before any model request.
     """
     recorder = _RunHookRecorder()
-    agent = Agent(TestModel(), capabilities=[recorder, _InContainer()])
+    agent = Agent(TestModel(), capabilities=[recorder])
     token = CancellationToken()
     token.cancel()
 
     with pytest.raises(RunCancelled):
-        await agent.run('hello', cancellation_token=token)
+        await agent.run('hello', cancellation_token=token, capabilities=[_InContainer()])
     assert recorder.events == ['wrap_run:enter', 'before_run:enter', 'wrap_run:exit']
 
 
