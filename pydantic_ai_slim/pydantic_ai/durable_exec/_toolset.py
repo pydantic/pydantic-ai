@@ -30,7 +30,7 @@ from pydantic_core import PydanticCustomError, PydanticSerializationError, to_js
 from pydantic_ai import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
 from pydantic_ai._agent_graph import build_validation_context
 from pydantic_ai._cancel import RunCancellation
-from pydantic_ai._capability_state import CapabilityState, CapabilityStateValues, StateCopies, StateT
+from pydantic_ai._capability_state import CapabilityState, CapabilityStateValues, MergedState, StateCopies, StateT
 from pydantic_ai._compaction_requests import CompactionRequests, RequestedCompaction
 from pydantic_ai._enqueue import (
     EnqueueGuard,
@@ -795,6 +795,14 @@ async def record_tool_call_result(coro: Awaitable[Any]) -> CallToolResult:
     with carrying_unit_side_effects() as effects:
         result = await wrap_tool_call_result(coro)
     return replace(result, side_effects=effects) if effects else result
+
+
+def with_merged_state(result: CallToolResult, merged: MergedState) -> CallToolResult:
+    """`result`, carrying what the tool call wrote back to the run's state (see `UnitSideEffects.merged_state`)."""
+    if not merged:
+        return result
+    effects = result.side_effects or UnitSideEffects()
+    return replace(result, side_effects=replace(effects, merged_state=merged))
 
 
 def has_usage(usage: RunUsage) -> bool:

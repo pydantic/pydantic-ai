@@ -9,26 +9,36 @@ adds what only DBOS has.
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess
+import sys
+import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from contextvars import Context
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import anyio
 import pytest
 from inline_snapshot import snapshot
 
-from pydantic_ai import Agent, RunContext, Tool, ToolOutput
+from pydantic_ai import Agent, AgentRunResult, RunContext, Tool, ToolOutput
+from pydantic_ai._capability_state import CapabilityStateValues, MergedState
 from pydantic_ai.capabilities import (
     AbstractCapability,
     Capability,
+    CapabilityState,
+    CombinedCapability,
     Hooks,
     SetToolMetadata,
     Toolset,
     ValidatedToolArgs,
+    WrapperCapability,
     WrapToolExecuteHandler,
 )
+from pydantic_ai.durable_exec._toolset import CallToolResult
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import (
     CapabilitySource,
@@ -42,8 +52,10 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness import BackgroundTools
 
 from .._timeouts import READINESS_WAIT_TIMEOUT
@@ -60,6 +72,8 @@ try:
         _durability as dbos_durability,  # pyright: ignore[reportPrivateUsage]
     )
     from tests.dbos_utils import launch_dbos
+
+    from . import copy_state_scenarios as copy_state
 except ImportError:  # pragma: lax no cover
     pytest.skip('DBOS is not installed', allow_module_level=True)
 
@@ -1008,3 +1022,467 @@ async def test_dbos_workflow_recorded_before_the_token_patch_replays_without_the
     handle = await DBOS.fork_workflow_async(workflow_id, len(steps))
     assert await handle.get_result() == output
     assert named_provider.log == ['create:env-1']
+
+
+# --- Capability state that parallel calls changed -----------------------------------------------
+
+
+async def _recovered_copy_state(
+    kind: copy_state.Kind, prompt: str, crash_at: copy_state.Point
+) -> tuple[tuple[list[str], list[str]], list[str]]:
+    """The states the model request after the tool calls sees once the workflow that crashed recovers.
+
+    A run that ends with its tool calls has no such request: what `after_run` saw is in `copy_state.ended`.
+    """
+    copy_state.ended.clear()
+    copy_state.seen.clear()
+    copy_state.prompts.clear()
+    copy_state.finished.clear()
+    copy_state.crashes.at = crash_at
+    workflow_id = f'copy-state-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await copy_state.copy_state_workflow(kind, prompt)
+    copy_state.ended.clear()
+    copy_state.seen.clear()
+    copy_state.finished.clear()
+    # A restarted process recovers every pending workflow, the calls' own included: resuming the run's alone would
+    # leave it waiting for a call's workflow that nothing runs.
+    for unit in await DBOS.list_workflows_async(workflow_id_prefix=f'{workflow_id}-unit-'):
+        if unit.status == 'PENDING':
+            await DBOS.resume_workflow_async(unit.workflow_id)
+    handle: WorkflowHandleAsync[list[str]] = await DBOS.resume_workflow_async(workflow_id)
+    read_alone = await handle.get_result()
+    return copy_state.seen[-1] if copy_state.seen else ([], []), read_alone
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+@pytest.mark.parametrize(
+    'prompt,expected',
+    [
+        pytest.param('same a', (['a', 'b'], list[str]()), id='same-state'),
+        pytest.param('same b', (['b', 'a'], list[str]()), id='same-state-other-order'),
+        pytest.param('different a', (['a'], ['b']), id='different-states'),
+        pytest.param('nested a', (['a', 'inner', 'b'], list[str]()), id='nested-call'),
+        pytest.param('nested b', (['b', 'a', 'inner'], list[str]()), id='nested-call-second'),
+    ],
+)
+async def test_dbos_recovery_keeps_what_parallel_calls_changed(
+    dbos: DBOS, kind: copy_state.Kind, prompt: str, expected: tuple[list[str], list[str]]
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, prompt, 'model')
+    assert state == expected
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_orders_writes_stamped_with_the_same_time(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, kind: copy_state.Kind
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    The clock doesn't tick between the two calls' writes, and the recorded result of the later write arrives first.
+    """
+
+    def hold_latest_first(values: CapabilityStateValues, merged: MergedState) -> None:
+        values._held_merges.insert(0, merged)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(time, 'time_ns', lambda: 1)
+    monkeypatch.setattr(CapabilityStateValues, 'hold_merges', hold_latest_first)
+
+    state, _ = await _recovered_copy_state(kind, 'same a', 'model')
+    assert state == (['a', 'b'], [])
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_of_writes_after_one_that_was_not_recorded(dbos: DBOS, kind: copy_state.Kind) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    The order comes from the writes' stamps, not from each write's base: an unrecorded write leaves a gap in the bases.
+    """
+    state, _ = await _recovered_copy_state(kind, 'revisit a', 'model')
+    assert state == (['x'], [])
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_a_call_that_runs_alone_reads_what_recovered_calls_changed(
+    dbos: DBOS, kind: copy_state.Kind
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, read_alone = await _recovered_copy_state(kind, 'alone a', 'model')
+    assert state == (['a', 'b'], [])
+    assert read_alone == ["['a', 'b']"]
+
+
+async def _live_and_recovered_copy_state(
+    kind: copy_state.Kind, prompt: str
+) -> tuple[tuple[list[str], list[str]], tuple[list[str], list[str]]]:
+    """The states after the tool calls in a run without a crash, and in one that crashes and recovers."""
+    copy_state.seen.clear()
+    copy_state.finished.clear()
+    await copy_state.copy_state_workflow(kind, prompt)
+    live = copy_state.seen[-1]
+    recovered, _ = await _recovered_copy_state(kind, prompt, 'model')
+    return live, recovered
+
+
+async def test_dbos_recovery_of_parallel_step_tools_without_a_workspace(dbos: DBOS) -> None:
+    """Not a VCR test: needs the DBOS database. The change isn't there when the recorded result is reused."""
+    live, recovered = await _live_and_recovered_copy_state('step-without-workspace', 'different a')
+    assert (live, recovered) == ((['a'], ['b']), ([], []))
+
+
+async def test_dbos_recovery_of_a_lone_step_tool(dbos: DBOS) -> None:
+    """Not a VCR test: needs the DBOS database. The change isn't there when the recorded result is reused."""
+    live, recovered = await _live_and_recovered_copy_state('step', 'lone a')
+    assert (live, recovered) == ((['a'], []), ([], []))
+
+
+async def test_dbos_recovery_of_a_change_before_tool_execute(dbos: DBOS) -> None:
+    """Not a VCR test: needs the DBOS database. The change isn't there when the recorded result is reused."""
+    live, recovered = await _live_and_recovered_copy_state('plain', 'before-hook a')
+    assert (live, recovered) == ((['a'], ['b']), ([], []))
+
+
+async def test_dbos_recovery_of_a_change_after_tool_execute(dbos: DBOS) -> None:
+    """Not a VCR test: needs the DBOS database. The change isn't there when the recorded result is reused."""
+    live, recovered = await _live_and_recovered_copy_state('plain', 'after-hook a')
+    assert (live, recovered) == ((['a'], ['b']), ([], []))
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+@pytest.mark.parametrize(
+    'prompt,expected',
+    [
+        # The finished call's change to the state the other one changes again isn't there, and nothing raises.
+        pytest.param('same a', (['b'], list[str]()), id='same-state'),
+        pytest.param('different a', (['a'], ['b']), id='different-states'),
+    ],
+)
+async def test_dbos_recovery_of_a_crash_while_a_parallel_call_runs(
+    dbos: DBOS, kind: copy_state.Kind, prompt: str, expected: tuple[list[str], list[str]]
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, prompt, 'b')
+    assert state == expected
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+@pytest.mark.parametrize(
+    'prompt,expected',
+    [
+        # The retried call's change isn't there, nor is one the other call made on top of it.
+        pytest.param('retry a', (list[str](), list[str]()), id='retried-call-first'),
+        pytest.param('retry b', (['b'], list[str]()), id='retried-call-second'),
+    ],
+)
+async def test_dbos_recovery_of_a_parallel_call_that_raised_model_retry(
+    dbos: DBOS, kind: copy_state.Kind, prompt: str, expected: tuple[list[str], list[str]]
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, prompt, 'model')
+    assert state == expected
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_keeps_what_a_call_changed_before_after_tool_execute_raised_model_retry(
+    dbos: DBOS, kind: copy_state.Kind
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, 'after a', 'model')
+    assert state == (['a', 'b'], [])
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_keeps_what_a_parallel_call_changed_and_enqueued(dbos: DBOS, kind: copy_state.Kind) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    state, _ = await _recovered_copy_state(kind, 'enqueue a', 'model')
+    assert state == (['a', 'b'], [])
+    assert copy_state.prompts[-1] == ['enqueue a', 'note a']
+
+
+async def test_dbos_recovery_of_a_result_recorded_without_the_state_writes(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+
+    def record_without_field(result: CallToolResult, merged: MergedState) -> CallToolResult:
+        # DBOS pickles the instance's `__dict__`, so this records what a version without the field does.
+        assert result.side_effects is not None
+        del result.side_effects.__dict__['merged_state']
+        return result
+
+    monkeypatch.setattr(dbos_durability, 'with_merged_state', record_without_field)
+    crashes: list[bool] = [True]
+    seen: list[list[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(
+            [str(part.content) for message in messages for part in message.parts if isinstance(part, UserPromptPart)]
+        )
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('note', {'text': text}, text) for text in ('a', 'b')])
+        if crashes.pop() if crashes else False:
+            raise copy_state.ProcessCrash
+        return ModelResponse(parts=[TextPart('done')])
+
+    async def note(ctx: RunContext[None], text: str) -> str:
+        ctx.enqueue(f'note {text}')
+        return text
+
+    agent = Agent(
+        FunctionModel(model),
+        name='dbos_recorded_without_state_writes',
+        deps_type=type(None),
+        tools=[note],
+        capabilities=[
+            InMemoryProvider('without_field', in_unit=lambda: DBOS.step_id is not None).capability(),
+            DBOSDurability[None](),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def recorded_without_state_writes() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = f'without-field-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await recorded_without_state_writes()
+    seen.clear()
+    handle: WorkflowHandleAsync[str] = await DBOS.resume_workflow_async(workflow_id)
+
+    assert await handle.get_result() == 'done'
+    assert sorted(seen[-1]) == ['go', 'note a', 'note b']
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step', 'exhaustive'])
+async def test_dbos_after_run_reads_what_recovered_calls_changed(dbos: DBOS, kind: copy_state.Kind) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    await _recovered_copy_state(kind, 'end a', 'end')
+    assert copy_state.ended == [['a', 'b']]
+
+
+@pytest.mark.parametrize('kind', ['plain', 'step'])
+async def test_dbos_recovery_leaves_the_state_of_a_call_that_is_running_alone(
+    dbos: DBOS, kind: copy_state.Kind
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    A tool that runs alone, called by the parallel call that runs again, reads that call's own state.
+    """
+    copy_state.nested_reads.clear()
+    state, _ = await _recovered_copy_state(kind, 'held a', 'b')
+    assert copy_state.nested_reads == [[]]
+    assert state == (['a'], [])
+
+
+def _register(case: copy_state.ToolsOnly, capability: copy_state.Notes) -> list[AbstractCapability[None]]:
+    if case == 'wrapped':
+        return [WrapperCapability(capability)]
+    if case == 'wrapper-around-group':
+        return [WrapperCapability(WrapperCapability(CombinedCapability([capability, Hooks[None]()])))]
+    if case == 'wrapper-inside-group':
+        return [WrapperCapability(CombinedCapability([WrapperCapability(capability), Hooks[None]()]))]
+    if case == 'key-shared':
+        return [capability, copy_state.Notes()]
+    if case == 'unregistered-twin':
+        return [copy_state.Notes(id=capability.id)]
+    return []
+
+
+@pytest.mark.parametrize(
+    'case,expected',
+    [
+        pytest.param('wrapped', ['a'], id='wrapped'),
+        pytest.param('wrapper-around-group', ['a'], id='wrapper-around-group'),
+        pytest.param('wrapper-inside-group', ['a'], id='wrapper-inside-group'),
+        pytest.param('not-registered', list[str](), id='not-registered'),
+        pytest.param('key-shared', list[str](), id='key-shared'),
+        pytest.param('unregistered-twin', list[str](), id='unregistered-twin'),
+    ],
+)
+async def test_dbos_recovery_of_state_only_the_tools_read(
+    dbos: DBOS, case: copy_state.ToolsOnly, expected: list[str]
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    Nothing but the skipped tools reads the capability before the recovery restores what they changed. It is inside
+    wrappers, not registered, or shares its state's key with another capability of the run. With an unregistered
+    twin, the tools change a capability that isn't registered, and `after_run` reads a registered one with its `id`.
+    """
+    capability = copy_state.Notes(id=None if case == 'key-shared' else 'wrapped')
+    registered = _register(case, capability)
+    read = capability
+    if case == 'unregistered-twin':
+        assert isinstance(registered[0], copy_state.Notes)
+        read = registered[0]
+    crashes: list[bool] = [True]
+    ended: list[list[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('change', {'text': text}, text) for text in ('a', 'b')])
+        if crashes.pop() if crashes else False:
+            raise copy_state.ProcessCrash
+        return ModelResponse(parts=[TextPart('done')])
+
+    def change(ctx: RunContext[None], text: str) -> str:
+        # Only one of the calls writes: two writing at once would conflict.
+        notes = capability.notes(ctx)
+        if text == 'a':
+            notes.append(text)
+        return text
+
+    async def after_run(ctx: RunContext[None], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
+        ended.append(list(read.notes(ctx)))
+        return result
+
+    agent = Agent(
+        FunctionModel(model),
+        name=f'dbos_tools_only_state_{case}',
+        deps_type=type(None),
+        tools=[change],
+        capabilities=[
+            InMemoryProvider('tools_only', in_unit=lambda: DBOS.step_id is not None).capability(),
+            Hooks(after_run=after_run),
+            DBOSDurability[None](),
+            *registered,
+        ],
+    )
+
+    @DBOS.workflow(name=f'tools_only_state_{case}')
+    async def tools_only_state() -> str:
+        return (await agent.run('go')).output
+
+    workflow_id = f'tools-only-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await tools_only_state()
+    handle: WorkflowHandleAsync[str] = await DBOS.resume_workflow_async(workflow_id)
+
+    assert await handle.get_result() == 'done'
+    assert ended == [expected]
+
+
+@dataclass
+class ActivationNotes(AbstractCapability[None]):
+    notes = CapabilityState(list[str], tool_access='copy', scope='activation')
+
+
+async def test_dbos_after_run_after_a_recovery_reads_no_activation_state(dbos: DBOS) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    Activation-scoped state is gone by `after_run`, so a recovery doesn't bring back what the tool calls changed.
+    """
+    crashes: list[bool] = [True]
+    ended: list[list[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls = [ToolCallPart('change', {'text': text}, text) for text in ('a', 'b')]
+        return ModelResponse(parts=[*calls, ToolCallPart('final_result', {'response': 1}, 'output')])
+
+    def change(ctx: RunContext[None], text: str) -> str:
+        capability = ctx.capabilities['notes']
+        assert isinstance(capability, ActivationNotes)
+        # Only one of the calls writes: two writing at once would conflict.
+        notes = capability.notes(ctx)
+        if text == 'a':
+            notes.append(text)
+        return text
+
+    async def after_run(ctx: RunContext[None], *, result: AgentRunResult[object]) -> AgentRunResult[object]:
+        capability = ctx.capabilities['notes']
+        assert isinstance(capability, ActivationNotes)
+        ended.append(list(capability.notes(ctx)))
+        if crashes.pop() if crashes else False:
+            raise copy_state.ProcessCrash
+        return result
+
+    agent = Agent(
+        FunctionModel(model),
+        name='dbos_activation_state_at_end',
+        deps_type=type(None),
+        output_type=ToolOutput(int),
+        tools=[change],
+        capabilities=[
+            InMemoryProvider('activation_end', in_unit=lambda: DBOS.step_id is not None).capability(),
+            ActivationNotes(id='notes'),
+            Hooks(after_run=after_run),
+            DBOSDurability[None](),
+        ],
+    )
+
+    @DBOS.workflow()
+    async def activation_state_at_end() -> int:
+        return (await agent.run('go')).output
+
+    workflow_id = f'activation-end-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await activation_state_at_end()
+    ended.clear()
+    handle: WorkflowHandleAsync[int] = await DBOS.resume_workflow_async(workflow_id)
+
+    assert await handle.get_result() == 1
+    assert ended == [[]]
+
+
+@pytest.mark.parametrize(
+    'error',
+    [pytest.param(ValueError('output failed'), id='error'), pytest.param(asyncio.CancelledError(), id='cancelled')],
+)
+async def test_dbos_recovered_run_that_fails_at_its_end_keeps_its_own_error(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database."""
+    monkeypatch.setattr(copy_state.crashes, 'output_error', None)
+    copy_state.finished.clear()
+    copy_state.crashes.at = 'output'
+    workflow_id = f'copy-state-{uuid.uuid4()}'
+    with SetWorkflowID(workflow_id), pytest.raises(copy_state.ProcessCrash):
+        await copy_state.copy_state_error_workflow('end a')
+
+    copy_state.crashes.output_error = error
+    handle: WorkflowHandleAsync[str] = await DBOS.resume_workflow_async(workflow_id)
+    assert await handle.get_result() == repr(error)
+
+
+async def test_dbos_sequential_tool_runs_through_a_hand_built_tool_manager() -> None:
+    """A `ToolManager` built outside a run has no capability state, and runs a tool that runs alone all the same.
+
+    Not a VCR test: no model is requested.
+    """
+
+    def alone() -> str:
+        return 'ran'
+
+    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
+    manager = ToolManager(FunctionToolset([Tool(alone, sequential=True)]), root_capability=DBOSDurability[None]())
+    manager = await manager.for_run_step(ctx)
+
+    assert await manager.handle_call(ToolCallPart('alone', {})) == 'ran'
+
+
+def _run_copy_state_process(directory: Path, phase: str) -> subprocess.CompletedProcess[str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith('COVERAGE_')}
+    return subprocess.run(
+        [sys.executable, '-m', 'tests.durable_exec.copy_state_scenarios', str(directory), phase],
+        cwd=Path(__file__).parents[2],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=READINESS_WAIT_TIMEOUT,
+    )
+
+
+@pytest.mark.subprocess(
+    reason="a second crash happens in a resumed workflow, which an in-process test can't await reliably"
+)
+@pytest.mark.slow(reason='two kills and a recovery need three processes')
+def test_dbos_second_recovery_of_a_killed_process_keeps_the_later_change(tmp_path: Path) -> None:
+    """Not a VCR test: what a recovery restores is only observable against the DBOS system database.
+
+    The process is killed while the second call runs, and again at the model request after the recovery.
+    """
+    for phase in ('first', 'recover-and-kill'):
+        killed = _run_copy_state_process(tmp_path, phase)
+        assert killed.returncode == 9, killed.stderr
+    recovered = _run_copy_state_process(tmp_path, 'recover')
+    assert "SEEN ['b']" in recovered.stdout, recovered.stderr

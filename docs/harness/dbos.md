@@ -176,6 +176,8 @@ Function tools and event stream handlers registered on the agent directly or thr
 * Skip the decorator if durability isn't needed, so you avoid the extra DB checkpoint write.
 * If the function needs to enqueue tasks or invoke other DBOS workflows, run it inside the agent's main workflow (not as a step).
 
+With `DBOSDurability`, when a recovery reuses the recorded result of a tool that is itself a `@DBOS.step`, the tool's change to `tool_access='copy'` [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] is there only if it ran in parallel with other calls in a run with a workspace. When a recovery reuses the result of such a parallel call, a change made in `before_tool_execute` or `after_tool_execute` around it isn't there.
+
 A function tool running in the workflow can load an [on-demand capability](../capabilities/on-demand.md) with [`ctx.load_capability()`][pydantic_ai.tools.RunContext.load_capability], but a tool running as a step can't; see [Loading a capability from code](../capabilities/on-demand.md#loading-from-code-durable).
 
 [`ModelFallback`][pydantic_ai.capabilities.ModelFallback] falls back from a streamed response its response handlers reject. Workflows started before it did so keep accepting such a response, with the warning it gave then, so that they recover with the steps they recorded: a run [patches](https://docs.dbos.dev/python/tutorials/upgrading-workflows) its workflow when the handlers reject a streamed response, and a workflow without the patch marker accepts it.

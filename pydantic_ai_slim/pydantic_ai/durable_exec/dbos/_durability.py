@@ -35,7 +35,12 @@ from pydantic_ai._utils import now_utc, replace_no_init
 from pydantic_ai.agent import EventStreamHandler, ParallelExecutionMode
 from pydantic_ai.agent.abstract import AbstractAgent
 from pydantic_ai.capabilities import SetToolMetadata
-from pydantic_ai.capabilities.abstract import AbstractCapability, WrapRunHandler
+from pydantic_ai.capabilities.abstract import (
+    AbstractCapability,
+    ValidatedToolArgs,
+    WrapRunHandler,
+    WrapToolExecuteHandler,
+)
 from pydantic_ai.durable_exec._base import (
     REJECTED_EVENT_DISPATCH_PATCH,
     RUN_STREAM_DEFERRED_HANDLERS_PATCH,
@@ -57,10 +62,12 @@ from pydantic_ai.durable_exec._toolset import (
     is_tool_return,
     record_child_workflow_usage,
     record_tool_call_result,
+    tool_call_side_effects,
+    with_merged_state,
 )
 from pydantic_ai.durable_exec._workspace import DurableWorkspace
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent
+from pydantic_ai.messages import AgentStreamEvent, ModelResponseRejectedEvent, ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.run import AgentRunResult
 from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, matches_tool_selector
@@ -691,12 +698,20 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         self, ctx: RunContext[AgentDepsT], run: UnitRunner, body: Callable[[], Awaitable[Any]]
     ) -> Any:
         ran: list[bool] = []
+        run_state = ctx._run_state  # pyright: ignore[reportPrivateUsage]
+        assert run_state is not None, 'tool calls are only dispatched from a run'
+        root_capability = ctx.root_capability
+        assert root_capability is not None
 
         async def record() -> CallToolResult:
             ran.append(True)
             # `ctx` is the call's own, which the tool receives, so guarding it records what the tool enqueues.
-            with guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'):
-                return await record_tool_call_result(body())
+            with (
+                guarding_run_context(ctx, unit_noun='tool call workflow', container_noun='workflow'),
+                run_state.logging_merges(root_capability) as merged,
+            ):
+                result = await record_tool_call_result(body())
+            return with_merged_state(result, merged)
 
         # The unit's workflow records the tool call's result, with what it enqueued and emitted, so a replay of the
         # unit re-applies them as a step's would.
@@ -707,8 +722,35 @@ class DBOSDurability(BaseDurabilityCapability[AgentDepsT]):
         if not ran and is_tool_return(payload):
             # The body counts a successful call as it returns; a replay skipped it.
             record_tool_call(ctx.usage)
+        if not ran and (effects := tool_call_side_effects(payload)) is not None and effects.merged_state:
+            # The body writes its state back to the run as it finishes; a replay skipped it.
+            run_state.hold_merges(effects.merged_state)
         # Queued and emitted as the tool's own call would have, not as this capability.
         return await self._recorded_tool_result(payload, replace(ctx, _capability=None), run_here=run_here)
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        # A call that runs alone runs after the calls before it, so it reads what they changed.
+        if tool_def.sequential:
+            self._apply_held_merges(ctx)
+        return await super().wrap_tool_execute(ctx, call=call, tool_def=tool_def, args=args, handler=handler)
+
+    async def after_run(self, ctx: RunContext[AgentDepsT], *, result: AgentRunResult[Any]) -> AgentRunResult[Any]:
+        # The run can end on the step whose parallel calls made them, such as with an output tool.
+        self._apply_held_merges(ctx, run_ended=True)
+        return result
+
+    def _apply_held_merges(self, ctx: RunContext[AgentDepsT], *, run_ended: bool = False) -> None:
+        if (run_state := ctx._run_state) is not None:  # pyright: ignore[reportPrivateUsage]
+            assert ctx.root_capability is not None
+            run_state.apply_held_merges(ctx.root_capability, run_ended=run_ended)
 
     async def wrap_run(
         self,

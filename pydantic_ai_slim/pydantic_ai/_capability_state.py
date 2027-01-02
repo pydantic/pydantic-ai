@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import time
 import warnings
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
@@ -23,7 +25,7 @@ from typing import (
 )
 
 from pydantic import PydanticSchemaGenerationError, PydanticUndefinedAnnotation, TypeAdapter, ValidationError
-from typing_extensions import TypeVar
+from typing_extensions import TypedDict, TypeVar
 
 from ._utils import is_classvar_annotation, is_list, is_str_dict, own_annotations
 from ._warnings import PydanticAIDeprecationWarning
@@ -68,7 +70,11 @@ as a tool, gets:
   [`CallDeferred`][pydantic_ai.exceptions.CallDeferred], [`ApprovalRequired`][pydantic_ai.exceptions.ApprovalRequired],
   a cancellation or a validation error. A call that raises any other exception drops what it changed. Under durable
   execution the copy crosses into the durable unit and the change comes back in the unit's recorded result, so a
-  replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule.
+  replay or recovery writes back the same change; a unit that fails has no result to carry one, hence the rule. With
+  `DBOSDurability`, when a recovery reuses the recorded result of a tool that is itself a `@DBOS.step`, the tool's
+  change is there only if it ran in parallel with other calls in a run with a workspace. When a recovery reuses the
+  result of such a parallel call, a change made in `before_tool_execute` or `after_tool_execute` around it isn't
+  there.
   Code the call starts that outlives it, such as a task the tool doesn't await, raises a
   [`UserError`][pydantic_ai.exceptions.UserError] if it reads the state after the call has written its change back.
   The value must be serializable by Pydantic. Two capabilities of the same class that both hold such state need
@@ -452,6 +458,42 @@ class _ToolCallScope:
 _TOOL_CALL_SCOPE: ContextVar[_ToolCallScope | None] = ContextVar('pydantic_ai.capability_state_scope', default=None)
 
 
+class _MergedWrite(TypedDict):
+    """One write back to a run's value. A plain `dict` at runtime."""
+
+    time_ns: int
+    """When the call wrote."""
+    order: int
+    """The write's place among the writes of its process."""
+    base: object
+    """The serialized value the call started from."""
+    value: object
+    """The serialized value the call wrote."""
+
+
+MergedState: TypeAlias = dict[str, _MergedWrite]
+"""What a tool call wrote back to the run's values, by state key.
+
+Built-in types only, so a recording that holds it loads in a version that doesn't read it.
+"""
+
+
+_MERGE_ORDER = itertools.count()
+"""Orders the writes of one process that the clock stamps with the same time."""
+
+
+@dataclass
+class _MergeLog:
+    """What `CapabilityStateValues.logging_merges` is collecting."""
+
+    store: CapabilityStateValues
+    merged: MergedState
+    root_capability: AbstractCapability[Any]
+
+
+_MERGE_LOG: ContextVar[_MergeLog | None] = ContextVar('pydantic_ai.capability_state_merge_log', default=None)
+
+
 _FOR_RUN_STORE: ContextVar[CapabilityStateValues | None] = ContextVar(
     'pydantic_ai.capability_state_for_run', default=None
 )
@@ -506,6 +548,18 @@ def outside_tool_call_scope() -> Generator[None]:
         _TOOL_CALL_SCOPE.set(previous)
 
 
+def _with_wrapped(leaves: list[AbstractCapability[Any]]) -> list[AbstractCapability[Any]]:
+    """`leaves`, and what the wrappers among them wrap: a wrapper stands in the run's tree for the leaf it wraps."""
+    from .capabilities.wrapper import WrapperCapability
+
+    found = list(leaves)
+    for leaf in leaves:
+        while isinstance(leaf, WrapperCapability):
+            leaf = leaf.wrapped
+            found.append(leaf)
+    return found
+
+
 class CapabilityStateValues:
     """One run's [`CapabilityState`][pydantic_ai.capabilities.CapabilityState] values, by capability.
 
@@ -527,6 +581,8 @@ class CapabilityStateValues:
         self._successors: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
         # Each `for_run` copy, with the instance it was made from, which names its `tool_access='copy'` values.
         self._namers: dict[int, tuple[AbstractCapability[Any], AbstractCapability[Any]]] = {}
+        # What calls that didn't run again had written back, held until `apply_held_merges`.
+        self._held_merges: list[MergedState] = []
         self._closed = False
 
     def get(self, capability: AbstractCapability[Any], state: CapabilityState[StateT]) -> StateT:
@@ -570,6 +626,66 @@ class CapabilityStateValues:
         for key, write in writes.items():
             capability, state = self._resolve(root_capability, key)
             self._merge(capability, state, write.base, state._load(write.value))  # pyright: ignore[reportPrivateUsage]
+
+    @contextmanager
+    def logging_merges(self, root_capability: AbstractCapability[Any]) -> Generator[MergedState]:
+        """Collect what tool calls inside this block write back to the run's values, for `hold_merges`.
+
+        For a tool call whose recorded result a durable engine returns on recovery without running it again, while the
+        run that gets it starts from values the call never changed. A write is collected only when its key resolves,
+        among `root_capability`'s capabilities, to the capability the call changed, which is the one a replay writes to.
+        """
+        merged: MergedState = {}
+        previous = _MERGE_LOG.get()
+        _MERGE_LOG.set(_MergeLog(self, merged, root_capability))
+        try:
+            yield merged
+        finally:
+            _MERGE_LOG.set(previous)
+
+    def hold_merges(self, merged: MergedState) -> None:
+        """Hold what `logging_merges` collected from a call that isn't running again, for `apply_held_merges`.
+
+        Held rather than applied as each result arrives, so a call running alongside, whose result wasn't recorded,
+        starts from the same values whichever finishes first.
+        """
+        self._held_merges.append(merged)
+
+    def apply_held_merges(self, root_capability: AbstractCapability[Any], *, run_ended: bool = False) -> None:
+        """Make the held writes, in the order they were first made, leaving alone state written since.
+
+        Unlike `apply_writes`, this never raises: a state that a call running again has already changed keeps that
+        call's value, and one whose capability isn't found among the run's stays unchanged.
+        """
+        if (scope := _TOOL_CALL_SCOPE.get()) is not None and scope.store is self:
+            return  # A call reads and writes its own copies: the writes wait for the run's code.
+        held, self._held_merges = self._held_merges, []
+        history: dict[str, list[_MergedWrite]] = {}
+        for merged in held:
+            for key, write in merged.items():
+                history.setdefault(key, []).append(write)
+        for key, writes in history.items():
+            try:
+                capability, state = self._resolve(root_capability, key, through_wrappers=True)
+            except UserError:
+                continue  # Such as a capability only a tool holds, which the run doesn't list.
+            if run_ended and state.scope == 'activation':
+                continue  # Deactivating the capabilities dropped it.
+            self._replay(capability, state, writes)
+
+    def _replay(
+        self, capability: AbstractCapability[Any], state: CapabilityState[Any], writes: list[_MergedWrite]
+    ) -> None:
+        """Make `writes` to one state in the order they were first made, skipping those made over another value."""
+        start = value = state._dump(self.get(capability, state))  # pyright: ignore[reportPrivateUsage]
+        # A clock that jumps back between two parallel calls may drop the later write.
+        for write in sorted(writes, key=lambda write: (write['time_ns'], write['order'])):
+            base, written = write['base'], write['value']
+            # A write from `start` again means its call never saw the writes before it, such as after two crashes.
+            if state._same_value(base, value) or state._same_value(base, start):  # pyright: ignore[reportPrivateUsage]
+                value = written
+        if not state._same_value(value, start):  # pyright: ignore[reportPrivateUsage]
+            self.set(capability, state, state._load(value))  # pyright: ignore[reportPrivateUsage]
 
     @contextmanager
     def tool_call_scope(self) -> Generator[None]:
@@ -713,17 +829,38 @@ class CapabilityStateValues:
         self.set(capability, state, value)
 
     def _merge_copies(self, copies: StateCopies) -> None:
-        for _, copy, _ in copies.changes():
+        log = _MERGE_LOG.get()
+        for key, copy, value in copies.changes():
             self._merge(copy.capability, copy.state, copy.base, copy.value)
+            # A call made by another call writes to that call's copies, which its own write back covers.
+            if log is not None and log.store is self and self._open_scope() is None:
+                if self._replays_to(log.root_capability, key, copy):
+                    log.merged[key] = {
+                        'time_ns': time.time_ns(),
+                        'order': next(_MERGE_ORDER),
+                        'base': copy.base,
+                        'value': value,
+                    }
+
+    def _replays_to(self, root_capability: AbstractCapability[Any], key: str, copy: _Copy) -> bool:
+        """Whether a replayed write under `key` reaches the value `copy` was written back to."""
+        try:
+            capability, state = self._resolve(root_capability, key, through_wrappers=True)
+        except UserError:
+            return False
+        return self._owner(capability, state) is self._owner(copy.capability, copy.state)
 
     def _resolve(
-        self, root_capability: AbstractCapability[Any], key: str
+        self, root_capability: AbstractCapability[Any], key: str, *, through_wrappers: bool = False
     ) -> tuple[AbstractCapability[Any], CapabilityState[Any]]:
         """The capability and state a durable unit named `key`, among this run's capabilities."""
         from .capabilities.abstract import leaf_capabilities
 
         capabilities = [capability for capability, _ in self._values.values()]
-        capabilities.extend(self._handle(capability) for capability in leaf_capabilities(root_capability))
+        leaves = leaf_capabilities(root_capability)
+        if through_wrappers:
+            leaves = _with_wrapped(leaves)
+        capabilities.extend(self._handle(capability) for capability in leaves)
         # The current copy of each instance `for_run` made one of, which can be a container the run's tree doesn't list.
         capabilities.extend(
             handle for handle, source in self._namers.values() if self._handles[id(source)][1] is handle
