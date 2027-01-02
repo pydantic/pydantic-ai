@@ -223,18 +223,18 @@ async def run_in_executor(func: Callable[_P, _R], *args: _P.args, **kwargs: _P.k
     @overload
     def call_with_sync_agent_guard(
         return_outcome: Literal[True],
-    ) -> tuple[Literal[True], _R] | tuple[Literal[False], BaseException]: ...
+    ) -> tuple[Literal[True], _R] | tuple[Literal[False], list[BaseException]]: ...
 
     def call_with_sync_agent_guard(
         return_outcome: bool = False,
-    ) -> _R | tuple[Literal[True], _R] | tuple[Literal[False], BaseException]:
+    ) -> _R | tuple[Literal[True], _R] | tuple[Literal[False], list[BaseException]]:
         token = _in_sync_callback.set(True)
         try:
             value = func(*args, **kwargs)
             return (True, value) if return_outcome else value
         except BaseException as exc:
             if return_outcome:
-                return False, exc
+                return False, [exc]
             raise
         finally:
             _in_sync_callback.reset(token)
@@ -250,11 +250,14 @@ async def run_in_executor(func: Callable[_P, _R], *args: _P.args, **kwargs: _P.k
 
     # AnyIO's worker future retains a raised error in its own traceback. Relay an outcome only here:
     # ThreadPoolExecutor needs a propagated exception to clear its worker frame.
+    # The error is relayed in a list that's emptied here: `anyio` 4.17.0's worker thread keeps a reference to the
+    # returned value, and the error's traceback reaches that thread's frame, so returning the error itself would form
+    # a reference cycle.
     outcome = await run_sync(partial(call_with_sync_agent_guard, True), abandon_on_cancel=_abandon_on_cancel.get())
     try:
         if outcome[0] is True:
             return outcome[1]
-        raise outcome[1]
+        raise outcome[1].pop()
     finally:
         del outcome
 
