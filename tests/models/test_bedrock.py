@@ -19,7 +19,7 @@ import anyio.from_thread
 import anyio.to_thread
 import pytest
 from _pytest.mark import ParameterSet
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from pytest_mock import MockerFixture
 from typing_extensions import TypedDict
 
@@ -66,6 +66,7 @@ from pydantic_ai import (
     WebCitationSource,
 )
 from pydantic_ai._framing import lookalike_note_announcement
+from pydantic_ai._json_schema import InlinedSchemaTooLargeError, InlinedValues
 from pydantic_ai.agent import Agent
 from pydantic_ai.capabilities import AbstractCapability, NativeTool
 from pydantic_ai.direct import model_request
@@ -9001,10 +9002,16 @@ def _save_labelled_tree(root: _RecursiveNode, label: str) -> str:
     return 'saved'  # pragma: no cover
 
 
+# The tool never runs, like `_save_tree`.
+def _save_two_trees(a: _RecursiveNode, b: _RecursiveNode) -> str:
+    return 'saved'  # pragma: no cover
+
+
 @pytest.mark.parametrize('strict', [True, False])
 @pytest.mark.parametrize(
     'tool_function',
     [
+        pytest.param(_save_two_trees, id='definition-reused'),
         pytest.param(_save_tree, id='root-referred-to'),
         pytest.param(_save_labelled_tree, id='root-not-referred-to'),
     ],
@@ -9014,8 +9021,11 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
 ):
     """A recursive parameter model leaves `$defs` in the inlined schema, whose top level must still be the object.
 
+    No top-level property may be a `$ref`, which MiniMax fills with a JSON string.
+
     Not a VCR test: the request is aborted at `before-send` to pin the schema the real botocore pipeline sends, which
-    cassette matching does not check. See https://github.com/pydantic/pydantic-ai/issues/21043.
+    cassette matching does not check. See https://github.com/pydantic/pydantic-ai/issues/21043 and
+    https://github.com/pydantic/pydantic-ai/issues/21070.
     """
     env.remove('AWS_BEARER_TOKEN_BEDROCK')
     provider = BedrockProvider(
@@ -9050,7 +9060,20 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
     ref = {'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}], 'default': None}
     node = {'properties': {'n': {'type': 'integer'}, 'next': ref}, 'required': ['n'], 'type': 'object', **closed}
     if tool_function is _save_tree:
-        expected = {**node, '$defs': {'_RecursiveNode': node}}
+        expanded = {'anyOf': [node, {'type': 'null'}], 'default': None}
+        expected = {
+            **node,
+            'properties': {'n': {'type': 'integer'}, 'next': expanded},
+            '$defs': {'_RecursiveNode': node},
+        }
+    elif tool_function is _save_two_trees:
+        expected = {
+            'properties': {'a': node, 'b': node},
+            'required': ['a', 'b'],
+            'type': 'object',
+            'additionalProperties': False,
+            '$defs': {'_RecursiveNode': node},
+        }
     else:
         expected = {
             'properties': {'root': node, 'label': {'type': 'string'}},
@@ -9061,6 +9084,125 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
             '$defs': {'_RecursiveNode': node},
         }
     assert schema == expected
+
+
+def _minimax_tool_schema(json_schema: dict[str, object]) -> dict[str, object]:
+    profile = BedrockProvider.model_profile('minimax.minimax-m2')
+    assert profile is not None
+    transformer = profile.get('json_schema_transformer')
+    assert transformer is not None
+    return transformer(json_schema).walk()
+
+
+def test_bedrock_minimax_writes_out_top_level_refs():
+    """A top-level `$ref` is written out with its sibling keywords, unless its definition isn't an object.
+
+    A `$ref` that isn't into `$defs`, even an empty one beside a definition with an empty name, stays as written.
+    A `null` where `properties` or a union would be stays too.
+    The first use of `Text` is inlined by the shared walk itself, before the top-level refs are looked at.
+
+    Not a VCR test: these are schema shapes, which cassette matching would not check.
+    """
+    node = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}
+    text = {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/Text'}}]}
+    unnamed = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/'}}}
+    schema = _minimax_tool_schema(
+        {
+            'type': 'object',
+            'properties': {
+                'first': {'$ref': '#/$defs/Node'},
+                'described': {'$ref': '#/$defs/Node', 'description': 'Another node'},
+                'choice': {'oneOf': [{'$ref': '#/$defs/Node'}, False, {'type': 'null'}]},
+                'first_text': {'$ref': '#/$defs/Text'},
+                'second_text': {'$ref': '#/$defs/Text'},
+                'anything': True,
+                'empty': {'$ref': ''},
+                'unnamed': {'$ref': '#/$defs/'},
+                'null_one_of': {'type': 'string', 'oneOf': None},
+                'null_any_of': {'type': 'string', 'anyOf': None},
+            },
+            '$defs': {'Node': node, 'Text': text, '': unnamed},
+        }
+    )
+
+    assert schema['properties'] == snapshot(
+        {
+            'first': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}},
+            'described': {
+                'type': 'object',
+                'properties': {'next': {'$ref': '#/$defs/Node'}},
+                'description': 'Another node',
+            },
+            'choice': {
+                'oneOf': [{'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}, False, {'type': 'null'}]
+            },
+            'first_text': {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/Text'}}]},
+            'second_text': {'$ref': '#/$defs/Text'},
+            'anything': True,
+            'empty': {'$ref': ''},
+            'unnamed': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/'}}},
+            'null_one_of': {'type': 'string', 'oneOf': None},
+            'null_any_of': {'type': 'string', 'anyOf': None},
+        }
+    )
+    assert _minimax_tool_schema({'type': 'object', 'properties': None}) == snapshot(
+        {'type': 'object', 'properties': None}
+    )
+
+
+def test_bedrock_minimax_keeps_top_level_ref_past_inlining_limit(monkeypatch: pytest.MonkeyPatch):
+    """A copy that would pass the inlining size limit is not made or tried again, and nothing is raised.
+
+    Not a VCR test: the limit is lowered so that a small schema reaches it.
+    """
+    monkeypatch.setattr('pydantic_ai._json_schema.MAX_INLINED_SCHEMA_VALUES', 40)
+
+    too_large = 0
+    add_copy = InlinedValues.add_copy
+
+    def count_too_large(inlined: InlinedValues, definition: JsonValue) -> None:
+        nonlocal too_large
+        try:
+            add_copy(inlined, definition)
+        except InlinedSchemaTooLargeError:
+            too_large += 1
+            raise
+
+    monkeypatch.setattr(InlinedValues, 'add_copy', count_too_large)
+    json_schema = Tool(_save_two_trees).function_schema.json_schema
+    ref = json_schema['properties']['b']
+    json_schema['properties'] |= {'c': ref, 'd': {'anyOf': [ref, {'type': 'null'}]}}
+
+    schema = _minimax_tool_schema(json_schema)
+
+    assert too_large == 1
+    assert schema['$defs'] == snapshot(
+        {
+            '_RecursiveNode': {
+                'properties': {
+                    'n': {'type': 'integer'},
+                    'next': {'default': None, 'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}]},
+                },
+                'required': ['n'],
+                'type': 'object',
+            }
+        }
+    )
+    assert schema['properties'] == snapshot(
+        {
+            'a': {
+                'properties': {
+                    'n': {'type': 'integer'},
+                    'next': {'default': None, 'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}]},
+                },
+                'required': ['n'],
+                'type': 'object',
+            },
+            'b': {'$ref': '#/$defs/_RecursiveNode'},
+            'c': {'$ref': '#/$defs/_RecursiveNode'},
+            'd': {'anyOf': [{'$ref': '#/$defs/_RecursiveNode'}, {'type': 'null'}]},
+        }
+    )
 
 
 def test_bedrock_minimax_recursive_output_schema_keeps_root_ref():
@@ -9115,7 +9257,7 @@ def single_attempt_bedrock_provider(env: TestEnv) -> Iterator[BedrockProvider]:
         pytest.param(
             _save_tree,
             "Call the tool to save a tree: root n is 1, its next node has n 2, and that node's next node has n 3.",
-            snapshot({'n': 1, 'next': '{"n": 2, "next": {"n": 3}}'}),
+            snapshot({'n': 1, 'next': {'n': 2, 'next': {'n': 3}}}),
             id='root-referred-to',
         ),
         pytest.param(
@@ -9136,10 +9278,7 @@ async def test_bedrock_minimax_recursive_tool_call(
 ):
     """Records Bedrock's answer to a strict recursive tool and the arguments MiniMax fills the nested nodes with.
 
-    In the `root-referred-to` case MiniMax returns the nested `next` as a JSON string, tracked in
-    https://github.com/pydantic/pydantic-ai/issues/21070.
-
-    See https://github.com/pydantic/pydantic-ai/issues/21043.
+    See https://github.com/pydantic/pydantic-ai/issues/21043 and https://github.com/pydantic/pydantic-ai/issues/21070.
     """
     model = BedrockConverseModel('minimax.minimax-m2', provider=single_attempt_bedrock_provider)
 
@@ -9151,6 +9290,27 @@ async def test_bedrock_minimax_recursive_tool_call(
 
     [tool_call] = [part for part in response.parts if isinstance(part, ToolCallPart)]
     assert tool_call.args_as_dict() == expected_args
+
+
+@pytest.mark.vcr()
+async def test_bedrock_minimax_recursive_tool_call_non_strict(
+    allow_model_requests: None, single_attempt_bedrock_provider: BedrockProvider
+):
+    """Without `strict` too, MiniMax fills a node written out at a top-level property with an object.
+
+    See https://github.com/pydantic/pydantic-ai/issues/21070.
+    """
+    model = BedrockConverseModel('minimax.minimax-m2', provider=single_attempt_bedrock_provider)
+    prompt = "Call the tool to save a tree: root n is 1, its next node has n 2, and that node's next node has n 3."
+
+    response = await model_request(
+        model,
+        [ModelRequest.user_text_prompt(prompt)],
+        model_request_parameters=ModelRequestParameters(function_tools=[Tool(_save_tree).tool_def]),
+    )
+
+    [tool_call] = [part for part in response.parts if isinstance(part, ToolCallPart)]
+    assert tool_call.args_as_dict() == snapshot({'n': 1, 'next': {'n': 2, 'next': {'n': 3, 'next': None}}})
 
 
 @pytest.mark.vcr()

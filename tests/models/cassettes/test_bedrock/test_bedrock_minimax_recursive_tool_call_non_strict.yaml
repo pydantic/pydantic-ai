@@ -1,0 +1,131 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: >-
+      https://bedrock-runtime.us-east-1.amazonaws.com/model/minimax.minimax-m2/converse
+    headers:
+      amz-sdk-invocation-id:
+      - 162cb9b5-0ab0-4f0e-ae70-c917d3dd863e
+      amz-sdk-request:
+      - attempt=1
+      content-length:
+      - "798"
+      content-type:
+      - application/json
+    body:
+      type: json
+      content:
+        messages:
+        - role: user
+          content:
+          - text: "Call the tool to save a tree: root n is 1, its next node has n 2, and that node's next node has n 3."
+        system: []
+        inferenceConfig: {}
+        toolConfig:
+          tools:
+          - toolSpec:
+              name: _save_tree
+              inputSchema:
+                json:
+                  properties:
+                    "n":
+                      type: integer
+                    next:
+                      default: null
+                      anyOf:
+                      - properties:
+                          "n":
+                            type: integer
+                          next:
+                            default: null
+                            anyOf:
+                            - $ref: "#/$defs/_RecursiveNode"
+                            - type: "null"
+                        required:
+                        - "n"
+                        type: object
+                      - type: "null"
+                  required:
+                  - "n"
+                  type: object
+                  $defs:
+                    _RecursiveNode:
+                      properties:
+                        "n":
+                          type: integer
+                        next:
+                          default: null
+                          anyOf:
+                          - $ref: "#/$defs/_RecursiveNode"
+                          - type: "null"
+                      required:
+                      - "n"
+                      type: object
+  response:
+    status: 200
+    headers:
+      content-type:
+      - application/json
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        metrics:
+          latencyMs: 3199
+        output:
+          message:
+            content:
+            - reasoningContent:
+                reasoningText:
+                  text: |
+                    Let me think through what the user is asking. They want me to save a tree structure using the provided tool. The tool is called "_save_tree" and it handles a recursive node structure with an integer "n" value and a "next" property that can point to another node or be null.
+
+                    The user wants me to create a tree starting with a root node containing the value 1, which has a next node containing the value 2, which in turn has a next node containing the value 3. This is essentially a linked list structure with three nodes.
+
+                    Looking at the tool parameters, I need to provide:
+                    1. "n": the integer value of the current node
+                    2. "next": either another node with the same structure or null
+
+                    So I need to construct this nested structure:
+                    - The root node has n=1 and next pointing to another node
+                    - That next node has n=2 and next pointing to another node
+                    - The final node has n=3 and next would be null (since it's not specified, but it would default to null based on the schema)
+
+                    Let me structure this correctly for the tool call:
+
+                    ```json
+                    {
+                      "n": 1,
+                      "next": {
+                        "n": 2,
+                        "next": {
+                          "n": 3,
+                          "next": null
+                        }
+                      }
+                    }
+                    ```
+
+                    This represents a tree (or more specifically a linked list) with three levels, where each node contains an integer value and points to the next node. The final node's next is explicitly set to null to complete the structure.
+
+                    I'll make the tool call with this structure to save the tree as requested. The tool will handle the actual saving process, and I just need to provide it with the properly formatted arguments.
+            - toolUse:
+                input:
+                  "n": 1
+                  next:
+                    "n": 2
+                    next:
+                      "n": 3
+                      next: null
+                name: _save_tree
+                toolUseId: tooluse_uetG8kvuaOquF7nyQ4Bynz
+            role: assistant
+        stopReason: tool_use
+        usage:
+          inputTokens: 340
+          outputTokens: 416
+          serverToolUsage: {}
+          totalTokens: 756
+  recorded_at: 2027-01-02T14:15:27.441756+00:00
