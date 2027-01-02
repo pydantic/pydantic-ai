@@ -1179,6 +1179,14 @@ class _StockReturnPart(ToolReturnPart[_StockResult], kind=_stock_kind):
     pass
 
 
+class _StockNativeCallPart(NativeToolCallPart[_StockArgs], kind=_stock_kind):
+    pass
+
+
+class _StockNativeReturnPart(NativeToolReturnPart[_StockResult], kind=_stock_kind):
+    pass
+
+
 def _typed_part_events() -> list[AgentStreamEvent]:
     """Each event field that carries a tool part, holding the typed part of a core kind and of a namespaced one."""
     calls: list[ToolCallPart] = [
@@ -1191,9 +1199,13 @@ def _typed_part_events() -> list[AgentStreamEvent]:
         LoadCapabilityReturnPart(content={'instructions': 'loaded'}, tool_call_id='load'),
         _StockReturnPart('check_stock', {'in_stock': True}, tool_call_id='stock', tool_kind=_stock_kind.id),
     ]
+    native: list[ModelResponsePart] = [
+        _StockNativeCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='native', tool_kind=_stock_kind.id),
+        _StockNativeReturnPart('check_stock', {'in_stock': True}, tool_call_id='native', tool_kind=_stock_kind.id),
+    ]
     return [
-        *(PartStartEvent(index=0, part=part) for part in calls),
-        *(PartEndEvent(index=0, part=part) for part in calls),
+        *(PartStartEvent(index=0, part=part) for part in [*calls, *native]),
+        *(PartEndEvent(index=0, part=part) for part in [*calls, *native]),
         *(FunctionToolCallEvent(part=part) for part in calls),
         *(OutputToolCallEvent(part=part) for part in calls),
         *(FunctionToolResultEvent(part=part) for part in returns),
@@ -1254,6 +1266,12 @@ def test_loaded_events_leave_a_part_that_cannot_be_promoted_as_it_was() -> None:
         ),
         FunctionToolResultEvent(
             part=ToolReturnPart('search_tools', '{"discovered_tools": []}', tool_call_id='c', tool_kind='tool-search')
+        ),
+        PartStartEvent(
+            index=0, part=NativeToolCallPart('check_stock', {'a': 1}, tool_call_id='c', tool_kind=_stock_kind.id)
+        ),
+        PartEndEvent(
+            index=0, part=NativeToolReturnPart('check_stock', 'nope', tool_call_id='c', tool_kind=_stock_kind.id)
         ),
     ]
     # A call's arguments are never rewritten, so a JSON string of them is promoted and stays a string.
