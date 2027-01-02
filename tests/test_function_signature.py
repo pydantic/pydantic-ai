@@ -2893,6 +2893,32 @@ Event = TypedDict('Event', {
     ast.parse(rendered)
 
 
+@pytest.mark.parametrize('caller_frames', [0, 300])
+def test_type_list_nested_too_deeply_to_type_goes_by_its_type_names(caller_frames: int):
+    """A list too deep to type its items renders, with every type list in the schema going by its type names.
+
+    Not a VCR test: the conversion from JSON schema to signature makes no provider call.
+    """
+    nested: dict[str, object] = {'type': 'string'}
+    for _ in range(500):
+        nested = _array_or_null(nested)
+    schema = {
+        'type': 'object',
+        'properties': {'deep': nested, 'shallow': _array_or_null({'type': 'string'})},
+        'required': ['deep', 'shallow'],
+    }
+
+    def convert(frames: int) -> FunctionSignature:
+        if frames:
+            return convert(frames - 1)
+        return FunctionSignature.from_schema(name='tool', parameters_schema=schema, return_schema=nested)
+
+    assert convert(caller_frames).render('...') == snapshot("""\
+def tool(*, deep: Any | None, shallow: Any | None) -> Any | None:
+    ...\
+""")
+
+
 def test_type_list_ref_reads_only_types_built_by_the_same_conversion():
     """Not a VCR test: signature rendering makes no model request."""
     properties = {'a': _array_or_null({'$ref': '#/$defs/U'})}
