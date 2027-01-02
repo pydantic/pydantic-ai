@@ -13,7 +13,7 @@ from typing import Literal, cast
 
 from pydantic_ai._capability_parts import effective_authority
 from pydantic_ai._genai_prices import best_effort_price
-from pydantic_ai._request_settings import sent_request_settings
+from pydantic_ai._request_settings import sent_request_settings, warn_recorded_credential_headers
 from pydantic_ai._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
 from pydantic_ai._usage_attribution import record_usage
 from pydantic_ai._usage_reservations import RequestReservation
@@ -398,6 +398,8 @@ class InContextCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapabilit
         if ctx.usage_limits is not None:  # pragma: no branch
             reservation.reserve(ctx.usage_limits)
         try:
+            if model._hands_requests_to_durable_unit():  # pyright: ignore[reportPrivateUsage]
+                warn_recorded_credential_headers(settings)
             response = await model_request(
                 model,
                 sent,
