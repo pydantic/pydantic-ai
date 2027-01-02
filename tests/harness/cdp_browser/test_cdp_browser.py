@@ -19,7 +19,7 @@ import shutil
 import socket
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -705,7 +705,9 @@ class TestCDPBrowser:
         assert chrome.launches == []
 
     async def test_agent_scope_runs_commands_one_at_a_time(self, chrome: FakeChrome):
-        async with CDPBrowserToolset[None](session_scope='agent') as toolset, anyio.create_task_group() as tg:
+        toolset = CDPBrowserToolset[None](session_scope='agent')
+        # Leaving `async with toolset` doesn't close an `'agent'`-scoped browser; `aclosing` does.
+        async with aclosing(toolset), toolset, anyio.create_task_group() as tg:
 
             async def hung_call() -> None:
                 with pytest.raises(ModelRetry):
@@ -714,6 +716,7 @@ class TestCDPBrowser:
             tg.start_soon(hung_call)
             await chrome.hanging.wait()
             tg.start_soon(partial(toolset.browser_cdp, 'Runtime.evaluate', {'expression': 'document.title'}))
+        assert chrome.process.returncode is not None
         sent = commands(chrome, PAGE_SESSION)
         assert sent.index('Runtime.terminateExecution') < len(sent) - 1 - sent[::-1].index('Runtime.evaluate')
 
