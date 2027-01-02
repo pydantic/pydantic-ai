@@ -1117,7 +1117,9 @@ async def _run_with_schema(
 async def test_the_kind_check_of_a_readable_schema(
     kind_id: str, payload: Literal['args', 'content'], schema: dict[str, object], problem: str | None
 ) -> None:
-    """Pins which of these schemas, all of which the check can read, it refuses.
+    """Pins which of these schemas the check accepts and which it refuses.
+
+    A fix for a gap they show, such as a `$ref` in an arguments schema, changes its row on purpose.
 
     Not a VCR test: the check runs before any model request, on schemas set locally.
     """
