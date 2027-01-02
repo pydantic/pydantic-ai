@@ -79,7 +79,7 @@ from ._framing import (
     frame_tags,
     model_visible_name_error,
 )
-from ._instrumentation import serialize_any, tool_result_otel_value
+from ._instrumentation import serialize_any, serialize_tool_args, tool_result_otel_value
 from ._media_types import MEDIA_TYPE_EXTENSIONS, guess_media_type, media_type_for_file_name
 from ._utils import generate_tool_call_id as _generate_tool_call_id, now_utc as _now_utc
 from ._uuid import uuid7
@@ -2774,6 +2774,8 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
             A 3-tuple of (`data_parts`, `file_parts`, `was_list`) where `was_list` indicates
             whether the original content was a list, or a tuple that holds a file.
         """
+        if isinstance(self.content, str):
+            return [self.content], [], False
         if is_multi_modal_content(self.content):
             return [], [self.content], False
         elif self._is_item_sequence(self.content):
@@ -2873,9 +2875,7 @@ class BaseToolReturnPart(_RecordsContentFiles, Generic[ContentT_co, MetadataT_co
         """Serialize content items as `content_items` does in `mode`, files as they are."""
         result: list[str | MultiModalContent] | list[Any | MultiModalContent] = []
         for item in items:
-            if is_multi_modal_content(item):
-                result.append(item)
-            elif isinstance(item, str):
+            if isinstance(item, str) or is_multi_modal_content(item):
                 result.append(item)
             elif mode == 'str':
                 result.append(_tool_return_text(item))
@@ -7891,7 +7891,7 @@ def _tool_call_otel_part(part: BaseToolCallPart, settings: InstrumentationSettin
         if isinstance(part.args, str):
             call_part['arguments'] = part.args
         else:
-            call_part['arguments'] = {k: serialize_any(v) for k, v in part.args.items()}
+            call_part['arguments'] = serialize_tool_args(part.args)
     return call_part
 
 

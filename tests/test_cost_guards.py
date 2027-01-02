@@ -300,21 +300,29 @@ def test_guards_work_under_xdist(run: RunPytest, pytester: pytest.Pytester, monk
     )
     # Workers load this conftest before collecting, so they preload a local module rather than paying for the real
     # shared dependencies. It also runs in this process, where the `run` fixture's `monkeypatch` restores them.
+    # Each worker times collection on a clock only the test modules move, so a loaded runner can't exceed the budget.
     pytester.makepyfile(shared_dependency='')
     pytester.makeconftest(
         """
         from tests import cost_guards
+        from tests.test_cost_guards import FakeClock
 
         cost_guards.SHARED_DEPENDENCIES = {'shared_dependency': 'shared_dependency'}
+
+        def pytest_configure(config):
+            if hasattr(config, 'workerinput'):
+                cost_guards.time = FakeClock()
         """
     )
     # Over the collection budget in one worker only, so its fastest reading is within it.
     pytester.makepyfile(
         test_one_slow_worker="""
-        import os, time
+        import os
+
+        from tests import cost_guards
 
         if os.environ['PYTEST_XDIST_WORKER'] == 'gw0':
-            time.sleep(0.1)
+            cost_guards.time.sleep(0.1)
 
         def test_nothing():
             pass
@@ -322,8 +330,10 @@ def test_guards_work_under_xdist(run: RunPytest, pytester: pytest.Pytester, monk
     )
     result = run(
         f"""
+        from tests import cost_guards
+
         PRELOADED = 'shared_dependency' in sys.modules
-        time.sleep(0.1)
+        cost_guards.time.sleep(0.1)
 
         def test_preloaded_on_the_worker():
             assert PRELOADED

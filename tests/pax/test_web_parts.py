@@ -754,6 +754,7 @@ async def test_the_browser_answers_first() -> None:
 
     answerer = BrowserAnswerer(publish=lambda message, _: published.append(message), terminal=terminal)
     answers: list[AskUserResponse] = []
+    asked = ''
     async with anyio.create_task_group() as group:
 
         async def ask() -> None:
@@ -761,17 +762,37 @@ async def test_the_browser_answers_first() -> None:
 
         group.start_soon(ask)
         await anyio.wait_all_tasks_blocked()
-        assert [questions.id for questions in answerer.questions] == [REQUEST.id]
-        assert answerer.request(REQUEST.id) is REQUEST
-        answerer.answer(REQUEST.id, BLUE)
+        [asked] = [questions.id for questions in answerer.questions]
+        assert answerer.request(asked) is REQUEST
+        answerer.answer(asked, BLUE)
         with pytest.raises(LookupError, match='no longer open'):
-            answerer.answer(REQUEST.id, RED)
+            answerer.answer(asked, RED)
     assert answers == [BLUE] and stopped.is_set()
     assert [type(message).__name__ for message in published] == ['QuestionAsked', 'QuestionClosed']
     with pytest.raises(LookupError):
-        answerer.request(REQUEST.id)
+        answerer.request(asked)
     with pytest.raises(LookupError):
-        answerer.answer(REQUEST.id, RED)
+        answerer.answer(asked, RED)
+
+
+async def test_questions_asked_at_once_are_answered_on_their_own() -> None:
+    answerer = BrowserAnswerer(publish=lambda message, _: None, terminal=None)
+    answers: dict[str, AskUserResponse] = {}
+
+    async def ask(asker: str) -> None:
+        answers[asker] = await answerer(replace(REQUEST, id='asked'))
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask, 'first')
+            await anyio.wait_all_tasks_blocked()
+            group.start_soon(ask, 'second')
+            await anyio.wait_all_tasks_blocked()
+            first, second = answerer.questions
+            answerer.answer(first.id, RED)
+            answerer.answer(second.id, BLUE)
+
+    assert answers == {'first': RED, 'second': BLUE}
 
 
 async def test_the_terminal_answers_first() -> None:
@@ -1430,7 +1451,7 @@ async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
 
                 await client.post('/api/input', json={'text': 'Delete both'})
                 first = await asked()
-                assert first.id == 'first' and first.approval is None
+                assert first.approval is None
                 [question] = first.questions
                 assert (question.header, [option.label for option in question.options]) == (
                     'Approve?',
@@ -1438,11 +1459,10 @@ async def test_run_web_asks_in_the_browser_about_your_own_agents_approvals(
                 )
                 assert question.question == 'Run delete({"path":"a.txt"})?'
                 approve = {'answers': [{'header': 'Approve?', 'selected': ['Approve']}]}
-                assert (await client.post('/api/questions/first', json=approve)).status_code == 204
+                assert (await client.post(f'/api/questions/{first.id}', json=approve)).status_code == 204
                 second = await asked()
-                assert second.id == 'second'
                 deny = {'answers': [{'header': 'Approve?', 'custom': 'Keep b.txt'}]}
-                assert (await client.post('/api/questions/second', json=deny)).status_code == 204
+                assert (await client.post(f'/api/questions/{second.id}', json=deny)).status_code == 204
                 await output.logged('Done in').wait()
             group.cancel_scope.cancel()
     assert deleted == ['a.txt']

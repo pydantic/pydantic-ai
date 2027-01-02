@@ -10,7 +10,7 @@ from typing import Annotated, Literal, TypeVar
 import pytest
 from typing_extensions import TypeAliasType
 
-from pydantic_graph import GraphBuilder, StepContext, TypeExpression
+from pydantic_graph import Graph, GraphBuilder, StepContext, TypeExpression
 from pydantic_graph.join import ReduceFirstValue, ReducerContext, reduce_sum
 
 from ..._inline_snapshot import snapshot
@@ -579,3 +579,64 @@ stateDiagram-v2
   inner_process --> reduce_sum
   reduce_sum --> [*]\
 """)
+
+
+def _transform_chain(length: int) -> Graph[None, None, int, int]:
+    def add_one(ctx: StepContext[None, None, int]) -> int:
+        return ctx.inputs + 1
+
+    g = GraphBuilder(input_type=int, output_type=int)
+    path = g.edge_from(g.start_node)
+    for _ in range(length):
+        path = path.transform(add_one)
+    g.add(path.to(g.end_node))
+    return g.build()
+
+
+async def test_transform_chain_longer_than_recursion_limit():
+    """A path with more items than the recursion limit runs.
+
+    Not a VCR test: the graph runner makes no provider requests.
+    """
+    assert await _transform_chain(1_100).run(inputs=0) == 1_100
+
+
+async def test_iter_transform_chain_longer_than_recursion_limit():
+    """The `graph.iter()` driver walks a path with more items than the recursion limit.
+
+    Not a VCR test: the graph runner makes no provider requests.
+    """
+    async with _transform_chain(1_100).iter(inputs=0) as graph_run:
+        async for _event in graph_run:
+            pass
+
+    assert graph_run.output == 1_100
+
+
+async def test_long_chain_of_labelled_transforms():
+    """Several thousand transforms with labels mixed in apply in order, once each.
+
+    Not a VCR test: the graph runner makes no provider requests.
+    """
+    g = GraphBuilder(input_type=int, output_type=bool)
+
+    @g.step
+    async def start(ctx: StepContext[None, None, int]) -> list[int]:
+        return []
+
+    def append_next(ctx: StepContext[None, None, list[int]]) -> list[int]:
+        ctx.inputs.append(len(ctx.inputs))
+        return ctx.inputs
+
+    def is_counting(ctx: StepContext[None, None, list[int]]) -> bool:
+        return ctx.inputs == list(range(3_000))
+
+    path = g.edge_from(start)
+    for index in range(3_000):
+        path = path.label(f'item {index}').transform(append_next)
+    g.add(
+        g.edge_from(g.start_node).to(start),
+        path.transform(is_counting).to(g.end_node),
+    )
+
+    assert await g.build().run(inputs=0) is True

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, patch
 
@@ -11,10 +11,12 @@ import httpx2
 import pytest
 from pydantic import JsonValue, TypeAdapter
 
+from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai._context_size import context_input_tokens
 from pydantic_ai._http import DEFAULT_HTTP_TIMEOUT
 from pydantic_ai.direct import model_request, model_request_stream
 from pydantic_ai.exceptions import (
+    IncompleteToolCall,
     ModelAPIError,
     ModelConnectionError,
     ModelHTTPError,
@@ -66,9 +68,10 @@ from pydantic_ai.native_tools import FileSearchTool, ImageGenerationTool, MCPSer
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ThinkingEffort
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RequestUsage
 
 from .._inline_snapshot import snapshot
-from ..conftest import caller_client_api_version, try_import
+from ..conftest import IsDatetime, IsStr, caller_client_api_version, try_import
 
 with try_import() as imports_successful:
     from google.genai import Client, __version__ as google_genai_version, interactions as gi
@@ -410,29 +413,31 @@ def test_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_s
 
 
 @pytest.mark.parametrize(
-    ('model_name', 'sent'),
+    ('model_name', 'google_cloud', 'sent'),
     [
-        ('gemini-3.5-flash', True),
-        ('gemini-3.5-flash-lite', True),
-        ('gemini-3.6-flash', False),
+        ('gemini-3.5-flash', True, True),
+        ('gemini-3.5-flash-lite', True, True),
+        ('gemini-3.6-flash', True, False),
+        ('gemini-helium', True, False),
+        ('gemini-helium', False, False),
     ],
 )
-async def test_sampling_params_cloud_generation_config(
-    model_name: str, sent: bool, mock_google: MockGoogle, allow_model_requests: None
+async def test_sampling_params_generation_config(
+    model_name: str, google_cloud: bool, sent: bool, mock_google: MockGoogle, allow_model_requests: None
 ):
     """On Google Cloud the 3.5 models keep sending the sampling parameters; from 3.6 on they are omitted.
 
-    Driven through `model_request` with the mock transport, so the cells pin the request that
+    `gemini-helium` omits them on Google Cloud and on the Gemini API. Driven through `model_request` with the mock transport, so the cells pin the request that
     leaves the model rather than the builder alone. No recording was made for this test, so a
     mock transport answers instead of a cassette.
     """
-    model = GoogleInteractionsModel(
-        model_name,
-        provider=GoogleCloudProvider(
-            api_key='test-key',
-            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle), timeout=30),
-        ),
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle), timeout=30)
+    provider = (
+        GoogleCloudProvider(api_key='test-key', http_client=http_client)
+        if google_cloud
+        else GoogleProvider(api_key='test-key', http_client=http_client)
     )
+    model = GoogleInteractionsModel(model_name, provider=provider)
     await model_request(
         model,
         [ModelRequest.user_text_prompt('Hello')],
@@ -2126,6 +2131,288 @@ async def test_streamed_mcp_call_from_settings(
         for part in stream.get().parts
         if isinstance(part, NativeToolCallPart | NativeToolReturnPart)
     ] == [('builtin-tool-call', 'mcp_server:docs'), ('builtin-tool-return', 'mcp_server:docs')]
+
+
+def client_call_events(name: str, deltas: list[str | None], status: str) -> list[dict[str, JsonValue]]:
+    return [
+        {
+            'event_type': 'step.start',
+            'index': 0,
+            'step': {'type': 'function_call', 'id': 'call', 'name': name, 'arguments': {}},
+        },
+        *[
+            {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'arguments_delta', 'arguments': delta}}
+            for delta in deltas
+        ],
+        {'event_type': 'step.stop', 'index': 0},
+        {'event_type': 'interaction.completed', 'interaction': {'status': status}},
+    ]
+
+
+@pytest.mark.parametrize('status', ['incomplete', 'budget_exceeded'])
+async def test_streamed_client_call_cut_off(
+    mock_model: GoogleInteractionsModel, mock_google: MockGoogle, status: str, allow_model_requests: None
+):
+    """A client call cut off mid-arguments raises `IncompleteToolCall`.
+
+    Not recorded: synthetic events pin where the arguments are cut.
+    """
+    mock_google.sse = client_call_events('get_weather', ['{"city": "Par'], status)
+    agent = Agent(mock_model)
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        raise AssertionError('a cut-off call must not run')  # pragma: no cover
+
+    async def consume(ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    with pytest.raises(IncompleteToolCall):
+        await agent.run('What is the weather in Paris?', event_stream_handler=consume)
+
+
+async def test_streamed_client_call_malformed_arguments(allow_model_requests: None):
+    """Malformed client call arguments are sent back to the model as a retry.
+
+    Not recorded: a live model can't be made to send invalid JSON.
+    """
+    responses = [
+        client_call_events('get_weather', ['{"city": Paris}'], 'requires_action'),
+        client_call_events('get_weather', ['{"city": ', '"Paris"}'], 'requires_action'),
+        [
+            {'event_type': 'step.start', 'index': 0, 'step': {'type': 'model_output'}},
+            {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'text', 'text': 'sunny'}},
+            {'event_type': 'step.stop', 'index': 0},
+            {'event_type': 'interaction.completed', 'interaction': {'status': 'completed'}},
+        ],
+    ]
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        content = b''.join(f'data: {json.dumps(event)}\n\n'.encode() for event in responses.pop(0))
+        return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+
+    model = GoogleInteractionsModel(
+        'gemini-3.8-flash',
+        provider=GoogleProvider(
+            api_key='test-key', http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+        ),
+    )
+    agent = Agent(model)
+    cities: list[str] = []
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        cities.append(city)
+        return 'sunny'
+
+    async def consume(ctx: RunContext, events: AsyncIterable[AgentStreamEvent]) -> None:
+        async for _ in events:
+            pass
+
+    result = await agent.run('What is the weather in Paris?', event_stream_handler=consume)
+    assert result.output == 'sunny'
+    assert cities == ['Paris']
+    assert result.all_messages() == snapshot(
+        [
+            ModelRequest(
+                parts=[UserPromptPart(content='What is the weather in Paris?', timestamp=IsDatetime())],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='get_weather',
+                        args='{"city": Paris}',
+                        tool_call_id='call',
+                        provider_name='google',
+                        provider_details={'google_interactions_step_index': 0, 'google_interactions_content_index': 0},
+                    )
+                ],
+                usage=RequestUsage(unmeasured_requests=1),
+                model_name='gemini-3.8-flash',
+                model_id='google:gemini-3.8-flash',
+                timestamp=IsDatetime(),
+                provider_name='google',
+                provider_url='https://generativelanguage.googleapis.com/',
+                canonical_system='google',
+                provider_details={
+                    'status': 'requires_action',
+                    'google_interactions_steps': [{'id': 'call', 'name': 'get_weather', 'type': 'function_call'}],
+                },
+                finish_reason='tool_call',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='get_weather',
+                        content=[
+                            {
+                                'type': 'json_invalid',
+                                'loc': [],
+                                'msg': 'Invalid JSON: expected value at line 1 column 10',
+                                'input': '{"city": Paris}',
+                            }
+                        ],
+                        tool_call_id='call',
+                        timestamp=IsDatetime(),
+                        outcome='retried',
+                        retry=RetryInfo(cause='validation_error', attempt=1, max_retries=1),
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name='get_weather',
+                        args='{"city": "Paris"}',
+                        tool_call_id='call',
+                        provider_name='google',
+                        provider_details={'google_interactions_step_index': 0, 'google_interactions_content_index': 0},
+                    )
+                ],
+                usage=RequestUsage(unmeasured_requests=1),
+                model_name='gemini-3.8-flash',
+                model_id='google:gemini-3.8-flash',
+                timestamp=IsDatetime(),
+                provider_name='google',
+                provider_url='https://generativelanguage.googleapis.com/',
+                canonical_system='google',
+                provider_details={
+                    'status': 'requires_action',
+                    'google_interactions_steps': [{'id': 'call', 'name': 'get_weather', 'type': 'function_call'}],
+                },
+                finish_reason='tool_call',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelRequest(
+                parts=[
+                    ToolReturnPart(
+                        tool_name='get_weather', content='sunny', tool_call_id='call', timestamp=IsDatetime()
+                    )
+                ],
+                timestamp=IsDatetime(),
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+            ModelResponse(
+                parts=[
+                    TextPart(
+                        content='sunny',
+                        provider_name='google',
+                        provider_details={
+                            'google_interactions_step_index': 0,
+                            'google_interactions_content_index': 0,
+                            'google_interactions_text_sha256': 'c2333a7e3a607935c67c1e6f6810395decc9f66f592b812aaada7db94ba215d6',
+                        },
+                    )
+                ],
+                usage=RequestUsage(unmeasured_requests=1),
+                model_name='gemini-3.8-flash',
+                model_id='google:gemini-3.8-flash',
+                timestamp=IsDatetime(),
+                provider_name='google',
+                provider_url='https://generativelanguage.googleapis.com/',
+                canonical_system='google',
+                provider_details={
+                    'status': 'completed',
+                    'google_interactions_steps': [{'content': [{'type': 'text'}], 'type': 'model_output'}],
+                },
+                finish_reason='stop',
+                run_id=IsStr(),
+                conversation_id=IsStr(),
+            ),
+        ]
+    )
+
+
+@pytest.mark.parametrize('delta', ['', None])
+async def test_streamed_client_call_empty_arguments(
+    mock_model: GoogleInteractionsModel, mock_google: MockGoogle, delta: str | None, allow_model_requests: None
+):
+    """A client call whose only arguments delta is empty takes no arguments.
+
+    Not recorded: synthetic events pin the empty delta.
+    """
+    mock_google.sse = client_call_events('ping', [delta], 'requires_action')
+    async with model_request_stream(mock_model, [ModelRequest.user_text_prompt('hello')]) as stream:
+        async for _ in stream:
+            pass
+
+    [call] = stream.get().parts
+    assert isinstance(call, ToolCallPart) and call.args_as_dict() == {}
+
+
+async def test_streamed_unpaired_mcp_call_cut_off(
+    mock_model: GoogleInteractionsModel, mock_google: MockGoogle, allow_model_requests: None
+):
+    """A namespaced call with no result is a client call, so its cut-off arguments are kept as streamed.
+
+    Not recorded: synthetic events pin where the arguments are cut.
+    """
+    mock_google.sse = client_call_events('docs:lookup', ['{"query": "x'], 'incomplete')
+    async with model_request_stream(
+        mock_model,
+        [ModelRequest.user_text_prompt('hello')],
+        model_request_parameters=ModelRequestParameters(
+            native_tools=[MCPServerTool(id='docs', url='https://example.com/mcp')]
+        ),
+    ) as stream:
+        async for _ in stream:
+            pass
+
+    response = stream.get()
+    assert response.finish_reason == 'length'
+    [call] = response.parts
+    assert isinstance(call, ToolCallPart) and call.args == '{"query": "x'
+
+
+async def test_streamed_server_step_arguments_delta(
+    mock_model: GoogleInteractionsModel, mock_google: MockGoogle, allow_model_requests: None
+):
+    """Argument deltas on a step that isn't a `function_call` are still joined and parsed at `step.stop`.
+
+    Not recorded: the SDK's `step.delta` type allows `arguments_delta` on any step, so synthetic events pin it.
+    """
+    mock_google.sse = [
+        {
+            'event_type': 'step.start',
+            'index': 0,
+            'step': {'type': 'code_execution_call', 'id': 'run', 'arguments': {}},
+        },
+        {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'arguments_delta', 'arguments': '{"code": '}},
+        {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'arguments_delta', 'arguments': '"1+1"}'}},
+        {'event_type': 'step.stop', 'index': 0},
+        {'event_type': 'interaction.completed', 'interaction': {'status': 'completed'}},
+    ]
+    async with model_request_stream(mock_model, [ModelRequest.user_text_prompt('hello')]) as stream:
+        async for _ in stream:
+            pass
+
+    assert stream.get().parts == snapshot(
+        [
+            NativeToolCallPart(
+                tool_name='code_execution',
+                args={'code': '1+1'},
+                tool_call_id='run',
+                provider_name='google',
+                provider_details={
+                    'id': 'run',
+                    'type': 'code_execution_call',
+                    'google_interactions_step_index': 0,
+                    'google_interactions_content_index': 0,
+                },
+            )
+        ]
+    )
 
 
 @pytest.mark.parametrize('cloud', [False, True])

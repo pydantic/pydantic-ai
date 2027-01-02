@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
 from opentelemetry.context import Context, attach as _otel_attach, detach as _otel_detach
 from opentelemetry.trace import StatusCode, get_current_span
-from pydantic_core import ValidationError, to_json
+from pydantic_core import PydanticSerializationError, ValidationError, to_json
 
 from pydantic_ai import _usage_attribution
 from pydantic_ai._cache_health import CacheHealthDetector, CollapseReason, ConversationCacheMarkStore
@@ -45,13 +45,14 @@ from pydantic_ai._instrumentation import (
     run_otel_messages,
     safe_to_json,
     serialize_any,
+    serialize_tool_args,
     tool_result_otel_value,
     track_top_level_conversation,
     unowned_part_capability_ids,
 )
 from pydantic_ai._output import build_retried_tool_return
 from pydantic_ai._telemetry import bind_run_span, bind_tool_call_span
-from pydantic_ai._utils import UNSET, Unset, validate_model_response
+from pydantic_ai._utils import UNSET, Unset, is_str_mapping, validate_model_response
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -748,11 +749,20 @@ class Instrumentation(AbstractCapability[Any]):
         """
         names = self._instrumentation_names
         include_content = self.settings.include_content
+        arguments: str | None = None
+        if include_content:
+            try:
+                arguments = call.args_as_json_str()
+            except PydanticSerializationError:
+                # A lone surrogate, `bytes` that aren't UTF-8 (which a call made from code, such as `CodeMode`'s, can
+                # carry), or a type with no JSON form, which is recorded as its `str()`. Encoded as message spans
+                # encode dict arguments. Only the span falls back: `args_as_json_str` also builds model requests.
+                arguments = safe_to_json(serialize_tool_args(call.args_as_dict())).decode()
         return {
             'gen_ai.operation.name': 'execute_tool',
             'gen_ai.tool.name': call.tool_name,
             'gen_ai.tool.call.id': call.tool_call_id,
-            **({names.tool_arguments_attr: call.args_as_json_str()} if include_content else {}),
+            **({names.tool_arguments_attr: arguments} if arguments is not None else {}),
             **get_agent_run_baggage_attributes(),
             **run_metadata_span_attributes(self.settings, ctx.metadata),
             'logfire.msg': f'running tool: {call.tool_name}',
@@ -968,7 +978,17 @@ class Instrumentation(AbstractCapability[Any]):
         if tool_call is not None and tool_call.tool_call_id:
             attributes['gen_ai.tool.call.id'] = tool_call.tool_call_id
         if include_content:
-            attributes[names.tool_arguments_attr] = safe_to_json(redact_binary_content(output, self.settings)).decode()
+            arguments = redact_binary_content(output, self.settings)
+            try:
+                encoded_arguments = safe_to_json(arguments)
+            except (TypeError, ValueError):
+                # `bytes` that aren't UTF-8 or a value with no JSON form (`TypeError`), or a circular one
+                # (`ValueError`). A str-keyed mapping is encoded per value, as tool spans encode theirs; any other
+                # value is encoded whole.
+                encoded_arguments = safe_to_json(
+                    serialize_tool_args(arguments) if is_str_mapping(arguments) else serialize_any(arguments)
+                )
+            attributes[names.tool_arguments_attr] = encoded_arguments.decode()
 
         attributes['logfire.json_schema'] = to_json(
             {

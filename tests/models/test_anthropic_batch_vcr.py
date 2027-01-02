@@ -12,10 +12,11 @@ from pydantic_ai.capabilities import BatchModelRequests
 from pydantic_ai.direct import model_request_batch
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelServerError
 from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.models.batch import BatchRequest
 from pydantic_ai.models.instrumented import InstrumentedModel
 from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ModelSettings
 from tests.batch_vcr_utils import batch_poll_interval, wait_for_batch
 from tests.conftest import IsStr, RequestCapture, try_import
@@ -23,6 +24,7 @@ from tests.models.conftest import AnthropicModelFactory, anthropic_2023_06_01_cl
 
 with try_import() as imports_successful:
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+    from pydantic_ai.profiles.anthropic import AnthropicModelProfile
     from pydantic_ai.providers.anthropic import AnthropicProvider
 
 
@@ -272,3 +274,49 @@ async def test_anthropic_batch_usage_has_cache_and_thinking_tokens(
     assert second.usage.cache_read_tokens == first.usage.cache_write_tokens
     assert all(response.usage.output_reasoning_tokens > 0 for response in responses)
     assert all(_batch_priced(response) for response in responses)
+
+
+@pytest.mark.vcr
+async def test_anthropic_batch_schema_enforcement_failure(
+    allow_model_requests: None, anthropic_api_key: str, vcr: Cassette
+) -> None:
+    """A batch reports a schema the API can't enforce as a succeeded result, which leaves the other responses intact.
+
+    The recursive schema is Anthropic's published trigger:
+    https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
+    """
+    # The client-side limit check would reject this schema before sending.
+    model = AnthropicModel(
+        'claude-sonnet-5-6',
+        provider=AnthropicProvider(api_key=anthropic_api_key),
+        profile=AnthropicModelProfile(anthropic_enforces_strict_schema_limits=False),
+    )
+    recursive = {
+        'type': 'object',
+        'properties': {'next': {'$ref': '#'}},
+        'required': ['next'],
+        'additionalProperties': False,
+    }
+    failing = BatchRequest(
+        custom_id='schema-failed',
+        messages=[ModelRequest(parts=[UserPromptPart('Extract anything you like as JSON.')])],
+        model_settings={'max_tokens': 1024},
+        model_request_parameters=ModelRequestParameters(
+            output_mode='native', output_object=OutputObjectDefinition(json_schema=recursive, strict=True)
+        ),
+    )
+
+    ok_response, failed_response = await model_request_batch(
+        model,
+        [_request('schema-ok', {'max_tokens': 1024}), failing],
+        poll_interval=batch_poll_interval(vcr),
+        max_poll_interval=batch_poll_interval(vcr),
+    )
+
+    assert isinstance(ok_response, ModelResponse)
+    assert ok_response.text == 'OK.'
+    assert isinstance(failed_response, ModelResponse)
+    assert failed_response.finish_reason == 'error'
+    assert failed_response.provider_details == {'finish_reason': 'schema_enforcement_failed', 'processing': 'batch'}
+    assert failed_response.parts == []
+    assert failed_response.usage.output_tokens > 0
