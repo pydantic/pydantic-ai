@@ -1081,6 +1081,10 @@ class DecisionStreamedResponse(StreamedResponse):
     async def close_stream(self) -> None:
         """No live stream to close: the whole answer was in hand before the first event."""
 
+    def _holds_whole_response(self) -> bool:
+        # `get()` has only the parts whose events have been read.
+        return len(self._parts_manager.get_parts()) == len(self._response.parts)
+
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         for i, part in enumerate(self._response.parts):
             assert isinstance(part, ToolCallPart)  # `request` builds nothing else

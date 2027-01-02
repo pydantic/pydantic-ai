@@ -27,6 +27,7 @@ from pydantic_ai import (
     ModelResponse,
     RunTimedOut,
     TextPart,
+    UserError,
     capture_run_messages,
 )
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
@@ -231,6 +232,21 @@ async def test_slow_stream_consumer_counts_towards_the_deadline():
         async with agent.run_stream('hello') as result:
             async for _ in result.stream_text(delta=True, debounce_by=None):
                 await anyio.sleep(SHORT_TIMEOUT * 4)
+
+
+@pytest.mark.parametrize('anyio_backend', ['asyncio'])
+async def test_get_output_after_caught_stream_timeout(anyio_backend: str, clock: Clock):
+    """A response cut off by the deadline has no output, however often it's asked for."""
+    agent = Agent(
+        FunctionModel(stream_function=StreamThatHangs(clock)), model_settings={'request_timeout': LONG_TIMEOUT}
+    )
+
+    async with agent.run_stream('hello') as result:
+        with pytest.raises(ModelRequestTimeout) as timeout:
+            await result.get_output()
+        with pytest.raises(UserError, match="The model's response was only partly read") as exc_info:
+            await result.get_output()
+        assert exc_info.value.__cause__ is timeout.value
 
 
 @pytest.mark.parametrize('anyio_backend', ['asyncio'])
