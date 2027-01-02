@@ -54,6 +54,7 @@ from pydantic_ai.workspaces import WorkspaceRef
 from ._operation_backend import TemporalParameterTransport
 from ._spec import TEMPORAL_ENGINE_SPEC
 from ._toolset import CallToolParams, DynamicCallToolParams, GetToolsParams
+from ._unknown import flatten_unknown
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.abstract import AbstractAgent
@@ -258,12 +259,17 @@ class _CapabilityOperationTransport(
 
     def __init__(self, durability: TemporalDurability[Any], declaration: CapabilityMethodDeclaration) -> None:
         self._durability = durability
+        self._message_list_parameters = declaration._message_list_parameters  # pyright: ignore[reportPrivateUsage]
         self.result_type = capability_operation_result_type(declaration.result_type)
 
     def dump(self, params: CapabilityOperationParams) -> tuple[_CapabilityOperationParams, Any]:
         return (
             _CapabilityOperationParams(
-                arguments=params.arguments,
+                # An argument goes out flat only where its reader is known to take that form.
+                arguments={
+                    name: flatten_unknown(value) if name in self._message_list_parameters else value
+                    for name, value in params.arguments.items()
+                },
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(params.run_context),
                 model_id=params.model_id,
             ),
@@ -396,7 +402,7 @@ class _ModelRequestTransport(TemporalParameterTransport[ModelRequestParams, tupl
         ctx = params.run_context
         return (
             _RequestParams(
-                messages=params.messages,
+                messages=flatten_unknown(params.messages),
                 model_settings=cast(dict[str, Any] | None, params.model_settings),
                 model_request_parameters=params.model_request_parameters,
                 telemetry_mcp_url_ids=model_request_telemetry_url_ids(params.model_request_parameters),
@@ -442,7 +448,7 @@ class _CompactMessagesTransport(
         ctx = params.run_context
         return (
             _CompactMessagesParams(
-                messages=params.request_context.messages,
+                messages=flatten_unknown(params.request_context.messages),
                 model_settings=cast(dict[str, Any] | None, params.request_context.model_settings),
                 model_request_parameters=params.request_context.model_request_parameters,
                 telemetry_mcp_url_ids=model_request_telemetry_url_ids(params.request_context.model_request_parameters),
@@ -529,7 +535,7 @@ class _EventStreamHandlerTransport(
         event = events[0] if len(events) == 1 else events
         return (
             _EventStreamHandlerParams(
-                event=event,
+                event=flatten_unknown(event),
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(ctx),
             ),
             ctx.deps,

@@ -58,6 +58,7 @@ from ._toolset import (
     non_retryable_subclasses_as_application_errors,
     with_failed_unit_side_effects,
 )
+from ._unknown import flatten_unknown
 
 ParamsT = TypeVar('ParamsT')
 WireT = TypeVar('WireT')
@@ -335,8 +336,8 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                             return await operation.handler(semantic_params)
                     if capability_operation:
                         with retry_requests_as_application_errors():
-                            return await operation.handler(semantic_params)
-                    return await operation.handler(semantic_params)
+                            return flatten_unknown(await operation.handler(semantic_params))
+                    return flatten_unknown(await operation.handler(semantic_params))
 
         # Existing operation transports retain their shipped wire dataclasses and activity
         # signatures. New operation ids ride this generic registration path and only need a
@@ -364,7 +365,7 @@ class TemporalOperationBackend(RegisteredOperationBackend[TemporalOperationConfi
                 call = cast(ToolsetCallToolParams, semantic_params)
                 try:
                     result = cast(Awaitable[CallToolResult], operation.handler(semantic_params))
-                    return cast(ResultT, await record_child_workflow_usage(call.ctx, result))
+                    return cast(ResultT, flatten_unknown(await record_child_workflow_usage(call.ctx, result)))
                 except TemporalError as e:
                     raise _carrying_failed_unit_side_effects(e) from e.__cause__
                 except Exception as e:

@@ -80,6 +80,7 @@ from ._toolset import (
     toolset_temporal_activities,
     with_non_retryable_errors,
 )
+from ._unknown import flatten_unknown
 
 if TYPE_CHECKING:
     from pydantic_ai.agent.spec import AgentSpec
@@ -343,7 +344,7 @@ class TemporalAgent(WrapperAgent[AgentDepsT, OutputDataT]):
                 activity=self.event_stream_handler_activity,
                 args=[
                     _EventStreamHandlerParams(
-                        event=event,
+                        event=flatten_unknown(event),
                         serialized_run_context=serialized_run_context,
                     ),
                     ctx.deps,

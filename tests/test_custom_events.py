@@ -1147,9 +1147,35 @@ def test_unknown_event_without_payload_fields():
     with pytest.warns(UserWarning, match="Unknown event name 'unseen_bare'"):
         event = adapter.validate_python(wire)
     assert event == snapshot(UnknownCustomEvent(name='unseen_bare', data=None))
-    assert adapter.dump_python(event) == snapshot(
-        {'name': 'unseen_bare', 'tool_call_id': None, 'tool_name': None, 'event_kind': 'custom', 'data': None}
-    )
+    dumped = adapter.dump_python(event)
+    assert dumped == snapshot({'name': 'unseen_bare', 'tool_call_id': None, 'tool_name': None, 'event_kind': 'custom'})
+    with pytest.warns(UserWarning, match="Unknown event name 'unseen_bare'"):
+        reloaded = adapter.validate_python(dumped)
+    assert reloaded == event
+    assert adapter.dump_python(reloaded) == dumped
+
+
+def test_unknown_event_dump_without_payload_fields_loads_into_a_strict_class():
+    """A class that forbids extra keys loads the dump of a payload-less unknown event.
+
+    Not a VCR test: it checks event serialization, which makes no provider request.
+    """
+    adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+    with pytest.warns(UserWarning, match="Unknown event name 'strict_bare'"):
+        event = adapter.validate_python({'event_kind': 'custom', 'name': 'strict_bare'})
+    dumped = adapter.dump_python(event)
+
+    @pydantic.with_config(pydantic.ConfigDict(extra='forbid'))
+    @dataclass(kw_only=True)
+    class StrictBareEvent(CustomEvent, name='strict_bare'):
+        pass
+
+    try:
+        assert isinstance(
+            pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent).validate_python(dumped), StrictBareEvent
+        )
+    finally:
+        CUSTOM_EVENT_TYPES.pop('strict_bare', None)
 
 
 def test_unknown_event_data_key_collision_round_trips():

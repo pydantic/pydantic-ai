@@ -612,7 +612,9 @@ def _flatten_unknown(
             # The envelope's fields come first, then the payload's, as the class that defines the event writes them, so
             # the event dumps the same bytes in a process that imported that class and in one that didn't.
             return {**dumped, **{key: field for key, field in data.items() if key not in dumped}}
-        if not live_instance:
+        # No payload omits `data` rather than writing a synthetic `data: null`, so re-loading and dumping it again
+        # keeps the bytes it was stored as and its payload stays absent.
+        if not live_instance and data is not None:
             dumped['data'] = data
         return dumped
 

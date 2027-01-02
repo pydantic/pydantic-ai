@@ -7,7 +7,21 @@ from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from dataclasses import KW_ONLY, dataclass, field, fields, replace
 from functools import partial, update_wrapper, wraps
 from itertools import accumulate
-from typing import TYPE_CHECKING, Annotated, Any, Generic, ParamSpec, Self, TypeVar, cast, get_type_hints
+from types import NoneType, UnionType
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Generic,
+    ParamSpec,
+    Self,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 from weakref import WeakKeyDictionary
 
 from pydantic import Field
@@ -420,6 +434,9 @@ class CapabilityMethodDeclaration:
     result_type: object
     ctx_parameter: str | None
     model_request_parameter: str | None = None
+    _message_list_parameters: frozenset[str] = frozenset()
+    """The parameters declared as `list[ModelMessage]` or `list[ModelMessage] | None`, whose arguments are read back
+    through the message schema."""
 
     @property
     def model_request_hook(self) -> bool:
@@ -806,7 +823,22 @@ def _declaration(
         result_type=result_type,
         ctx_parameter=ctx_parameter,
         model_request_parameter=model_request_parameter,
+        _message_list_parameters=frozenset(
+            name
+            for name, parameter in signature.parameters.items()
+            # The annotation of `*args` or `**kwargs` is that of each item, not of the argument.
+            if parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            and _is_message_list(type_hints.get(name))
+        ),
     )
+
+
+def _is_message_list(annotation: object) -> bool:
+    """Whether `annotation` is `list[ModelMessage]` or `list[ModelMessage] | None`."""
+    if get_origin(annotation) in (Union, UnionType):
+        members = [member for member in get_args(annotation) if member is not NoneType]
+        annotation = members[0] if len(members) == 1 else None
+    return get_origin(annotation) is list and get_args(annotation) == (ModelMessage,)
 
 
 def _hook_return_hint(capability: AbstractCapability[Any], handler: Callable[..., Any]) -> object:

@@ -313,6 +313,30 @@ def test_unknown_kind_and_late_registration():
     assert pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent).validate_python(wire) == ReadyEvent(value=42)
 
 
+def test_unknown_event_without_payload_dumps_no_data_key():
+    """The dump reloads the same, and loads into a class that forbids extra keys.
+
+    Not a VCR test: it checks event serialization, which makes no provider request.
+    """
+    adapter = pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+    with pytest.warns(UserWarning, match="Unknown event kind 'strict.bare'"):
+        event = adapter.validate_python({'event_kind': 'capability', 'kind': 'strict.bare'})
+    dumped = adapter.dump_python(event)
+    assert 'data' not in dumped
+    with pytest.warns(UserWarning, match="Unknown event kind 'strict.bare'"):
+        assert adapter.dump_python(adapter.validate_python(dumped)) == dumped
+
+    @pydantic.with_config(pydantic.ConfigDict(extra='forbid'))
+    @dataclass(kw_only=True)
+    class BareEvent(CapabilityEvent, namespace='strict'):
+        pass
+
+    try:
+        assert isinstance(pydantic.TypeAdapter[AgentStreamEvent](AgentStreamEvent).validate_python(dumped), BareEvent)
+    finally:
+        CAPABILITY_EVENT_TYPES.pop('strict.bare', None)
+
+
 def test_unbuildable_event_class_degrades_to_unknown():
     """A registered class whose schema can't be built is left out of the union, instead of failing every decode (#16264).
 
