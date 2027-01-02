@@ -2310,7 +2310,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         the request continued from a response in the history.
         """
         previous_response_id = create_params.get('previous_response_id')
-        if given_settings.get('openai_previous_response_id') != 'auto' or not isinstance(previous_response_id, str):
+        if (
+            # A request already sent again without image generation calls gets no third attempt.
+            self._omits_image_calls
+            or given_settings.get('openai_previous_response_id') != 'auto'
+            or not isinstance(previous_response_id, str)
+        ):
             return False
         # An ID in `extra_body` replaces the chain's, so a resend would continue from it all the same.
         extra_body = given_settings.get('extra_body')

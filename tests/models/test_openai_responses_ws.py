@@ -4233,3 +4233,60 @@ async def test_deleted_image_generation_call_is_left_out_on_the_socket(
     assert result.output == 'ready'
     assert ['ig_gone' in str(frame['input']) for frame in socket.sent] == [True, False]
     assert [frame.get('stream_id') for frame in socket.sent] == [None, None]
+
+
+async def test_image_resend_that_falls_back_to_http_is_not_resent_again(
+    allow_model_requests: None, sockets: SocketHarness, http: HTTPResponses, monkeypatch: pytest.MonkeyPatch
+):
+    """The resend continues from a response the run was cut off from, and its refusal gets no third request.
+
+    The image call is in a hand-built response with no provider name, so it comes after the response the request
+    continues from and is still sent by ID.
+
+    Not a VCR test: scripted errors stand in for a deleted response, and no new socket can be opened.
+    """
+
+    class RetiringSocket(ScriptedSocket):
+        async def send(self, data: str | bytes) -> None:
+            monkeypatch.setattr('pydantic_ai.models.openai._responses_websocket.RETIREMENT_AGE', 0)
+            sockets.connect_error = OSError('unreachable')
+            await super().send(data)
+
+    gone: Frame = {
+        'type': 'error',
+        'status': 404,
+        'error': {'type': 'invalid_request_error', 'message': "Item with id 'ig_gone' not found."},
+    }
+    socket = RetiringSocket(responses=deque([[gone]]))
+    sockets.pending = deque([socket])
+    http.replies.append(
+        httpx2.Response(400, json={'error': {'type': 'invalid_request_error', 'message': 'No tool output found.'}})
+    )
+    history = with_history_digests(
+        [
+            ModelRequest.user_text_prompt('first'),
+            ModelResponse(
+                parts=[TextPart('cut')],
+                provider_name='openai',
+                provider_url='https://api.openai.com/v1/',
+                provider_response_id='resp_cut',
+                provider_details={'store': True},
+                state='interrupted',
+            ),
+            ModelRequest.user_text_prompt('second'),
+            ModelResponse(
+                parts=[
+                    NativeToolCallPart(tool_name='image_generation', tool_call_id='ig_gone', provider_name='openai')
+                ],
+            ),
+        ]
+    )
+    agent = Agent(_gone_model(http.provider()))
+    with pytest.warns(UserWarning, match='could not be established'):
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('third', message_history=history)
+
+    assert exc_info.value.status_code == 404
+    assert [frame.get('previous_response_id') for frame in socket.sent] == ['resp_cut']
+    assert 'ig_gone' in str(socket.sent[0]['input'])
+    assert [body.get('previous_response_id') for body in http.bodies] == ['resp_cut']
