@@ -51,7 +51,8 @@ async def compact_with_model(
     if kept_from == 0:
         # Nothing before the turn being answered, so nothing to compact.
         return None
-    # Compacted with the conversation's own request, so the provider reads its prompt cache.
+    # Compacted from the conversation's own request, so the provider can read its prompt cache (on OpenAI, by default
+    # only for `gpt-6.1-sol` and its dated snapshots on `api.openai.com`).
     conversation = request.conversation_request
     model = conversation.model
     compact_context = ModelRequestContext(
