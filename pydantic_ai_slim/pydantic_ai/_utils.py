@@ -1336,8 +1336,13 @@ def _rename_shared_defs_with_renamed_refs(
                 changed = True
 
 
-_MARKDOWN_FENCES_PATTERN = re.compile(r'```(?:\w+)?\r?\n(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
-_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
+# A fence's info string is any text up to the end of the opening line, without backticks (CommonMark), which also
+# keeps matching linear on long backtick runs. The JSON after it may be preceded by whitespace.
+_MARKDOWN_FENCES_PATTERN = re.compile(r'```[^`\r\n]*\r?\n\s*(\{.*?\})\s*(?:\r?\n?```|\Z)', flags=re.DOTALL)
+_MARKDOWN_FENCE_OPENING_PATTERN = re.compile(r'```(?P<info>[^`\r\n]*)\r?\n\s*\{')
+# A one-word info string with `{` right on the next line. Such an opening wins over an earlier, looser one, so that
+# e.g. a `c++` block ahead of a `json` block isn't taken for the response.
+_MARKDOWN_PLAIN_FENCE_OPENING_PATTERN = re.compile(r'```(?:\w+)?\r?\n\{')
 
 
 def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
@@ -1345,9 +1350,20 @@ def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
         return text
 
     # A search with the full pattern would scan to the end of the text from every opening that has no closing, which
-    # takes quadratic time. Matching at the first opening alone is linear and finds the same: whether a `}` ends the
-    # JSON doesn't depend on the opening, so any `}` that ends a later opening's JSON ends the first one's too.
-    opening = _MARKDOWN_FENCE_OPENING_PATTERN.search(text)
+    # takes quadratic time, so only match at one opening.
+    opening = _MARKDOWN_PLAIN_FENCE_OPENING_PATTERN.search(text)
+    # Unfenced JSON after leading whitespace can hold backticks at the end of a string, which only the looser opening
+    # would take for a fence.
+    if not opening and not text.lstrip().startswith('{'):
+        # A block tagged as some kind of JSON wins over an earlier block in another language. Its fence has to start
+        # its line: backticks inside a JSON string have at least a quote before them.
+        openings = list(_MARKDOWN_FENCE_OPENING_PATTERN.finditer(text))
+        tagged = (
+            o
+            for o in openings
+            if 'json' in o['info'].lower() and not text[text.rfind('\n', 0, o.start()) + 1 : o.start()].strip(' \t`')
+        )
+        opening = next(tagged, openings[0] if openings else None)
     if opening:
         match = _MARKDOWN_FENCES_PATTERN.match(text, opening.start())
         if match:
@@ -1355,8 +1371,9 @@ def strip_markdown_fences(text: str, *, allow_partial: bool = False) -> str:
         # While a still-open fenced response is streaming there is no closing fence yet, so with `allow_partial`
         # return the partial JSON so consumers can validate it incrementally. Only a single opening counts as a
         # stream in progress: with more than one, the partial JSON would also capture text after the object, so
-        # leave such text alone.
-        if allow_partial and not _MARKDOWN_FENCE_OPENING_PATTERN.search(text, opening.end()):
+        # leave such text alone. Only a plain opening counts as another one, as the looser pattern also matches
+        # backticks at the end of a JSON string.
+        if allow_partial and not _MARKDOWN_PLAIN_FENCE_OPENING_PATTERN.search(text, opening.end()):
             return text[opening.end() - 1 :]
 
     return text
