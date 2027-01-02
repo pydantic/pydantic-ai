@@ -597,6 +597,49 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         entry_id = forwarded_props.get('pydanticAiEntryId') if is_str_dict(forwarded_props) else None
         return entry_id if isinstance(entry_id, str) else None
 
+    @property
+    def _resume_entries(self) -> list[ResumeEntry] | None:
+        """The request's `resume[]` entries, or `None` when there are none or interrupts are unavailable."""
+        if not HAS_INTERRUPTS:
+            return None
+        return getattr(self.run_input, 'resume', None) or None
+
+    def sanitize_messages(
+        self,
+        messages: Sequence[ModelMessage],
+        *,
+        deferred_tool_results: DeferredToolResults | None = None,
+    ) -> list[ModelMessage]:
+        """Strip untrusted client parts, refusing a `resume` that leaves a pending tool call without a result.
+
+        For the parts stripped from every adapter's client-submitted messages, see
+        [`UIAdapter.sanitize_messages`][pydantic_ai.ui.UIAdapter.sanitize_messages]. With a client-held
+        history and a non-empty `resume`, a pending tool call that no result answers
+        is a `UserError` (a `RUN_ERROR` on the stream) rather than a stripped dangling tail: the AG-UI
+        spec requires a `resume` to address every open interrupt, and this adapter applies the same rule
+        to a deferred call still awaiting its result. The check runs here because
+        this is where the run's final `deferred_tool_results` are known, alongside the messages: an
+        application-supplied result answers its call, a tool message answers its call by making it no
+        longer pending, and a frontend tool's call (answered by a tool message, not an interrupt) stays
+        excluded. Server-held histories keep the agent's own rejection of a partial answer.
+        """
+        if self._client_holds_history and self._resume_entries:
+            resolved: set[str] = (
+                {*deferred_tool_results.approvals, *deferred_tool_results.calls} if deferred_tool_results else set()
+            )
+            frontend_tools = {tool.name for tool in self.run_input.tools or ()}
+            if unanswered := [
+                call.tool_call_id
+                for call in pending_tool_calls(messages)
+                if call.tool_call_id not in resolved and call.tool_name not in frontend_tools
+            ]:
+                raise UserError(
+                    f'`resume` leaves {len(unanswered)} pending tool call(s) without a result: '
+                    f'{", ".join(repr(tool_call_id) for tool_call_id in unanswered)}. Answer every pending approval '
+                    'in `resume` and send a tool message for any other pending call; partial resumes are not supported.'
+                )
+        return super().sanitize_messages(messages, deferred_tool_results=deferred_tool_results)
+
     @cached_property
     def deferred_tool_results(self) -> DeferredToolResults | None:
         """Translate AG-UI `RunAgentInput.resume[]` into Pydantic AI `DeferredToolResults`.
@@ -628,10 +671,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         Returns `None` when `resume` is missing or empty, or when the installed
         ag-ui-protocol predates the interrupt lifecycle.
         """
-        if not HAS_INTERRUPTS:
-            return None
-        resume: list[ResumeEntry] | None = getattr(self.run_input, 'resume', None)
-        if not resume:
+        if not (resume := self._resume_entries):
             return None
         approvals: dict[str, DeferredToolApprovalResult | bool] = {}
         for entry in resume:

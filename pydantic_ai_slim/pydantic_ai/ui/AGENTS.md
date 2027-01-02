@@ -87,6 +87,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - Passing `deferred_tool_results` to the run method replaces the client's answers entirely.
 - The AG-UI approval prompt shows each argument the model sent with its validated value. Defaults and arguments a validation hook added stay on the server (`approval_to_interrupt()`). Vercel AI still shows the model's raw arguments (#13700).
 - Vercel AI approvals need `sdk_version >= 6`, and AG-UI interrupts need 0.1.19. Below those, the run ends without an approval prompt (#11905).
+- With client-held history, an AG-UI `resume` that leaves a pending call without a result fails the run before any tool runs, even when the application supplied the other results. Frontend tool calls don't count. Without a `resume`, unanswered calls are stripped (#7040).
 
 ### Streaming order
 
