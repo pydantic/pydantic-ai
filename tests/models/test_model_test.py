@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
-from ipaddress import IPv4Address, IPv6Address
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -25,6 +25,10 @@ from pydantic import (
     Discriminator,
     EmailStr,
     Field,
+    IPvAnyAddress,
+    IPvAnyInterface,
+    IPvAnyNetwork,
+    NameEmail,
     SecretStr,
     StringConstraints,
     Tag,
@@ -2121,6 +2125,14 @@ TEST_MODEL_TYPES: dict[str, TypeForm[object]] = {
     'timedelta': timedelta,
     'ipv4': IPv4Address,
     'ipv6': IPv6Address,
+    'ipvanyaddress': IPvAnyAddress,
+    'ipvanyinterface': IPvAnyInterface,
+    'ipvanynetwork': IPvAnyNetwork,
+    'ipv4interface': IPv4Interface,
+    'ipv6interface': IPv6Interface,
+    'ipv4network': IPv4Network,
+    'ipv6network': IPv6Network,
+    'name_email': NameEmail,
     'bytes': bytes,
     'secret': SecretStr,
     'dict_min_length': Annotated[dict[str, int], Field(min_length=2)],
@@ -2591,6 +2603,8 @@ def test_test_model_generates_for_schemas_it_cant_satisfy(schema: JsonSchema):
         pytest.param('duration', -1, 'PT1S', id='duration-negative'),
         pytest.param('date', 10**7, '9405-01-28', id='date-past-9999'),
         pytest.param('date-time', -(10**7), '4641-12-04T00:00:00Z', id='date-time-before-year-1'),
+        pytest.param('ipv6network', 65_536, '2001:db8:0:1::/64', id='ipv6network-past-one-group'),
+        pytest.param('ipv6interface', 65_536, '2001:db8::1:0/128', id='ipv6interface-past-one-group'),
     ],
 )
 def test_test_model_generates_a_format_for_any_seed(fmt: str, seed: int, expected: str):
@@ -2600,3 +2614,141 @@ def test_test_model_generates_a_format_for_any_seed(fmt: str, seed: int, expecte
     """
     schema = _arguments_schema({'type': 'string', 'format': fmt}, {})
     assert _JsonSchemaTestData(schema, seed=seed).generate() == {'field': expected}
+
+
+@pytest.mark.parametrize(
+    'field_type',
+    [
+        pytest.param(
+            Annotated[set[Annotated[str, Field(json_schema_extra={'format': 'ipvanyaddress'})]], Field(min_length=300)],
+            id='ipvanyaddress-str-set',
+        ),
+        pytest.param(Annotated[set[IPvAnyAddress | str], Field(min_length=600)], id='ipvanyaddress-or-str-set'),
+        pytest.param(
+            Annotated[
+                dict[Annotated[str, Field(json_schema_extra={'format': 'ipvanyaddress'})], int], Field(min_length=300)
+            ],
+            id='ipvanyaddress-str-keys',
+        ),
+        pytest.param(Annotated[set[IPvAnyInterface], Field(min_length=300)], id='ipvanyinterface-set'),
+        pytest.param(Annotated[set[IPvAnyNetwork], Field(min_length=300)], id='ipvanynetwork-set'),
+        pytest.param(Annotated[set[IPv4Interface], Field(min_length=300)], id='ipv4interface-set'),
+        pytest.param(Annotated[set[IPv4Network], Field(min_length=300)], id='ipv4network-set'),
+    ],
+)
+def test_test_model_generates_distinct_ip_values_past_seed_255(field_type: TypeForm[object]):
+    """A set or dict with more than 256 IP addresses or networks gets distinct ones, so it keeps its size.
+
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    adapter = TypeAdapter[object](field_type)
+    field_schema = adapter.json_schema()
+    defs = field_schema.pop('$defs', {})
+    arguments = _JsonSchemaTestData(_arguments_schema(field_schema, defs)).generate()
+    adapter.validate_json(json.dumps(arguments['field']))
+
+
+@pytest.mark.parametrize(
+    ('fmt', 'expected'),
+    [
+        pytest.param('ipvanyaddress', 'a', id='ipvanyaddress'),
+        pytest.param('ipvanyinterface', 'a', id='ipvanyinterface'),
+        pytest.param('ipvanynetwork', 'a', id='ipvanynetwork'),
+        pytest.param('ipv4interface', 'a', id='ipv4interface'),
+        pytest.param('ipv6interface', 'a', id='ipv6interface'),
+        pytest.param('ipv4network', 'a', id='ipv4network'),
+        pytest.param('ipv6network', 'a', id='ipv6network'),
+        pytest.param('name-email', 'a', id='name-email'),
+        pytest.param('email', 'user0@example.com', id='email'),
+    ],
+)
+def test_test_model_network_format_beside_a_pattern(fmt: str, expected: str):
+    """A network or `name-email` format beside a `pattern` gets an ordinary string, which may match the pattern.
+
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    schema = _arguments_schema({'type': 'string', 'format': fmt, 'pattern': '^[a-z]$'}, {})
+    assert _JsonSchemaTestData(schema).generate() == {'field': expected}
+
+
+@pytest.mark.parametrize(
+    ('fmt', 'expected'),
+    [
+        pytest.param('ipvanyaddress', 'a', id='ipvanyaddress'),
+        pytest.param('email', 'user0@example.com', id='email'),
+    ],
+)
+def test_test_model_network_format_in_an_any_of_beside_a_pattern(fmt: str, expected: str):
+    """A `pattern` beside an `anyOf` reaches the member with a network format, which gets an ordinary string.
+
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    field: JsonSchema = {'anyOf': [{'type': 'string', 'format': fmt}, {'type': 'integer'}], 'pattern': '^[a-z]$'}
+    assert _JsonSchemaTestData(_arguments_schema(field, {})).generate() == {'field': expected}
+
+
+_BESIDE_CONSTRAINTS = [
+    pytest.param({'pattern': '^[a-z]$'}, id='pattern'),
+    pytest.param({'maxLength': 1}, id='max-length'),
+]
+
+
+@pytest.mark.parametrize('constraint', _BESIDE_CONSTRAINTS)
+@pytest.mark.parametrize(
+    'field',
+    [
+        pytest.param({'oneOf': [{'type': 'string', 'format': 'ipvanyaddress'}]}, id='one-of'),
+        pytest.param({'anyOf': [{'$ref': '#/$defs/Host'}]}, id='any-of-ref'),
+        pytest.param({'oneOf': [{'$ref': '#/$defs/Host'}]}, id='one-of-ref'),
+        pytest.param(
+            {'oneOf': [{'$ref': '#/$defs/Host'}], 'discriminator': {'propertyName': 'kind'}},
+            id='one-of-ref-with-discriminator',
+        ),
+        pytest.param({'$ref': '#/$defs/Host'}, id='ref'),
+        pytest.param({'anyOf': [{'$ref': '#/$defs/HostUnion'}]}, id='ref-to-one-of'),
+    ],
+)
+def test_test_model_constraint_beside_a_union_or_ref_to_a_network_format(field: JsonSchema, constraint: JsonSchema):
+    """A `pattern` or `maxLength` beside a `oneOf`, `anyOf` or `$ref` reaches the network format behind it.
+
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    host: JsonSchema = {'type': 'string', 'format': 'ipvanyaddress'}
+    defs: dict[str, JsonSchema] = {'Host': host, 'HostUnion': {'oneOf': [host]}}
+    assert _JsonSchemaTestData(_arguments_schema({**field, **constraint}, defs)).generate() == {'field': 'a'}
+
+
+@pytest.mark.parametrize('constraint', _BESIDE_CONSTRAINTS)
+def test_test_model_constraint_beside_a_property_names_ref(constraint: JsonSchema):
+    """A `pattern` or `maxLength` beside a `propertyNames` `$ref` reaches the network format it points at.
+
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    field: JsonSchema = {
+        'type': 'object',
+        'propertyNames': {'$ref': '#/$defs/Host', **constraint},
+        'additionalProperties': {'type': 'integer'},
+    }
+    defs: dict[str, JsonSchema] = {'Host': {'type': 'string', 'format': 'ipvanyaddress'}}
+    assert _JsonSchemaTestData(_arguments_schema(field, defs)).generate() == {'field': {'a': 0}}
+
+
+class _Contact(BaseModel):
+    host: IPvAnyAddress
+    interface: IPv6Interface
+    network: IPv4Network
+    email: NameEmail
+
+
+def test_testmodel_network_formats_in_output_and_tool_arguments():
+    """A run with network and `NameEmail` fields in its output type and a tool completes.
+
+    Not a VCR test: `TestModel` drives the run in-process, with no provider API to record.
+    """
+    calls: list[_Contact] = []
+
+    def save(contact: _Contact) -> None:
+        calls.append(contact)
+
+    result = Agent(TestModel(), output_type=_Contact, tools=[save]).run_sync('generate')
+    assert calls == [result.output]
