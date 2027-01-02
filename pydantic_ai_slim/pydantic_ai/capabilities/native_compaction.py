@@ -30,8 +30,9 @@ class NativeCompaction(AbstractCapability[Any]):
 
     The compaction request follows the request about to be sent, so the provider can read the prompt cache the
     conversation wrote. On Anthropic, it's sent with that request's settings, tools and instructions. On OpenAI, it's sent
-    with the instructions, and, by default only for `gpt-6.1-sol` on `api.openai.com`, with the tools, reasoning
-    settings, text verbosity and `parallel_tool_calls` of the request about to be sent, except in the cases the
+    with the instructions, and, by default only for `gpt-6.1-sol` and its dated snapshots on `api.openai.com`, with the
+    tools, reasoning settings, text verbosity and `parallel_tool_calls` of the request about to be sent, except in the
+    cases the
     [OpenAI docs](https://pydantic.dev/docs/ai/models/openai/#prompt-cache-on-compaction-requests) list, which also say when it can still
     miss the cache, such as after a change of tools, reasoning effort or text verbosity. It summarizes everything before
     the turn being answered: the request, and the response whose tool calls it answers. The compacted history is the

@@ -4283,10 +4283,7 @@ async def test_compaction_keeps_the_conversation_fields(
     assert {'tools', 'reasoning', 'text', 'parallel_tool_calls'} <= body.keys()
 
 
-async def test_compaction_of_computer_output_without_the_computer_tool_sends_only_that_tool(
-    allow_model_requests: None,
-):
-    """Not a VCR test: it pins the body of a run that stopped declaring the computer tool."""
+def _computer_history() -> list[ModelMessage]:
     messages: list[ModelMessage] = [
         ModelRequest.user_text_prompt('Look'),
         ModelResponse(
@@ -4314,17 +4311,43 @@ async def test_compaction_of_computer_output_without_the_computer_tool_sends_onl
             parts=[ToolReturnPart('computer', [FAKE_SCREENSHOT], tool_call_id='call_1', tool_kind=COMPUTER_KIND.id)]
         ),
     ]
+    return with_history_digests(messages)
 
+
+async def test_compaction_of_computer_output_without_the_computer_tool_sends_only_that_tool(
+    allow_model_requests: None,
+):
+    """Not a VCR test: it pins the body of a run that stopped declaring the computer tool."""
     # The server holds the call, so its output goes as a `computer_call_output`, whatever tool is declared.
     body = await _compaction_body(
         'gpt-5.5',
         settings=_settings(OpenAIResponsesModelSettings(openai_previous_response_id='auto')),
-        messages=with_history_digests(messages),
+        messages=_computer_history(),
     )
 
     assert any(isinstance(item, dict) and item.get('type') == 'computer_call_output' for item in _items(body))
     assert body.keys() == {'model', 'input', 'previous_response_id', 'tools'}
     assert body['tools'] == [{'type': 'computer'}]
+
+
+async def test_compaction_of_computer_output_with_the_computer_tool_sends_the_conversation_tools(
+    allow_model_requests: None,
+):
+    """Not a VCR test: it pins that a declared computer tool goes with the conversation's other tools."""
+    computer = ToolDefinition(name='computer', parameters_json_schema={'type': 'object'}, tool_kind=COMPUTER_KIND.id)
+    body = await _compaction_body(
+        settings=_settings(OpenAIResponsesModelSettings(openai_previous_response_id='auto')),
+        params=ModelRequestParameters(
+            function_tools=[computer, _LOOKUP], native_tools=[ComputerTool(display_size=FAKE_DISPLAY_SIZE)]
+        ),
+        messages=_computer_history(),
+    )
+
+    assert any(isinstance(item, dict) and item.get('type') == 'computer_call_output' for item in _items(body))
+    tools = body['tools']
+    assert isinstance(tools, list)
+    assert [tool['type'] for tool in tools if isinstance(tool, dict)] == ['computer', 'function']
+    assert {'reasoning', 'text', 'parallel_tool_calls'} <= body.keys()
 
 
 def _items(body: dict[str, JsonValue]) -> list[JsonValue]:
