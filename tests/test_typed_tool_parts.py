@@ -1114,7 +1114,7 @@ async def _run_with_schema(
         pytest.param(lookup_kind.id, 'content', _returns(_UNTYPED_OPTION_FIRST), None, id='anyof-untyped-first'),
     ],
 )
-async def test_the_kind_check_of_a_readable_schema(
+async def test_which_schemas_the_kind_check_refuses(
     kind_id: str, payload: Literal['args', 'content'], schema: dict[str, object], problem: str | None
 ) -> None:
     """Pins which of these schemas the check accepts and which it refuses.

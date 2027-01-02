@@ -274,8 +274,8 @@ def _shape_mismatch(shape: Any, json_schema: bytes, payload: Literal['args', 'co
     required field of the tool's, and where both give a field a JSON `type`, the types must overlap. A
     return schema whose top-level type rules out the shape's is reported as such; one that isn't an
     object with properties (a union, say) isn't checked field by field. Cached per shape and serialized
-    schema, as tools are collected on every step. A part of the tool's schema that can't be read, like a boolean
-    subschema, is left unchecked.
+    schema, as tools are collected on every step. What depends on a part of the tool's schema that can't be read,
+    like a boolean subschema, isn't checked.
     """
     declared = pydantic.TypeAdapter(shape).json_schema()
     schema: dict[str, Any] = pydantic_core.from_json(json_schema)
