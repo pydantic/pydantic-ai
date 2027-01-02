@@ -1498,7 +1498,7 @@ agent = Agent(
 ```
 
 1. Your own `activity_config` replaces the default one, so set its timeout again.
-2. Each activity is attempted up to 3 times, whatever makes it fail. The workflow then gets the error.
+2. Each activity is attempted at most 3 times. The workflow then gets the error.
 
 `schedule_to_close_timeout` limits the total time over all attempts. A `retry_policy` in a more specific [activity configuration](#activity-configuration) (model, toolset or tool) replaces the one from `activity_config`; the two aren't merged, and Pydantic AI still adds its own non-retryable error types.
 
