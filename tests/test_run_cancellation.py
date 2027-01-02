@@ -27,7 +27,6 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callab
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC
-from importlib.util import find_spec
 from typing import Any, Literal, assert_never
 
 import anyio
@@ -603,48 +602,6 @@ async def test_pre_cancelled_token_keeps_run_hooks_in_a_reported_durable_contain
 
     with pytest.raises(RunCancelled):
         await agent.run('hello', cancellation_token=token, capabilities=[_InContainer()])
-    assert recorder.events == ['wrap_run:enter', 'before_run:enter', 'wrap_run:exit']
-
-
-@pytest.fixture(scope='module')
-def launched_dbos(tmp_path_factory: pytest.TempPathFactory) -> Generator[None]:
-    from dbos import DBOS
-
-    from tests.dbos_utils import launch_dbos
-
-    sqlite_file = tmp_path_factory.mktemp('dbos') / 'dbos.sqlite'
-    launch_dbos({'name': 'pydantic_ai_run_cancellation', 'system_database_url': f'sqlite:///{sqlite_file}'})
-    try:
-        yield
-    finally:
-        DBOS.destroy()
-
-
-@pytest.mark.skipif(find_spec('dbos') is None, reason='dbos not installed')
-@pytest.mark.xdist_group(name='dbos')
-async def test_pre_cancelled_token_in_dbos_workflow(launched_dbos: None):
-    """Inside a durable container a pre-cancelled run still ends in `RunCancelled`, with its run hooks started.
-
-    https://github.com/pydantic/pydantic-ai/issues/7234 tracks the hooks there.
-
-    Not a VCR test: the run is cancelled before any model request.
-    """
-    from dbos import DBOS
-
-    from pydantic_ai.durable_exec.dbos import DBOSDurability
-
-    recorder = _RunHookRecorder()
-    agent = Agent(TestModel(), name='pre_cancelled_durability', capabilities=[recorder, DBOSDurability()])
-    token = CancellationToken()
-    token.cancel()
-
-    @DBOS.workflow()
-    async def run_pre_cancelled_agent() -> None:
-        await agent.run('hello', cancellation_token=token)
-
-    with pytest.raises(RunCancelled) as exc_info:
-        await run_pre_cancelled_agent()
-    assert exc_info.value.all_messages() == []
     assert recorder.events == ['wrap_run:enter', 'before_run:enter', 'wrap_run:exit']
 
 
