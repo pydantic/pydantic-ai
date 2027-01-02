@@ -77,8 +77,11 @@ DEFAULT_MAX_SCANNED_ENTRIES = 2_000
 """How many of the newest matching entries one search scores by default: `ConversationSearch`'s `max_scanned_messages`."""
 _EXCERPT_CHARS = 300
 
-_ARG_ADAPTER = TypeAdapter[object](object)
-_BASE64_ARG_ADAPTER = TypeAdapter[object](object, config=ConfigDict(ser_json_bytes='base64'))
+# `constants` keeps `NaN` and `Infinity`, as `args_as_json_str()` writes them.
+_ARG_ADAPTER = TypeAdapter[object](object, config=ConfigDict(ser_json_inf_nan='constants'))
+_BASE64_ARG_ADAPTER = TypeAdapter[object](
+    object, config=ConfigDict(ser_json_bytes='base64', ser_json_inf_nan='constants')
+)
 
 
 @dataclass

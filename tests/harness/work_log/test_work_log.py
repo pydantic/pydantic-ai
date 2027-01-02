@@ -437,6 +437,7 @@ class TestWorkLog:
         [
             pytest.param(b'\x89PNG\xff', '"iVBOR_8="', id='non-utf8-bytes'),
             pytest.param('a\udcff', '"a\\udcff"', id='lone-surrogate'),
+            pytest.param([float('inf'), b'\xff'], '[Infinity,"_w=="]', id='infinity-beside-non-utf8-bytes'),
             pytest.param(int, '"Unable to serialize: type"', id='no-json-form'),
             pytest.param(
                 _Login(password='hunter2', data=b'\xff'), '"Unable to serialize: _Login"', id='model-with-masked-field'
@@ -478,7 +479,10 @@ class TestWorkLog:
             _scripted(
                 [
                     NativeToolCallPart(
-                        'code_execution', {'data': b'\xff'}, tool_call_id='n1', provider_name='function'
+                        'code_execution',
+                        {'data': b'\xff', 'ratio': float('nan')},
+                        tool_call_id='n1',
+                        provider_name='function',
                     ),
                     NativeToolReturnPart('code_execution', 'ok', tool_call_id='n1', provider_name='function'),
                     TextPart('done'),
@@ -492,7 +496,7 @@ class TestWorkLog:
 
         assert result.output == 'done'
         assert _tool_calls(await store.read(_CONVERSATION)) == [
-            ('code_execution', 'n1', '{"data":"_w=="}', 'success', 'ok')
+            ('code_execution', 'n1', '{"data":"_w==","ratio":NaN}', 'success', 'ok')
         ]
 
     async def test_arguments_with_a_json_form_are_logged_as_their_json(self) -> None:
