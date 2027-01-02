@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 import warnings
 from abc import ABC, abstractmethod
@@ -201,17 +202,24 @@ def _check_content_type(request: Request, allowed_content_types: frozenset[str] 
     )
 
 
+_MAX_LISTED_VALIDATION_ERRORS = 10
+
+
 def validation_error_response(e: ValidationError) -> Response:
     """Build the 422 response returned when a UI request body fails validation."""
     from starlette.responses import Response
 
-    try:
-        content = e.json()
-    except ValueError:
-        # A body that isn't valid UTF-8 leaves the raw bytes on `input_value`, which
-        # `e.json()` can't serialize — drop the echoed input so the client still gets its
-        # 422 rather than a 500.
-        content = e.json(include_input=False)
+    if (error_count := e.error_count()) > _MAX_LISTED_VALIDATION_ERRORS:
+        # The error list costs many times the body that produced it, so it is never built.
+        content = json.dumps([{'type': 'too_many_errors', 'loc': [], 'msg': f'{error_count} validation errors'}])
+    else:
+        try:
+            content = e.json()
+        except ValueError:
+            # A body that isn't valid UTF-8 leaves the raw bytes on `input_value`, which
+            # `e.json()` can't serialize — drop the echoed input so the client still gets its
+            # 422 rather than a 500.
+            content = e.json(include_input=False)
     return Response(
         content=content,
         media_type='application/json',

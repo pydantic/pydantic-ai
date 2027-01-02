@@ -101,6 +101,7 @@ from .._utils import (
     without_internal_text_metadata,
 )
 from ._event_stream import VercelAIEventStream
+from ._fail_fast import validate_messages, validate_request_json
 from ._utils import (
     CAPABILITY_LOAD_DELTA_DATA_TYPE,
     COMPACTION_DATA_TYPE,
@@ -171,7 +172,6 @@ if TYPE_CHECKING:
 __all__ = ['VercelAIAdapter']
 
 request_data_ta: TypeAdapter[RequestData] = TypeAdapter(RequestData)
-_ui_messages_ta: TypeAdapter[list[UIMessage]] = TypeAdapter(list[UIMessage])
 
 _MEDIA_PREFIX_TO_URL_TYPE: dict[str, type[ImageUrl | AudioUrl | VideoUrl]] = {
     'image': ImageUrl,
@@ -254,7 +254,7 @@ class VercelAIAdapter(UIAdapter[RequestData, UIMessage, BaseChunk, AgentDepsT, O
     @classmethod
     def build_run_input(cls, body: bytes) -> RequestData:
         """Build a Vercel AI run input object from the request body."""
-        return request_data_ta.validate_json(body)
+        return validate_request_json(body)
 
     @classmethod
     async def from_request(
@@ -1870,7 +1870,7 @@ def _enqueued_ui_messages(data: Any) -> list[UIMessage]:
     """
     raw = data.get('messages') if _is_str_dict(data) else None
     try:
-        messages = _ui_messages_ta.validate_python(raw)
+        messages = validate_messages(raw)
     except ValidationError:
         return []
     return [

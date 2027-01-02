@@ -17,7 +17,7 @@ from typing import (
     cast,
 )
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import ValidationError
 
 from ... import ExternalToolset, ToolDefinition
 from ..._mcp_apps import get_mcp_app_tool_result
@@ -129,6 +129,7 @@ try:
 
     from .. import MessagesBuilder, UIAdapter, UIEventStream
     from ._event_stream import AGUIEventStream
+    from ._fail_fast import validate_messages, validate_run_input, validate_run_input_json
     from ._forward_compat import HAS_BINARY_INPUT_PART, adapt_unsupported_items
     from ._interrupt import (
         HAS_INTERRUPTS,
@@ -313,9 +314,6 @@ def _binary_input_to_user_content(
     raise ValueError('BinaryInputContent must have either a `url` or `data` field.')
 
 
-_messages_ta: TypeAdapter[list[Message]] = TypeAdapter(list[Message])
-
-
 def _enqueued_messages(content: dict[str, Any]) -> list[Message]:
     """The AG-UI messages in a `pydantic_ai_enqueued_messages` activity, or none when the client sent something malformed.
 
@@ -323,7 +321,7 @@ def _enqueued_messages(content: dict[str, Any]) -> list[Message]:
     honoring them would let it recurse `load_messages` as deeply as it liked.
     """
     try:
-        messages = _messages_ta.validate_python(content.get('messages'))
+        messages = validate_messages(content.get('messages'))
     except ValidationError:
         return []
     return [
@@ -452,7 +450,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
         video or document content; one with no MIME type or payload still raises.
         """
         try:
-            return RunAgentInput.model_validate_json(body)
+            return validate_run_input_json(body)
         except ValidationError:
             if (adapted := adapt_unsupported_items(body)) is None:
                 raise
@@ -460,7 +458,7 @@ class AGUIAdapter(UIAdapter[RunAgentInput, Message, BaseEvent, AgentDepsT, Outpu
 
         # Validated outside the `except` block so a body that is *also* malformed reports the
         # remaining errors on their own rather than chained behind the unknown-tag failure.
-        run_input = RunAgentInput.model_validate(payload)
+        run_input = validate_run_input(payload)
         if skipped:
             warnings.warn(
                 f'AG-UI content the installed ag-ui-protocol {DEFAULT_AG_UI_VERSION} does not support '

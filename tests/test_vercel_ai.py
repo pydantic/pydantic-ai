@@ -412,8 +412,6 @@ def test_submit_message_still_rejects_non_spec_keys_on_input_streaming_parts(dyn
     with pytest.raises(ValidationError) as exc_info:
         VercelAIAdapter.build_run_input(json.dumps(_streaming_tool_history_body(part)).encode())
 
-    # `UIMessagePart` is an undiscriminated union, so every member that fails to match reports its
-    # own errors; only the ones located on `nonsense_key` itself say why the part was rejected.
     errors = {error['type'] for error in exc_info.value.errors() if error['loc'][-1] == 'nonsense_key'}
     assert errors == snapshot({'extra_forbidden'})
 
@@ -5416,8 +5414,8 @@ def test_tool_approval_rejects_coercible_approved(approved: object, part_type: s
     with pytest.raises(ValidationError) as exc_info:
         VercelAIAdapter.build_run_input(_approval_request_body(approved, part_type))
 
-    # `UIMessagePart` is an undiscriminated union, so every member that fails to match reports its
-    # own errors; only the ones located on `approved` itself say why the approval was rejected.
+    # `ToolApproval` is an undiscriminated union, so both members report; only the errors located on
+    # `approved` itself say why the approval was rejected.
     errors = {error['type'] for error in exc_info.value.errors() if error['loc'][-1] == 'approved'}
     assert errors == snapshot({'bool_type', 'extra_forbidden'})
 

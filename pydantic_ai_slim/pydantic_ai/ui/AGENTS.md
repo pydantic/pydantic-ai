@@ -1,6 +1,6 @@
 # UI Adapters
 
-Read this before changing how a frontend's request becomes an agent run, or how a run's events and history reach a frontend: everything in `ui/` (the base adapter, `ag_ui/`, `vercel_ai/` and the web chat UI in `_web/`), `docs/ui/`, `docs/web.md`, `tests/ui_roundtrip/`, and `test_ui.py`, `test_ag_ui.py`, `test_vercel_ai.py`, `test_ui_web.py` and `test_ui_tool_visibility.py` in `tests/`.
+Read this before changing how a frontend's request becomes an agent run, or how a run's events and history reach a frontend: everything in `ui/` (the base adapter, `ag_ui/`, `vercel_ai/` and the web chat UI in `_web/`), `docs/ui/`, `docs/web.md`, `tests/ui_roundtrip/`, and `test_ui.py`, `test_ag_ui.py`, `test_vercel_ai.py`, `test_ui_web.py`, `test_ui_tool_visibility.py` and `test_ui_request_validation.py` in `tests/`.
 
 Other guides own the neighbouring code. Read the one that matches the change:
 
@@ -52,6 +52,7 @@ Each rule names its source. A PR that changes one changes documented behavior.
 - `manage_system_prompt='client'` hands over the system prompt, client `instructions`, and the system voice of `'no_output'` retry feedback. It hands over nothing else: capability parts and the reserved metadata are still dropped.
 - With `'server'`, the server's own prompts in trusted history are kept. Only the prompt that opens the history and copies of the agent's own prompt are replaced (#13798).
 - Client metadata and side-channel payloads are claims. A malformed one degrades to the plain part, or to no part, instead of failing the run (#13367, #10650). Validation in the payload helpers is shape hygiene, not a security check. An open gap is tracked in #17453. Undecodable file content is the exception: it raises, see the next rule.
+- An invalid request body must not be answered with one error per invalid item (#20528). Every list in an adapter's request model is validated with `fail_fast`, by the adapter's private request validator (`ag_ui/_fail_fast.py`, `vercel_ai/_fail_fast.py`), so the public request types accept what their annotations say from Python: add a new request model that holds a list to that module. Open gap: lists in side payloads and the entries of mappings such as `providerMetadata` (#20692). Each Vercel AI part of a request is validated against one model, and `validation_error_response()` replaces more than 10 errors with a count.
 - A client error is answered as one: 415 for the content type, 422 for an invalid body, including a client file that fails to decode while a client-held history loads (#15939), and a protocol error event once the stream has started (#8396, #15332, #15605). Open gap: #15351.
 - Request bodies must be `application/json`. That forces a CORS preflight, so it narrows which cross-site requests reach the adapter. It stays an allowlist, not content negotiation (#7382, #8396). It isn't the application's CSRF protection: an application that uses cookie authentication still needs its own CSRF policy.
 - `user_id` and `conversation_scope` come from the application's own authentication, never from the request (#15986, #12326).
@@ -229,6 +230,7 @@ Bugs cluster in these classes, and some of those listed are still open. A PR in 
 - Approvals: `test_server_message_history_rejects_an_approval_for_a_call_not_pending` in `tests/test_ag_ui.py` and `tests/test_vercel_ai.py`, `tests/test_ag_ui.py::test_resume_conflicting_answers_for_one_interrupt_fail_the_whole_run`, `tests/test_vercel_ai.py::test_server_history_conflicting_answers_for_one_tool_call_fail_the_request`, `::test_tool_approval_rejects_coercible_approved`.
 - AG-UI versions: `tests/test_ag_ui.py::test_client_protocol_version_decides_1_0_outcomes`, the `test_build_run_input_skips_unknown_*` and `test_retired_binary_part_*` tests, and CI's `test-lowest-versions` job for the 0.1.10 floor.
 - Stream lifecycle: `test_event_stream_*` and `test_run_stream_close_*` in `tests/test_ui.py`, `test_on_complete_run_error_ends_stream` and `test_agent_multiple_responses_use_distinct_parent_message_ids` in `tests/test_ag_ui.py`.
+- Invalid request bodies: `tests/test_ui_request_validation.py`, whose `test_every_list_a_client_sends_fails_fast` walks both request schemas.
 - Tool visibility, both protocols: `tests/test_ui_tool_visibility.py`.
 - Web chat UI: the `test_host_validation_*` tests and `test_chat_rejects_non_json_content_type` in `tests/test_ui_web.py`.
 

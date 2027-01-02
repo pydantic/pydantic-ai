@@ -186,7 +186,7 @@ Pass `allowed_hosts=['*']` to answer to any host, but only if something in front
 All routes are answered only for [allowed `Host` headers](#reaching-the-ui-under-a-hostname). The web UI app uses the following routes which should not be overwritten:
 
 - `/` and `/{id}` - Serves the chat UI
-- `/api/chat` - Chat endpoint (POST, OPTIONS). Requires `Content-Type: application/json`; other content types are rejected with `415`.
+- `/api/chat` - Chat endpoint (POST, OPTIONS). Requires `Content-Type: application/json`; other content types are rejected with `415`. A request body that fails validation gets `422`, as [Invalid requests](ui/overview.md#invalid-requests) describes.
 - `/api/configure` - Frontend configuration (GET)
 - `/api/health` - Health check (GET)
 
