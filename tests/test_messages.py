@@ -12,7 +12,7 @@ import textwrap
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import fields, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from types import FrameType
@@ -96,6 +96,7 @@ from pydantic_ai.messages import (
     FileUrl,
     LoadCapabilityCallPart,
     LoadCapabilityReturnPart,
+    ModelRequestAttempt,
     ModelSource,
     RealtimeSessionErrorEvent,
     ToolReturnContent,
@@ -1129,6 +1130,30 @@ def test_usage_arbitrary_fields_serialization_roundtrip():
     assert isinstance(loaded, ModelResponse)
     assert loaded.usage == usage
     assert loaded.usage.__dict__['future_tokens'] == 42
+
+
+def test_failed_attempt_usage_arbitrary_fields_survive_roundtrip():
+    """A failed attempt's usage keeps arbitrary counters alongside the response's own usage.
+
+    Not a VCR test: it serializes hand-built messages and talks to no provider.
+    """
+    attempt = ModelRequestAttempt(
+        model_name='rejected-model',
+        outcome='rejected',
+        timestamp=datetime(2026, 1, 2, tzinfo=UTC),
+        duration=timedelta(seconds=1),
+        usage=RequestUsage(web_searches=2),
+    )
+    messages: list[ModelMessage] = [
+        ModelResponse(parts=[], usage=RequestUsage(web_searches=1), failed_attempts=[attempt])
+    ]
+
+    payload = ModelMessagesTypeAdapter.dump_python(messages, mode='json')
+    assert payload[0]['usage']['web_searches'] == 1
+    assert payload[0]['failed_attempts'][0]['usage']['web_searches'] == 2
+
+    assert ModelMessagesTypeAdapter.validate_python(payload) == messages
+    assert ModelMessagesTypeAdapter.validate_json(ModelMessagesTypeAdapter.dump_json(messages)) == messages
 
 
 def test_usage_reasoning_and_one_hour_cache_fields_load_from_older_payloads():
