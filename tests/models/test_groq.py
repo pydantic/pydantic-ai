@@ -594,6 +594,7 @@ async def test_stream_releases_held_text_before_a_failed_tool_call(allow_model_r
         TextPart(content='<thi'),
         ToolCallPart(tool_name='get_weather', args={'city': 'Paris'}, tool_call_id=IsStr()),
     ]
+    assert response.state == 'complete'
 
 
 async def test_extra_headers(allow_model_requests: None, groq_api_key: str):

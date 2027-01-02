@@ -929,6 +929,8 @@ class GroqStreamedResponse(StreamedResponse):
             try:
                 if self._provider_timestamp is not None:  # pragma: no branch
                     self.provider_details = {'timestamp': self._provider_timestamp}
+                # The SDK ends the same way on `[DONE]` and on a dropped stream, so only a finish reason shows it ended.
+                self.state = 'incomplete'
                 async for chunk in MapStreamDecodeErrors(self._response, self._model_name):
                     for event in self._map_chunk(chunk):
                         yield event
@@ -936,6 +938,7 @@ class GroqStreamedResponse(StreamedResponse):
                 # The Groq SDK tries to be helpful by raising an exception when generated tool arguments don't match the schema,
                 # but we'd rather handle it ourselves so we can tell the model to retry the tool call
                 if (failed_generation := _parse_tool_use_failed_error(e.body)) is not None:
+                    self.state = 'complete'
                     for event in self._map_tool_use_failed(failed_generation):
                         yield event
                     return
@@ -958,6 +961,7 @@ class GroqStreamedResponse(StreamedResponse):
         if raw_finish_reason := choice.finish_reason:
             self.provider_details = {**(self.provider_details or {}), 'finish_reason': raw_finish_reason}
             self.finish_reason = _FINISH_REASON_MAP.get(raw_finish_reason)
+            self.state = 'complete'
 
         yield from self._map_reasoning_delta(choice.delta.reasoning)
 

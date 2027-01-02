@@ -7,7 +7,8 @@ transport: once cut off cleanly after the first text delta, and once with the ev
 from __future__ import annotations as _annotations
 
 import json
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,8 +17,8 @@ import pytest
 
 from pydantic_ai import Agent, DeferredToolRequests, RunContext
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.messages import AgentStreamEvent, FinishReason, ModelResponse, ModelResponseState
-from pydantic_ai.models import Model
+from pydantic_ai.messages import AgentStreamEvent, FinishReason, ModelRequest, ModelResponse, ModelResponseState
+from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import ExternalToolset
 
@@ -32,6 +33,12 @@ with try_import() as google_available:
     from pydantic_ai.models.google import GoogleModel
     from pydantic_ai.providers.google import GoogleProvider
 
+with try_import() as groq_available:
+    import httpx
+
+    from pydantic_ai.models.groq import GroqModel
+    from pydantic_ai.providers.groq import GroqProvider
+
 with try_import() as mistral_available:
     from pydantic_ai.models.mistral import MistralModel
     from pydantic_ai.providers.mistral import MistralProvider
@@ -39,6 +46,52 @@ with try_import() as mistral_available:
 with try_import() as openai_available:
     from pydantic_ai.models.openai import OpenAIResponsesModel
     from pydantic_ai.providers.openai import OpenAIProvider
+
+
+def _over_httpx2(
+    model: Callable[[httpx2.AsyncClient], Model],
+) -> Callable[[bytes], AbstractAsyncContextManager[Model]]:
+    """Serve a response body to a model whose SDK takes an `httpx2` client."""
+
+    @asynccontextmanager
+    async def serve(body: bytes) -> AsyncGenerator[Model]:
+        transport = httpx2.MockTransport(
+            lambda _: httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+        )
+        async with httpx2.AsyncClient(transport=transport) as http_client:
+            yield model(http_client)
+
+    return serve
+
+
+@asynccontextmanager
+async def _groq(body: bytes) -> AsyncGenerator[Model]:
+    """Serve a response body to `GroqModel`, whose SDK takes an `httpx` client."""
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
+    )
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        yield GroqModel('openai/gpt-oss-120b', provider=GroqProvider(api_key='test', http_client=http_client))
+
+
+def _groq_chunk(delta: dict[str, str], finish_reason: str | None = None, usage: dict[str, int] | None = None) -> str:
+    chunk: dict[str, object] = {
+        'id': 'chatcmpl-1',
+        'object': 'chat.completion.chunk',
+        'created': 1,
+        'model': 'openai/gpt-oss-120b',
+        'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish_reason}],
+    }
+    if usage is not None:
+        chunk['x_groq'] = {'id': 'req_1', 'usage': usage}
+    return f'data: {json.dumps(chunk)}\n\n'
+
+
+_GROQ_EVENTS = (_groq_chunk({'role': 'assistant', 'content': ''}), _groq_chunk({'content': 'Hello, th'}))
+_GROQ_TERMINAL_EVENTS = (
+    _groq_chunk({}, finish_reason='stop', usage={'prompt_tokens': 9, 'completion_tokens': 4, 'total_tokens': 13}),
+    'data: [DONE]\n\n',
+)
 
 
 def _anthropic(http_client: httpx2.AsyncClient) -> Model:
@@ -142,7 +195,7 @@ _OPENAI_MESSAGE: dict[str, Any] = {
 @dataclass(frozen=True)
 class Case:
     id: str
-    model: Callable[[httpx2.AsyncClient], Model]
+    model: Callable[[bytes], AbstractAsyncContextManager[Model]]
     events: tuple[str, ...]
     """The stream up to and including its first text delta."""
     terminal_events: tuple[str, ...]
@@ -153,14 +206,14 @@ class Case:
 CASES = [
     Case(
         id='anthropic',
-        model=_anthropic,
+        model=_over_httpx2(_anthropic),
         events=_ANTHROPIC_EVENTS,
         terminal_events=(_ANTHROPIC_CONTENT_BLOCK_STOP, _ANTHROPIC_MESSAGE_DELTA, _ANTHROPIC_MESSAGE_STOP),
         marks=(pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed'),),
     ),
     Case(
         id='google',
-        model=_google,
+        model=_over_httpx2(_google),
         events=(f'data: {json.dumps(_GOOGLE_TEXT_CHUNK)}\r\n\r\n',),
         terminal_events=(
             'data: '
@@ -177,8 +230,15 @@ CASES = [
         marks=(pytest.mark.skipif(not google_available(), reason='google-genai not installed'),),
     ),
     Case(
+        id='groq',
+        model=_groq,
+        events=_GROQ_EVENTS,
+        terminal_events=_GROQ_TERMINAL_EVENTS,
+        marks=(pytest.mark.skipif(not groq_available(), reason='groq not installed'),),
+    ),
+    Case(
         id='mistral',
-        model=_mistral,
+        model=_over_httpx2(_mistral),
         # Mistral opens with the role and empty content, and reports usage on the chunk with the finish reason.
         events=(
             _mistral_chunk({'role': 'assistant', 'content': ''}),
@@ -196,7 +256,7 @@ CASES = [
     ),
     Case(
         id='openai-responses',
-        model=_openai_responses,
+        model=_over_httpx2(_openai_responses),
         events=(
             sse_event(
                 'response.created',
@@ -259,15 +319,11 @@ CASES = [
 
 
 async def _stream(
-    model: Callable[[httpx2.AsyncClient], Model], events: Sequence[str]
+    serve: Callable[[bytes], AbstractAsyncContextManager[Model]], events: Sequence[str]
 ) -> tuple[ModelResponse, ModelResponse]:
     """Stream `events` through `Agent.run_stream`; return the last `stream_response()` and recorded responses."""
-    body = ''.join(events).encode()
-    transport = httpx2.MockTransport(
-        lambda _: httpx2.Response(200, headers={'content-type': 'text/event-stream'}, content=body)
-    )
-    async with httpx2.AsyncClient(transport=transport) as http_client:
-        agent = Agent(model(http_client))
+    async with serve(''.join(events).encode()) as model:
+        agent = Agent(model)
         async with agent.run_stream('Say hello.') as result:
             snapshots = [response async for response in result.stream_response(debounce_by=None)]
         recorded = result.all_messages()[-1]
@@ -296,11 +352,44 @@ async def test_stream_state(
     assert (recorded.state, recorded.finish_reason) == (expected_state, expected_finish_reason)
 
 
+@pytest.mark.skipif(not groq_available(), reason='groq not installed')
+async def test_groq_done_without_finish_reason(allow_model_requests: None):
+    """The Groq SDK ends a stream on `[DONE]` as it does on a dropped connection, so `[DONE]` alone is not enough.
+
+    Not a VCR test: Groq can't be made to send `[DONE]` without a `finish_reason`.
+    """
+    final, recorded = await _stream(_groq, (*_GROQ_EVENTS, 'data: [DONE]\n\n'))
+
+    assert (final.state, final.finish_reason) == ('incomplete', None)
+    assert (recorded.state, recorded.finish_reason) == ('incomplete', None)
+
+
+@pytest.mark.parametrize(('cancel', 'expected_state'), [(False, 'incomplete'), (True, 'interrupted')])
+@pytest.mark.skipif(not groq_available(), reason='groq not installed')
+async def test_groq_stream_stopped_early(allow_model_requests: None, cancel: bool, expected_state: ModelResponseState):
+    """A caller that stops reading a Groq stream early gets the state of that stop, not of the unread stream.
+
+    Not a VCR test: it asserts local stream state, which needs no provider behavior.
+    """
+    body = ''.join((*_GROQ_EVENTS, *_GROQ_TERMINAL_EVENTS)).encode()
+    async with _groq(body) as model:
+        async with model.request_stream(
+            [ModelRequest.user_text_prompt('Say hello.')], None, ModelRequestParameters()
+        ) as stream:
+            async for _event in stream:
+                break
+            if cancel:
+                await stream.cancel()
+        response = stream.get()
+
+    assert (response.text, response.state) == ('Hello, th', expected_state)
+
+
 @pytest.mark.skipif(not anthropic_available(), reason='anthropic not installed')
 async def test_anthropic_message_stop_without_stop_reason(allow_model_requests: None):
     """`message_stop` ends an Anthropic stream even when no `message_delta` reported a stop reason."""
     final, recorded = await _stream(
-        _anthropic, (*_ANTHROPIC_EVENTS, _ANTHROPIC_CONTENT_BLOCK_STOP, _ANTHROPIC_MESSAGE_STOP)
+        _over_httpx2(_anthropic), (*_ANTHROPIC_EVENTS, _ANTHROPIC_CONTENT_BLOCK_STOP, _ANTHROPIC_MESSAGE_STOP)
     )
 
     assert (final.state, final.finish_reason) == ('complete', None)

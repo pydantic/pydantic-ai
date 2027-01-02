@@ -362,6 +362,8 @@ CASES = [
                     provider_response_id='x',
                     run_id=IsStr(),
                     conversation_id=IsStr(),
+                    # The script sends no `finish_reason`.
+                    state='incomplete',
                 ),
                 ModelRequest(
                     parts=[
