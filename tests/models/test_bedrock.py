@@ -9096,12 +9096,14 @@ def _minimax_tool_schema(json_schema: dict[str, object]) -> dict[str, object]:
 def test_bedrock_minimax_writes_out_top_level_refs():
     """A top-level `$ref` is written out with its sibling keywords, unless its definition isn't an object.
 
-    An empty `$ref` names no definition and stays as written.
+    A `$ref` that isn't into `$defs`, even an empty one beside a definition with an empty name, stays as written.
+    A `null` where `properties` or a union would be stays too.
 
     Not a VCR test: these are schema shapes, which cassette matching would not check.
     """
     node = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}
     text = {'anyOf': [{'type': 'string'}, {'type': 'array', 'items': {'$ref': '#/$defs/Text'}}]}
+    unnamed = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/'}}}
     schema = _minimax_tool_schema(
         {
             'type': 'object',
@@ -9113,8 +9115,11 @@ def test_bedrock_minimax_writes_out_top_level_refs():
                 'second_text': {'$ref': '#/$defs/Text'},
                 'anything': True,
                 'empty': {'$ref': ''},
+                'unnamed': {'$ref': '#/$defs/'},
+                'null_one_of': {'type': 'string', 'oneOf': None},
+                'null_any_of': {'type': 'string', 'anyOf': None},
             },
-            '$defs': {'Node': node, 'Text': text},
+            '$defs': {'Node': node, 'Text': text, '': unnamed},
         }
     )
 
@@ -9133,7 +9138,13 @@ def test_bedrock_minimax_writes_out_top_level_refs():
             'second_text': {'$ref': '#/$defs/Text'},
             'anything': True,
             'empty': {'$ref': ''},
+            'unnamed': {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/'}}},
+            'null_one_of': {'type': 'string', 'oneOf': None},
+            'null_any_of': {'type': 'string', 'anyOf': None},
         }
+    )
+    assert _minimax_tool_schema({'type': 'object', 'properties': None}) == snapshot(
+        {'type': 'object', 'properties': None}
     )
 
 

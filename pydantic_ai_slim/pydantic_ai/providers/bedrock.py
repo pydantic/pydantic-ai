@@ -249,7 +249,7 @@ class _BedrockMiniMaxJsonSchemaTransformer(
         https://github.com/pydantic/pydantic-ai/issues/21070 and https://github.com/pydantic/pydantic-ai/issues/12077.
         """
         definitions: dict[str, JsonSchema] = schema.get('$defs', {})
-        properties: dict[str, JsonSchema | bool] = schema.get('properties', {})
+        properties: dict[str, JsonSchema | bool] = schema.get('properties') or {}
         for name, prop in properties.items():
             if isinstance(prop, bool):
                 continue
@@ -259,8 +259,8 @@ class _BedrockMiniMaxJsonSchemaTransformer(
     def _write_out_union_member_refs(self, schema: JsonSchema, definitions: dict[str, JsonSchema]) -> None:
         """Write out the definition of each direct `anyOf` or `oneOf` member of `schema` that is a `$ref`."""
         for union_kind in ('anyOf', 'oneOf'):
-            if union_kind in schema:
-                members: list[JsonSchema | bool] = schema[union_kind]
+            members: list[JsonSchema | bool] | None = schema.get(union_kind)
+            if members is not None:
                 schema[union_kind] = [
                     member if isinstance(member, bool) else self._write_out_ref(member, definitions)
                     for member in members
@@ -272,7 +272,7 @@ class _BedrockMiniMaxJsonSchemaTransformer(
         It is as it is too when the copy would pass the inlining size limit, so that the request is still sent.
         """
         ref: str | None = schema.get('$ref')
-        if ref is None:
+        if ref is None or not ref.startswith('#/$defs/'):
             return schema
         definition = definitions.get(definition_key(ref, definitions))
         if definition is None or definition.get('type') != 'object':
