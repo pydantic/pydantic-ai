@@ -43,11 +43,13 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 from pydantic_ai.run import AgentRunResult, AgentRunResultEvent
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
 from pydantic_ai_harness.pgtask import CheckpointDecodeError, PGTaskDurability, ReplayDivergenceError
 from pydantic_ai_harness.pgtask._context import _occurrences  # pyright: ignore[reportPrivateUsage]
 from tests.durable_exec.counting_mcp import counting_mcp_server
+from tests.harness._failing_count_model import FailingCountModel
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.harness.dynamic_workflow._concurrent_sub_agents import EXPECTED, build_orchestrator, summarize_model
 
@@ -1459,6 +1461,23 @@ class TestRetryAfter:
         # The wait is a durable sleep step of its own, between the two attempts.
         assert ('limited__model.request.retry_after', 0) in stored
         assert ('limited__model.request', 1) in stored
+
+    async def test_token_count_does_not_wait_retry_after(self, pgtask_db: PGTaskDatabase) -> None:
+        """A wait is a step in the task's journal, which a token count doesn't record."""
+        model = FailingCountModel(
+            ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        )
+        agent = Agent(model, name='counted', capabilities=[PGTaskDurability()])
+
+        async def body(attempt: int) -> None:
+            with pytest.raises(RuntimeError) as failure:
+                await agent.run('hi', usage_limits=UsageLimits(count_tokens_before_request=True))
+            assert 'ModelRateLimitError' in repr(failure.value)
+
+        # A second attempt leaves the first one an attempt to wait in, so a count that did wait would save the wait.
+        task_id = await run_in_task(pgtask_db, body, attempts=2)
+
+        assert (model.counts, await checkpoints(pgtask_db, task_id)) == (2, {})
 
     async def test_model_error_fails_the_attempt_without_a_wait_when_no_attempts_are_left(
         self, pgtask_db: PGTaskDatabase

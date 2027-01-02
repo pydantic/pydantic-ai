@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterable, AsyncIterator
 
 import pytest
+from aws_durable_execution_sdk_python.config import Duration
 from aws_durable_execution_sdk_python.exceptions import DurableExecutionsError
 from aws_durable_execution_sdk_python.retries import RetryDecision, RetryPresets
 from pydantic import BaseModel
@@ -31,8 +32,10 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 
+from .._failing_count_model import COUNT_ERROR_IDS, FailingCountModel, count_errors
 from .conftest import FakeDurableContext
 
 
@@ -222,3 +225,32 @@ class TestModelErrorsAcrossSteps:
         with pytest.raises(ModelHTTPError):
             run_durable(lambda: agent.run('go'), context=FakeDurableContext(sdk_failures=True))
         assert seen == [ModelHTTPError]
+
+
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=6), ids=COUNT_ERROR_IDS)
+def test_token_count_error_crosses_as_itself(
+    error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
+) -> None:
+    model = FailingCountModel(error)
+    agent = Agent(model, name='a', output_type=_Out, capabilities=[AWSLambdaDurability()])
+    ctx = FakeDurableContext(sdk_failures=True)
+
+    with pytest.raises(Exception) as raised:
+        run_durable(lambda: agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True)), context=ctx)
+
+    assert (type(raised.value), model.counts) == (raised_as, attempts)
+
+
+def test_token_count_retry_waits_the_model_errors_retry_after() -> None:
+    model = FailingCountModel(ModelHTTPError(429, 'primary', headers={'Retry-After': '30'}))
+    agent = Agent(model, name='a', output_type=_Out, capabilities=[AWSLambdaDurability()])
+    ctx = FakeDurableContext()
+
+    with pytest.raises(Exception):
+        run_durable(lambda: agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True)), context=ctx)
+
+    [operation] = ctx.failed
+    assert operation.name == 'a__model.count_tokens'
+    assert operation.config is not None and operation.config.retry_strategy is not None
+    assert isinstance(operation.error, Exception)
+    assert operation.config.retry_strategy(operation.error, 1) == RetryDecision.retry(Duration(seconds=30))

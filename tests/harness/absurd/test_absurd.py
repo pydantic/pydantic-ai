@@ -70,6 +70,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability, ReplayDivergenceError
 from pydantic_ai_harness.absurd._operation_backend import (
@@ -78,6 +79,7 @@ from pydantic_ai_harness.absurd._operation_backend import (
     _UNCHECKPOINTED_KINDS,  # pyright: ignore[reportPrivateUsage]
 )
 from pydantic_ai_harness.guardrails import GuardrailResult, InputGuardrail
+from tests.harness._failing_count_model import FailingCountModel
 from tests.harness._rate_limited_model import rate_limited_once, streaming_then_failing_once
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
@@ -1469,6 +1471,19 @@ class TestDurableSleep:
 
 
 class TestRetryAfter:
+    async def test_token_count_does_not_wait_retry_after(self, absurd: AsyncAbsurd) -> None:
+        """A wait is a checkpoint in the task's journal, which a token count doesn't record."""
+        model = FailingCountModel(
+            ModelHTTPError.for_category(ModelRateLimitError, status_code=429, model_name='fn', retry_after=0.0)
+        )
+        agent = Agent(model, name='counted', capabilities=[AbsurdDurability()])
+
+        async with running_task_context(absurd, 'counted') as ctx:
+            with pytest.raises(ModelRateLimitError):
+                await agent.run('hi', usage_limits=UsageLimits(count_tokens_before_request=True))
+
+        assert (model.counts, await checkpoints(absurd, ctx.task_id)) == (1, {})
+
     async def test_model_step_waits_retry_after_and_runs_again(self, absurd: AsyncAbsurd) -> None:
         """The failed attempt is checkpointed, the task sleeps the wait, and the model step runs again; a replay
         serves both from the checkpoints."""

@@ -16,8 +16,10 @@ from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.usage import UsageLimits
 
 from ...conftest import try_import
+from .._failing_count_model import COUNT_ERROR_IDS, FailingCountModel, count_errors
 
 with try_import() as imports_successful:
     from durabletask import task
@@ -145,3 +147,63 @@ class TestModelErrorsAcrossActivities:
             run = schedule_agent(durable_worker, agent, 'Hi', deps=None)
             with pytest.raises(OrchestrationFailedError, match='model error this worker cannot rebuild'):
                 completed(durable_worker, run)
+
+
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=3), ids=COUNT_ERROR_IDS)
+def test_token_count_error_crosses_as_itself(
+    durable_worker: InMemoryWorker, error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
+) -> None:
+    model = FailingCountModel(error)
+    policy = task.RetryPolicy(first_retry_interval=timedelta(seconds=1), max_number_of_attempts=3)
+    agent = Agent(model, name='a', output_type=_Out, capabilities=[AzureDurableTaskDurability(model_options=policy)])
+
+    def orchestrator(context: task.OrchestrationContext, payload: object) -> Generator[task.Task[object], object, str]:
+        async def body() -> str:
+            try:
+                await agent.run('Hi', usage_limits=UsageLimits(count_tokens_before_request=True))
+            except Exception as caught:
+                return type(caught).__name__
+            raise AssertionError('unreachable')  # pragma: no cover
+
+        return (yield from run_durable(context, body))
+
+    with registered_agent(durable_worker, agent):
+        durable_worker.add_orchestrator(orchestrator)
+        run = durable_worker.schedule(orchestrator)
+        durable_worker.run_until_idle()
+        while durable_worker.timers:
+            durable_worker.fire_timers()
+            durable_worker.run_until_idle()
+        caught = completed(durable_worker, run)
+
+    assert (caught, model.counts) == (raised_as.__name__, attempts)
+
+
+def test_token_count_retry_after_waits_on_a_durable_timer(durable_worker: InMemoryWorker) -> None:
+    model = FailingCountModel(ModelHTTPError(429, 'primary', headers={'Retry-After': '5'}))
+    policy = task.RetryPolicy(first_retry_interval=timedelta(seconds=30), max_number_of_attempts=2)
+    agent = Agent(model, name='a', output_type=_Out, capabilities=[AzureDurableTaskDurability(model_options=policy)])
+
+    def orchestrator(context: task.OrchestrationContext, payload: object) -> Generator[task.Task[object], object, int]:
+        async def body() -> int:
+            try:
+                await agent.run('Hi', usage_limits=UsageLimits(count_tokens_before_request=True))
+            except ModelHTTPError as error:
+                return error.status_code
+            raise AssertionError('unreachable')  # pragma: no cover
+
+        return (yield from run_durable(context, body))
+
+    waits: list[float] = []
+    with registered_agent(durable_worker, agent):
+        durable_worker.add_orchestrator(orchestrator)
+        run = durable_worker.schedule(orchestrator)
+        durable_worker.run_until_idle()
+        while durable_worker.timers:
+            [(_, _, timer)] = durable_worker.timers
+            waits.append(round((timer.fireAt.ToDatetime() - durable_worker.now).total_seconds(), 3))
+            durable_worker.fire_timers()
+            durable_worker.run_until_idle()
+        status = completed(durable_worker, run)
+
+    assert (status, waits, model.counts) == (429, [5.0], 2)

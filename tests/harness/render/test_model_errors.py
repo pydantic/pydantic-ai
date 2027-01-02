@@ -16,8 +16,10 @@ from pydantic_ai.exceptions import ModelHTTPError, ModelRequestRejectedError
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import RenderWorkflows
 
+from .._failing_count_model import COUNT_ERROR_IDS, FailingCountModel, count_errors
 from .conftest import RecordingTaskContext, TaskBoundary
 
 P = ParamSpec('P')
@@ -155,3 +157,24 @@ async def test_model_error_this_worker_cant_rebuild_is_a_protocol_error(record: 
 
     with pytest.raises(ValueError, match='model error this worker cannot rebuild'):
         await _run_in_task(agent, runtime, TaskBoundary(tamper_result=tamper))
+
+
+@pytest.mark.parametrize(('error', 'raised_as', 'attempts'), count_errors(server_error_attempts=3), ids=COUNT_ERROR_IDS)
+async def test_token_count_error_crosses_as_itself(
+    error: ModelHTTPError | None, raised_as: type[Exception], attempts: int
+) -> None:
+    model = FailingCountModel(error)
+    runtime = RenderWorkflows[None](Workflows())
+    agent = Agent(model, name='a', deps_type=type(None), output_type=_Out, capabilities=[runtime])
+
+    @runtime.task
+    async def root(ctx: TaskContext) -> None:
+        del ctx
+        await agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True))
+
+    pending = root.func(FailingTaskContext())
+    assert inspect.isawaitable(pending)
+    with pytest.raises(Exception) as raised:
+        await pending
+
+    assert (type(raised.value), model.counts) == (raised_as, attempts)

@@ -357,18 +357,17 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
 
 ## Constraints
 
-- **Steps are at least once, and retried by default.** A step is checkpointed after it runs, so an
-  interruption between a tool's side effect and its checkpoint re-runs the tool when the execution
-  resumes. On top of that, the SDK's default retry policy is six attempts with exponential backoff
-  (5s to 60s), applied to every model request and every tool call. A step that fails with an error
-  a retry can't fix (`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`, such as
-  `UserError` or `UsageLimitExceeded`) isn't retried, whatever its `retry_strategy`; nor is a model step whose
-  request the provider rejected (`ModelRequestRejectedError`, such as a 400). A failed model step reaches the agent
-  as the model error it raised, not as the SDK's step error, so `ModelFallback` and `on_model_request_error` hooks
-  see it, and the `retry_strategy` you configure is called with it too. Keep tool side effects
-  idempotent. `AT_MOST_ONCE_PER_RETRY` alone is not enough to make a tool run once: it prevents
-  re-execution after an interruption *within* an attempt, but the retry policy still starts further
-  attempts that do execute the body. For a tool that must not repeat, set both:
+- **Steps are at least once, and retried by default.** A step is checkpointed after it runs, so an interruption
+  between a tool's side effect and its checkpoint re-runs the tool when the execution resumes. On top of that, the
+  SDK's default retry policy is six attempts with exponential backoff (5s to 60s), applied to every model request and
+  every tool call. A step that fails with an error a retry can't fix (`pydantic_ai.durable_exec.NON_RETRYABLE_ERRORS`,
+  such as `UserError` or `UsageLimitExceeded`) isn't retried, whatever its `retry_strategy`; nor is a model step whose
+  request the provider rejected (`ModelRequestRejectedError`, such as a 400). A failed model step reaches the agent as
+  the model error it raised, not as the SDK's step error, so `ModelFallback` and `on_model_request_error` hooks see a
+  failed request's, and the `retry_strategy` you configure is called with the model error too. Keep tool side effects
+  idempotent. `AT_MOST_ONCE_PER_RETRY` alone is not enough to make a tool run once: it prevents re-execution after an
+  interruption *within* an attempt, but the retry policy still starts further attempts that do execute the body. For a
+  tool that must not repeat, set both:
 
     ```python {names="defined"}
     from aws_durable_execution_sdk_python.config import StepSemantics
@@ -382,7 +381,7 @@ agent that start concurrently. A run started inside a parallel branch gets a ran
   enabled alongside the step retry policy multiplies the attempts, and a retry inside the step
   waits out the provider's `Retry-After` while the invocation runs. Disable one side, for example
   with `model_settings={'max_retries': 0}` on the agent.
-- **A model step's retry waits the provider's `Retry-After`.** When a model request fails with a
+- **A model step's retry waits the provider's `Retry-After`.** When a model request or token count fails with a
   model error that has a `retry_after` (read from a `Retry-After` or `retry-after-ms` header, for
   example) and the step's retry strategy retries it, the execution suspends for that long, rounded
   up to whole seconds (at least one), instead of the strategy's delay. No compute is billed while it waits. The
