@@ -18339,3 +18339,23 @@ def test_tool_sync_function_returning_coroutine():
 
     result = agent.run_sync('Hello')
     assert result.output == snapshot('tool result value')
+
+
+def test_model_stop_async_iteration_is_retried():
+    """A model request that raises `StopAsyncIteration` once is made again, and the run succeeds.
+
+    Not a VCR test: no provider response makes a model raise `StopAsyncIteration`.
+    """
+    calls = 0
+
+    def flaky_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise StopAsyncIteration
+        return ModelResponse(parts=[TextPart('done')])
+
+    result = Agent(FunctionModel(flaky_model)).run_sync('Hello')
+
+    assert result.output == 'done'
+    assert calls == 2

@@ -39,7 +39,7 @@ Each rule names its source. A PR that changes one changes documented behavior an
 
 ### Errors and cancellation
 
-- A node's exception never propagates into the task group. `_run_tracked_task` sends it through the result stream, `iter_graph` yields it as an `ErrorMarker`, and `GraphRun.__anext__` raises the original exception. The caller can recover with `override_next()`; without an override the next iteration raises it again. An error from a `@g.stream` step travels the same path. (#5023, #8304)
+- A node's exception never propagates into the task group. `_run_tracked_task` sends it through the result stream, `iter_graph` yields it as an `ErrorMarker`, and `GraphRun.__anext__` raises the original exception, except that a `StopAsyncIteration`, which would end `async for`, arrives as a `GraphRuntimeError` from it; `next()` and `Graph.run()` raise the original. The caller can recover with `override_next()`; without an override the next iteration raises it again. An error from a `@g.stream` step travels the same path. (#5023, #8304)
 - When a run reaches its end, it cancels each remaining task through that task's own `CancelScope`, not through the task group's scope. The task group's scope also covers the caller's code inside `async with graph.iter()`. (#15074)
 - When an error raised out of `iter_graph` ends a run, `GraphRun` cancels the remaining tasks as the `graph.iter()` block exits, not before, so code that caught the error inside the block still runs beside them. (#18770)
 - A `CancelledError` from outside stays a `CancelledError`. `BrokenResourceError` and `ClosedResourceError` on the result stream during teardown are expected and swallowed. (#3675, #6149)

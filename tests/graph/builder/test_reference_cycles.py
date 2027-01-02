@@ -68,14 +68,16 @@ async def test_unentered_graph_run_releases_dependencies() -> None:
         gc.enable()
 
 
-@pytest.mark.parametrize('failure', ['step', 'consumer'])
+@pytest.mark.parametrize('failure', ['step', 'stop_async_iteration', 'consumer'])
 async def test_failed_graph_keeps_inspection_without_retaining_dropped_dependencies(
-    failure: Literal['step', 'consumer'],
+    failure: Literal['step', 'stop_async_iteration', 'consumer'],
 ) -> None:
     builder = GraphBuilder(deps_type=Deps, output_type=int)
 
     @builder.step
     async def fail_step(ctx: StepContext[None, Deps, None]) -> int:
+        if failure == 'stop_async_iteration':
+            raise StopAsyncIteration
         raise RuntimeError('step failed')
 
     builder.add(builder.edge_from(builder.start_node).to(fail_step), builder.edge_from(fail_step).to(builder.end_node))
@@ -110,6 +112,11 @@ async def test_failed_graph_keeps_inspection_without_retaining_dropped_dependenc
             marker = runs[0].next_task
             assert isinstance(marker, ErrorMarker)
             assert marker.error is errors[0]
+            del marker
+        elif failure == 'stop_async_iteration':
+            marker = runs[0].next_task
+            assert isinstance(marker, ErrorMarker)
+            assert marker.error is errors[0].__cause__
             del marker
         errors.clear()
         assert ref() is not None
