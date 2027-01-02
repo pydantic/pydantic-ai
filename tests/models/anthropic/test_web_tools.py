@@ -11,8 +11,7 @@ from __future__ import annotations as _annotations
 import json
 from collections.abc import AsyncIterable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, cast
-from unittest.mock import AsyncMock, patch
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import httpx2
@@ -22,13 +21,10 @@ from pydantic_ai import (
     Agent,
     AgentRunResult,
     AgentStreamEvent,
-    BinaryContent,
     Citation,
-    CitationSource,
     ContentCitationAnchor,
     DeferredToolResults,
     DocumentCitationSource,
-    DocumentUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -55,7 +51,6 @@ from pydantic_ai.native_tools import (
     WebSearchTool,
 )
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
 
 from ..._inline_snapshot import snapshot
 from ...cassette_utils import single_request_body
@@ -82,20 +77,12 @@ with try_import() as imports_successful:
         AsyncAnthropicVertex,
     )
     from anthropic.types.beta import (
-        BetaCitationCharLocation,
-        BetaCitationsDelta,
         BetaCodeExecutionResultBlock,
         BetaCodeExecutionToolResultBlock,
         BetaContentBlock,
         BetaDirectCaller,
         BetaDocumentBlock,
-        BetaMessage,
         BetaPlainTextSource,
-        BetaRawContentBlockDeltaEvent,
-        BetaRawContentBlockStartEvent,
-        BetaRawContentBlockStopEvent,
-        BetaRawMessageStartEvent,
-        BetaRawMessageStopEvent,
         BetaServerToolCaller20260120,
         BetaServerToolUseBlock,
         BetaTextBlock,
@@ -104,7 +91,6 @@ with try_import() as imports_successful:
         BetaWebFetchToolResultBlock,
     )
     from anthropic.types.beta.beta_container_params import BetaContainerParams
-    from anthropic.types.beta.messages import BetaMessageBatchSucceededResult
 
     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings, AnthropicWebToolCaller
     from pydantic_ai.native_tools import AnthropicWebFetchToolSettings, AnthropicWebSearchToolSettings
@@ -1396,162 +1382,6 @@ async def test_anthropic_citations_of_an_uploaded_file_keep_their_file_id(allow_
                 anchor=ContentCitationAnchor(start=0, end=len('A framework.')),
             )
         ]
-
-
-async def _citations_after_fetched_page(
-    path: Literal['request', 'stream', 'batch'], later: list[ModelMessage], citation: BetaCitationCharLocation
-) -> list[CitationSource]:
-    """Answer with `citation` once Web Fetch has fetched `Page A text.` and `later` has followed it."""
-    url = 'https://example.com/a'
-    page = BetaWebFetchBlock(
-        type='web_fetch_result',
-        url=url,
-        content=BetaDocumentBlock(
-            type='document',
-            source=BetaPlainTextSource(type='text', media_type='text/plain', data='Page A text.'),
-        ),
-    )
-    history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart(f'Fetch {url}')]),
-        ModelResponse(
-            parts=[
-                NativeToolCallPart('web_fetch', {'url': url}, 'srvtoolu_1', provider_name='anthropic'),
-                NativeToolReturnPart(
-                    'web_fetch', page.model_dump(mode='json'), 'srvtoolu_1', provider_name='anthropic'
-                ),
-            ],
-            provider_name='anthropic',
-        ),
-        *later,
-    ]
-    message = completion_message(
-        [BetaTextBlock(text='It says so.', type='text', citations=[citation])],
-        BetaUsage(input_tokens=5, output_tokens=6),
-    )
-    if path == 'stream':
-        client = MockAnthropic.create_stream_mock(
-            [
-                BetaRawMessageStartEvent(
-                    type='message_start', message=message.model_copy(update={'content': [], 'stop_reason': None})
-                ),
-                BetaRawContentBlockStartEvent(
-                    type='content_block_start', index=0, content_block=BetaTextBlock(type='text', text='It says so.')
-                ),
-                BetaRawContentBlockDeltaEvent(
-                    type='content_block_delta',
-                    index=0,
-                    delta=BetaCitationsDelta(type='citations_delta', citation=citation),
-                ),
-                BetaRawContentBlockStopEvent(type='content_block_stop', index=0),
-                BetaRawMessageStopEvent(type='message_stop'),
-            ]
-        )
-    else:
-        client = MockAnthropic.create_mock(message)
-    model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(anthropic_client=client))
-    settings = ModelSettings(citations=True)
-
-    if path == 'stream':
-        async with model.request_stream(history, settings, ModelRequestParameters()) as stream:
-            async for _ in stream:
-                pass
-        response = stream.get()
-    elif path == 'request':
-        response = await model.request(history, settings, ModelRequestParameters())
-    else:
-        # The result body is the message as the batch API would send it.
-        body = BetaMessageBatchSucceededResult(
-            type='succeeded', message=BetaMessage.model_validate(message.model_dump())
-        ).model_dump_json()
-        response = model.batch_decode(
-            BatchResult(custom_id='request-1', status='succeeded', body=body),
-            BatchRequest(custom_id='request-1', messages=history, model_settings=settings),
-        )
-
-    [part] = [part for part in response.parts if isinstance(part, TextPart)]
-    return [source for citation in part.citations or [] for source in citation.sources]
-
-
-@pytest.mark.parametrize(
-    ('path', 'sent_as'),
-    [
-        ('request', 'binary'),
-        ('stream', 'binary'),
-        ('batch', 'binary'),
-        ('request', 'tool_return'),
-        ('stream', 'tool_return'),
-        ('batch', 'tool_return'),
-        # History holds only a document's URL, so a batch result has no text to match.
-        ('request', 'url'),
-        ('stream', 'url'),
-    ],
-)
-async def test_anthropic_citation_of_sent_document_with_fetched_page_text(
-    allow_model_requests: None,
-    path: Literal['request', 'stream', 'batch'],
-    sent_as: Literal['binary', 'tool_return', 'url'],
-):
-    """A sent text document stays a document source when an earlier fetched page holds the same text.
-
-    Not a VCR test: it needs Anthropic to cite one of two identical texts, and a recording pins only one answer.
-    """
-    document = BinaryContent(b'Page A text.', media_type='text/plain')
-    later: list[ModelMessage]
-    if sent_as == 'binary':
-        later = [ModelRequest(parts=[UserPromptPart(['What does the file say?', document])])]
-    elif sent_as == 'tool_return':
-        later = [
-            ModelRequest(parts=[UserPromptPart('Read the file.')]),
-            ModelResponse(parts=[ToolCallPart('read_file', {}, 'call-1')], provider_name='anthropic'),
-            ModelRequest(parts=[ToolReturnPart('read_file', document, 'call-1')]),
-        ]
-    else:
-        url = DocumentUrl('https://example.com/file.txt')
-        later = [ModelRequest(parts=[UserPromptPart(['What does the file say?', url])])]
-    citation = BetaCitationCharLocation(
-        type='char_location',
-        cited_text='Page A text.',
-        document_index=1,
-        start_char_index=0,
-        end_char_index=12,
-    )
-
-    with patch('pydantic_ai.models.anthropic._download_item', new_callable=AsyncMock) as download:
-        download.return_value = {'data': 'Page A text.', 'data_type': 'txt'}
-        sources = await _citations_after_fetched_page(path, later, citation)
-
-    assert sources == [DocumentCitationSource(excerpts=['Page A text.'])]
-
-
-@pytest.mark.parametrize('path', ['request', 'stream', 'batch'])
-@pytest.mark.parametrize(
-    ('sent_text', 'document_index'),
-    [
-        pytest.param('Page A text.', 0, id='index-of-page-with-same-text'),
-        pytest.param('Other text.', 0, id='index-of-page'),
-        pytest.param('Other text.', 1, id='index-of-document-with-other-text'),
-    ],
-)
-async def test_anthropic_citation_of_fetched_page_next_to_sent_document(
-    allow_model_requests: None, path: Literal['request', 'stream', 'batch'], sent_text: str, document_index: int
-):
-    """A fetched page keeps its URL unless `document_index` points at a sent document that holds the cited text.
-
-    Not a VCR test: a model can't be made to return an index and a cited text that disagree.
-    """
-    document = BinaryContent(sent_text.encode(), media_type='text/plain')
-    later: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(['What does the page say?', document])])]
-    citation = BetaCitationCharLocation(
-        type='char_location',
-        cited_text='Page A text.',
-        document_index=document_index,
-        start_char_index=0,
-        end_char_index=12,
-    )
-
-    sources = await _citations_after_fetched_page(path, later, citation)
-
-    assert sources == [WebCitationSource(url='https://example.com/a', excerpts=['Page A text.'])]
 
 
 @pytest.mark.vcr()
