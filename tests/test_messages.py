@@ -588,6 +588,9 @@ def test_binary_content_unknown_media_type():
     assert other.is_document is False
     with pytest.raises(ValueError, match='Unknown media type: model/custom'):
         other.format
+    # Without parameters, the value is looked up as is, so a trailing space is not trimmed.
+    with pytest.raises(ValueError, match='Unknown media type: image/png '):
+        BinaryContent(data=b'Hello, world!', media_type='image/png ').format
 
 
 @pytest.mark.parametrize(
@@ -601,8 +604,6 @@ def test_binary_content_unknown_media_type():
         # A parameterized `application/*` type has the generic format.
         ('application/pdf;charset=binary', 'bin'),
         ('application/json;charset=utf-8', 'bin'),
-        # Without parameters, the value is looked up as is.
-        ('application/pdf ', 'bin'),
     ],
 )
 def test_binary_content_format_of_media_type_with_parameters(media_type: str, format: str):
