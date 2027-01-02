@@ -512,6 +512,7 @@ async def _wait(
 
     `'cancelled'` when the user dismissed the pasted code, `'timeout'` when the deadline passed.
     """
+    # Since `anyio` 4.17.0 a cancelled `run_sync` waits for its thread; this one ends only once the process is stopped.
     exited = asyncio.ensure_future(to_thread.run_sync(running.process.wait, abandon_on_cancel=True))
     prompt: asyncio.Task[str | None] | None = None
     try:

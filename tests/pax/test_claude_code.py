@@ -30,6 +30,7 @@ from pydantic_ai_pax.models import SignInCancelled, claude_code
 from pydantic_ai_pax.models.accounts import accounts, sign_out
 from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, account_key, accounts_settings_menu
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs
 
@@ -839,16 +840,25 @@ async def test_finished_fails_when_claude_code_is_not_logged_in(
 
 
 class PendingLogin:
+    """A `claude auth login` that exits only once stopped."""
+
     stdin = None
-    terminated = False
+    wait_ran_out = False
+
+    def __init__(self) -> None:
+        self.stopped = threading.Event()
 
     def poll(self) -> int | None:
-        return 0 if self.terminated else None
+        return 0 if self.stopped.is_set() else None
 
     def terminate(self) -> None:
-        self.terminated = True
+        self.stopped.set()
+
+    kill = terminate
 
     def wait(self, timeout: float | None = None) -> int:
+        # Bounded so that a wait nothing stops fails the test through `wait_ran_out` instead of hanging it.
+        self.wait_ran_out = not self.stopped.wait(READINESS_WAIT_TIMEOUT)
         return 0
 
 
@@ -879,7 +889,8 @@ async def test_login_timeout_stops_claude(mode: str, monkeypatch: pytest.MonkeyP
     error = 'showed no sign-in link' if mode == 'no-link' else 'Claude Code login timed out'
     with pytest.raises(UserError, match=error):
         await claude_code.login(console=Console(file=io.StringIO()), dialogs=dialogs)
-    assert process.terminated
+    assert process.stopped.is_set()
+    assert not process.wait_ran_out
     assert closed.is_set() == (mode == 'terminal')
 
 
