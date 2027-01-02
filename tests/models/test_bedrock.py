@@ -6295,6 +6295,39 @@ async def test_bedrock_leading_cache_point_with_video_only_preceding_content_is_
     )
 
 
+async def test_bedrock_sends_media_with_a_parameterized_type_in_its_base_format(
+    allow_model_requests: None, bedrock_provider: BedrockProvider
+):
+    """Not a VCR test: it pins the `format` on the request blocks, which cassette matching doesn't check."""
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+    messages: list[ModelMessage] = [
+        ModelRequest(
+            parts=[
+                UserPromptPart(
+                    content=[
+                        BinaryContent(data=b'image data', media_type='image/png;x=1'),
+                        BinaryContent(data=b'video data', media_type='video/mp4;codecs=avc1'),
+                    ]
+                )
+            ]
+        ),
+    ]
+    _, bedrock_messages = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+        messages, ModelRequestParameters(), BedrockModelSettings()
+    )
+    assert bedrock_messages == snapshot(
+        [
+            {
+                'role': 'user',
+                'content': [
+                    {'image': {'format': 'png', 'source': {'bytes': b'image data'}}},
+                    {'video': {'format': 'mp4', 'source': {'bytes': b'video data'}}},
+                ],
+            }
+        ]
+    )
+
+
 async def test_bedrock_cache_point_only_part_attaches_and_emits_no_message(
     allow_model_requests: None, bedrock_provider: BedrockProvider
 ):
