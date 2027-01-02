@@ -23,7 +23,9 @@ When there is no clear exploitation path, we harden the code as a bug instead, e
 - browser traffic that an egress policy's documentation says it doesn't cover, such as DNS rebinding where the documentation says it stays open;
 - prompt injection, including text that imitates the application's instructions or a chat-template turn, that gets past none of the controls above;
 - reports that need the attacker to already hold a secret, such as an unguessable identifier;
-- reports that need a secure default turned off, or a configuration the documentation advises against.
+- reports that need a secure default turned off, or a configuration the documentation advises against;
+- reports that get past a filter the threat model says is not a boundary, such as `ToolCallJudge`, `ApprovalReviewer`, `Permissions` rules or shell command filters;
+- reports against a beta package's own code, such as Pax before its 1.0 release, or against an example or documentation snippet, unless the library code it calls breaks a documented boundary.
 
 [THREAT_MODEL.md](THREAT_MODEL.md#what-we-treat-as-a-vulnerability) has the full bar and the boundaries it applies to. If you are not sure, report privately. If a report falls outside the bar, we close it and ask you to open a public issue, or open one ourselves with your agreement.
 
