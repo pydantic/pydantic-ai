@@ -10,6 +10,7 @@ Pydantic AI ships with common tools that extend your agent's capabilities.
 
 The DuckDuckGo search tool allows you to search the web for information. It is built on top of the
 [DuckDuckGo API](https://github.com/deedy5/ddgs).
+The tool returns an empty list when a search finds nothing, which can also mean that the search engines refused the request.
 
 ### Installation
 

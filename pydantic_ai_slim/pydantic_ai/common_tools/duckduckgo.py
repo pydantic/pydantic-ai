@@ -8,9 +8,15 @@ from typing_extensions import TypedDict
 
 from pydantic_ai.tools import Tool
 
+# Empty with the legacy package, so the search then catches nothing.
+_ddgs_exceptions: tuple[type[Exception], ...] = ()
+
 try:
     try:
         from ddgs.ddgs import DDGS
+        from ddgs.exceptions import DDGSException
+
+        _ddgs_exceptions = (DDGSException,)
     except ImportError:  # Fallback for the legacy `duckduckgo_search` package, which `ddgs` was renamed from.
         from duckduckgo_search import DDGS
 except ImportError as _import_error:
@@ -55,10 +61,17 @@ class DuckDuckGoSearchTool:
             query: The query to search for.
 
         Returns:
-            The search results.
+            The search results. An empty list can also mean that the search engines refused the request.
         """
         search = functools.partial(self.client.text, max_results=self.max_results)
-        results = await anyio.to_thread.run_sync(search, query)
+        try:
+            results = await anyio.to_thread.run_sync(search, query)
+        except _ddgs_exceptions as e:
+            # `ddgs` 9.3.0 and later raises when a search finds nothing, with no exception class of its own for it,
+            # so match the arguments. A backend's error is wrapped as an exception object, not as this string.
+            if e.args != ('No results found.',):
+                raise
+            return []
         return duckduckgo_ta.validate_python(results)
 
 
