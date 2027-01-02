@@ -129,6 +129,8 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
     ```
     """
 
+    telemetry_namespace = 'approval_reviewer'
+
     model: Model | KnownModelName | str | None = None
     """The model that answers the risk question.
 
@@ -318,8 +320,10 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
             include_conversation=self.include_conversation,
             conversation_window=self.conversation_window,
         )
-        with judge_span(ctx, 'review tool approval', 'approval_reviewer', call, args) as span:
-            answer, confidence = await ask_claimed(ctx, span, 'approval_reviewer', lambda: self._ask(ctx, prompt))
+        with judge_span(ctx, self, 'review tool approval', call, args) as span:
+            answer, confidence = await ask_claimed(
+                ctx, span, 'pydantic_ai.approval_reviewer', lambda: self._ask(ctx, prompt)
+            )
             approved = answer == 'no' or (self.on_unsure == 'approve' and answer == 'unsure')
             review = ApprovalReview(
                 tool_name=call.tool_name,
@@ -329,9 +333,9 @@ class ApprovalReviewer(AbstractCapability[AgentDepsT]):
                 confidence=confidence,
             )
             if span.is_recording():
-                span.set_attribute('approval_reviewer.decision', review.decision)
+                span.set_attribute('pydantic_ai.approval_reviewer.decision', review.decision)
                 if review.confidence is not None:
-                    span.set_attribute('approval_reviewer.confidence', review.confidence)
+                    span.set_attribute('pydantic_ai.approval_reviewer.confidence', review.confidence)
             return review
 
     @durable_operation('review')

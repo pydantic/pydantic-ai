@@ -20,11 +20,13 @@ from pydantic import TypeAdapter, ValidationError
 
 from pydantic_ai import AgentRunResult
 from pydantic_ai._history_data import render_relabeled_history_as_data
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.framing import neutralize_tags, register_tag, wrap
 from pydantic_ai.messages import CapabilityPart, CompactionPart, ModelMessage, ToolCallPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness._message_text import CHARS_PER_TOKEN, is_parent_message
+from pydantic_ai_harness._standalone_toolset import recording_ctx
 from pydantic_ai_harness._usage import claimed_request
 from pydantic_ai_harness.compaction._shared import describe_harness_data
 
@@ -151,13 +153,19 @@ def claimed_request_limits(limits: UsageLimits | None) -> UsageLimits:
 
 
 def judge_span(
-    ctx: RunContext[Any], name: str, prefix: str, call: ToolCallPart, args: dict[str, Any]
+    ctx: RunContext[Any], capability: AbstractCapability[Any], name: str, call: ToolCallPart, args: dict[str, Any]
 ) -> AbstractContextManager[Span]:
-    """Open the span for judging one call; its arguments are recorded only when the run traces content."""
-    attributes = {f'{prefix}.tool': call.tool_name, f'{prefix}.tool_call_id': call.tool_call_id}
-    if ctx.trace_include_content:
-        attributes[f'{prefix}.arguments'] = json.dumps(args, default=str)
-    return ctx.tracer.start_as_current_span(name, attributes=attributes)
+    """Open `capability`'s span for judging one call; its arguments are recorded only when the run traces content."""
+    content = (
+        {f'pydantic_ai.{capability.telemetry_namespace}.arguments': json.dumps(args, default=str)}
+        if ctx.trace_include_content
+        else None
+    )
+    return recording_ctx(ctx, capability).instrumentation.open_span(
+        name,
+        attributes={'gen_ai.tool.name': call.tool_name, 'gen_ai.tool.call.id': call.tool_call_id},
+        content=content,
+    )
 
 
 async def run_within(

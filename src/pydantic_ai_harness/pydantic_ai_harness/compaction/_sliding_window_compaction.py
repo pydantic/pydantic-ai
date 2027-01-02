@@ -61,6 +61,8 @@ class SlidingWindowCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapab
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'sliding_window'
 
     _: KW_ONLY

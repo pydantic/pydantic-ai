@@ -73,6 +73,8 @@ class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'tiered'
 
     tiers: Sequence[AbstractCapability[AgentDepsT]]
@@ -200,9 +202,9 @@ class TieredCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
             # floor, the first user message, the current turn) costs more than the target allows.
             record_span_attributes(
                 {
-                    'compaction.target_unreached': True,
-                    'compaction.target_tokens': target,
-                    'compaction.estimate': estimate,
+                    'pydantic_ai.compaction.target_unreached': True,
+                    'pydantic_ai.compaction.target_tokens': target,
+                    'pydantic_ai.compaction.estimate': estimate,
                 }
             )
             _logger.warning(

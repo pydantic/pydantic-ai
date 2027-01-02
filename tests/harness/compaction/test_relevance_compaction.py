@@ -954,6 +954,27 @@ Say more.
         with pytest.raises(ModelAPIError, match='unavailable'):
             await compact_now(compaction, _history('a ', 'b ', 'c ', 'd '), model=TestModel())
 
+    @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
+    @pytest.mark.parametrize('include_content', [True, False])
+    async def test_a_judge_error_is_recorded_with_its_message_only_with_content(
+        self, capfire: CaptureLogfire, include_content: bool
+    ) -> None:
+        def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('judge', 'private detail')
+
+        agent = Agent(
+            FunctionModel(lambda messages, info: ModelResponse(parts=[TextPart('ok')])),
+            capabilities=[CompactionThreshold(tokens=1), RelevanceCompaction(FunctionModel(broken), keep_tokens=10)],
+        )
+        agent.instrument = InstrumentationSettings(include_content=include_content)
+
+        await agent.run('go', message_history=_history('a ', 'b ')[:-1])
+
+        spans = capfire.exporter.exported_spans_as_dict()
+        select = next(span for span in spans if span['name'] == 'select compaction steps')
+        assert select['attributes']['error.type'] == 'pydantic_ai.exceptions.ModelAPIError'
+        assert ('private detail' in str(select)) is include_content
+
     async def test_a_judge_error_skips_an_automatic_compaction(self) -> None:
         def broken(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             raise ModelAPIError('judge', 'unavailable')
@@ -1271,7 +1292,7 @@ Say more.
         assert all(tokens <= window for tokens in request_tokens)
         spans = capfire.exporter.exported_spans_as_dict()
         compact = next(span for span in spans if span['name'] == 'compact_messages')
-        assert compact['attributes']['compaction.summary_calls'] == len(request_tokens)
+        assert compact['attributes']['pydantic_ai.compaction.summary_calls'] == len(request_tokens)
 
     @pytest.mark.skipif(not logfire_installed(), reason='logfire not installed')
     async def test_records_the_selection(self, capfire: CaptureLogfire) -> None:
@@ -1287,52 +1308,57 @@ Say more.
 
         spans = capfire.exporter.exported_spans_as_dict()
         compact = next(span for span in spans if span['name'] == 'compact_messages')
-        assert compact['attributes']['compaction.strategy'] == 'relevance'
+        assert compact['attributes']['pydantic_ai.compaction.strategy'] == 'relevance'
         select = next(span for span in spans if span['name'] == 'select compaction steps')
-        attributes = {key: value for key, value in select['attributes'].items() if key.startswith('relevance')}
+        attributes = {
+            key: value
+            for key, value in select['attributes'].items()
+            if key.startswith(('pydantic_ai.compaction.relevance.', 'pydantic_ai.capability.namespace'))
+        }
         assert attributes == snapshot(
             {
-                'relevance_compaction.steps': 3,
-                'relevance_compaction.steps_judged': 3,
-                'relevance_compaction.keep.steps': 1,
-                'relevance_compaction.keep.tokens': 703,
-                'relevance_compaction.reduce.steps': 2,
-                'relevance_compaction.reduce.tokens': 1406,
-                'relevance_compaction.drop.steps': 0,
-                'relevance_compaction.drop.tokens': 0,
+                'pydantic_ai.capability.namespace': 'compaction',
+                'pydantic_ai.compaction.relevance.steps': 3,
+                'pydantic_ai.compaction.relevance.steps_judged': 3,
+                'pydantic_ai.compaction.relevance.keep.steps': 1,
+                'pydantic_ai.compaction.relevance.keep.tokens': 703,
+                'pydantic_ai.compaction.relevance.reduce.steps': 2,
+                'pydantic_ai.compaction.relevance.reduce.tokens': 1406,
+                'pydantic_ai.compaction.relevance.drop.steps': 0,
+                'pydantic_ai.compaction.relevance.drop.tokens': 0,
             }
         )
         assert [event['attributes'] for event in select['events']] == snapshot(
             [
                 {
-                    'relevance_compaction.step.index': 0,
-                    'relevance_compaction.step.first_message': 1,
-                    'relevance_compaction.step.messages': 2,
-                    'relevance_compaction.step.tokens': 703,
-                    'relevance_compaction.step.needed_verbatim': 0.9,
-                    'relevance_compaction.step.still_matters': 0.9,
-                    'relevance_compaction.step.cached': False,
-                    'relevance_compaction.step.tier': 'keep',
+                    'pydantic_ai.compaction.relevance.step.index': 0,
+                    'pydantic_ai.compaction.relevance.step.first_message': 1,
+                    'pydantic_ai.compaction.relevance.step.messages': 2,
+                    'pydantic_ai.compaction.relevance.step.tokens': 703,
+                    'pydantic_ai.compaction.relevance.step.needed_verbatim': 0.9,
+                    'pydantic_ai.compaction.relevance.step.still_matters': 0.9,
+                    'pydantic_ai.compaction.relevance.step.cached': False,
+                    'pydantic_ai.compaction.relevance.step.tier': 'keep',
                 },
                 {
-                    'relevance_compaction.step.index': 1,
-                    'relevance_compaction.step.first_message': 3,
-                    'relevance_compaction.step.messages': 2,
-                    'relevance_compaction.step.tokens': 703,
-                    'relevance_compaction.step.needed_verbatim': 0.1,
-                    'relevance_compaction.step.still_matters': 0.8,
-                    'relevance_compaction.step.cached': False,
-                    'relevance_compaction.step.tier': 'reduce',
+                    'pydantic_ai.compaction.relevance.step.index': 1,
+                    'pydantic_ai.compaction.relevance.step.first_message': 3,
+                    'pydantic_ai.compaction.relevance.step.messages': 2,
+                    'pydantic_ai.compaction.relevance.step.tokens': 703,
+                    'pydantic_ai.compaction.relevance.step.needed_verbatim': 0.1,
+                    'pydantic_ai.compaction.relevance.step.still_matters': 0.8,
+                    'pydantic_ai.compaction.relevance.step.cached': False,
+                    'pydantic_ai.compaction.relevance.step.tier': 'reduce',
                 },
                 {
-                    'relevance_compaction.step.index': 2,
-                    'relevance_compaction.step.first_message': 5,
-                    'relevance_compaction.step.messages': 2,
-                    'relevance_compaction.step.tokens': 703,
-                    'relevance_compaction.step.needed_verbatim': 0.05,
-                    'relevance_compaction.step.still_matters': 0.05,
-                    'relevance_compaction.step.cached': False,
-                    'relevance_compaction.step.tier': 'reduce',
+                    'pydantic_ai.compaction.relevance.step.index': 2,
+                    'pydantic_ai.compaction.relevance.step.first_message': 5,
+                    'pydantic_ai.compaction.relevance.step.messages': 2,
+                    'pydantic_ai.compaction.relevance.step.tokens': 703,
+                    'pydantic_ai.compaction.relevance.step.needed_verbatim': 0.05,
+                    'pydantic_ai.compaction.relevance.step.still_matters': 0.05,
+                    'pydantic_ai.compaction.relevance.step.cached': False,
+                    'pydantic_ai.compaction.relevance.step.tier': 'reduce',
                 },
             ]
         )

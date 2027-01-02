@@ -73,6 +73,8 @@ class ClearToolResults(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
         ```
     """
 
+    telemetry_namespace = 'compaction'
+
     strategy_id = 'clear_tool_results'
 
     _: KW_ONLY
