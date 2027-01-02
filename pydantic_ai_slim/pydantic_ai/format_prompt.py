@@ -44,6 +44,9 @@ def format_as_xml(
     Supports: `str`, `bytes`, `bytearray`, `bool`, `int`, `float`, `Decimal`, `date`, `datetime`, `time`, `timedelta`,
     `UUID`, `Enum`, `Mapping`, `Iterable`, `dataclass`, and `BaseModel`.
 
+    Outside of Pydantic model fields, `bytes` and `bytearray` values are decoded as UTF-8, with each invalid sequence
+    shown as U+FFFD.
+
     Mapping keys are used as element names when they are valid XML names without a colon (an XML `NCName`, e.g.
     `name` or `first_name`). Any other key, like `'my key'`, `'1abc'` or an `int`, is instead written to the `key`
     attribute of an element named after `item_tag`, e.g. `<item key="my key">1</item>`, so it is escaped like
@@ -164,7 +167,7 @@ class _ToXml:
         elif isinstance(value, str):
             element.text = value.value if isinstance(value, Enum) else value
         elif isinstance(value, bytes | bytearray):
-            element.text = value.decode(errors='ignore')
+            element.text = value.decode(errors='replace')
         elif isinstance(value, bool | int | float | Enum):
             element.text = str(value)
         elif isinstance(value, date | time):
