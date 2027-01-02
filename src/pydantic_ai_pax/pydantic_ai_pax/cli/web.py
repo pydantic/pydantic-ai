@@ -80,8 +80,8 @@ async def run_web(
     workspace = None
     if resume and resume_from is None and (saved := await _start_in(store=store, conversation_id=resume)):
         workspace, project = saved
-    if project.pending_notice is not None:
-        console.print(project.pending_notice, markup=False)
+    for notice in project.notices:
+        console.print(notice, markup=False)
     shell = _web_session(
         settings_for=settings_for,
         project=project,

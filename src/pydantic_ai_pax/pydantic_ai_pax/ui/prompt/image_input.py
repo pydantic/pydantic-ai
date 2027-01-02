@@ -22,6 +22,7 @@ from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai_pax.runtime import image_codec
 from pydantic_ai_pax.runtime.image_codec import FORMATS, encode_image
+from pydantic_ai_pax.runtime.processes import absolute_program
 
 MARKER = re.compile(r'\[image:[0-9a-f]{8}\]')
 ATTACHED = 'Image attached. Enter sends it; delete its marker to remove it.'
@@ -108,7 +109,7 @@ def clipboard_images() -> list[BinaryContent]:
 
 def windows_powershell() -> str | None:
     """Windows PowerShell through WSL interop: on `PATH`, else at the default `C:` mount."""
-    return shutil.which('powershell.exe') or (WSL_POWERSHELL if os.path.isfile(WSL_POWERSHELL) else None)
+    return absolute_program('powershell.exe') or (WSL_POWERSHELL if os.path.isfile(WSL_POWERSHELL) else None)
 
 
 def windows_clipboard_images(powershell: str) -> list[BinaryContent]:

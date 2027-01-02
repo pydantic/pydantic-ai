@@ -297,13 +297,18 @@ async def test_a_prompt_for_one_request_isnt_restored():
     assert await _restored([standing, SystemPromptPart('Only for this request.', scope='request')]) == [standing]
 
 
-async def test_a_summary_an_earlier_release_stored_as_a_system_prompt_stays_in_the_standing_prompt():
-    """Core keeps every opening `SystemPromptPart` ahead of a compaction's part, a legacy summary among them."""
+async def test_a_summary_an_earlier_release_stored_as_a_system_prompt_leaves_the_standing_prompt():
+    """A legacy summary is migrated to today's summary part before compacting, so it isn't put back as a system prompt.
+
+    A dynamic prompt with the same opening is the application's own and stays.
+    """
     standing = SystemPromptPart(SYSTEM_PROMPT)
     legacy = SystemPromptPart('Summary of previous conversation:\n\nThe user asked about X.')
-    assert await _restored([standing, legacy]) == [standing, legacy]
+    assert await _restored([standing, legacy]) == [standing]
     dynamic = SystemPromptPart('Summary of previous conversation:\n\nKept up to date.', dynamic_ref='summary')
     assert await _restored([standing, dynamic]) == [standing, dynamic]
+    appended = SystemPromptPart('Summary of previous conversation:\n\nAppended to.', context_id='system_prompt:summary')
+    assert await _restored([standing, appended]) == [standing, appended]
 
 
 @pytest.mark.parametrize('strategy', ['sliding_window', 'summarizing'])

@@ -45,6 +45,7 @@ from pydantic_ai_pax.ui.prompt.prompt_transcript import TranscriptBuffer
 from pydantic_ai_pax.ui.prompt.question_input import Paste, QuestionKey, TranscriptKey
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.status import Status
+from tests.pax.home import fake_home
 
 
 def git(directory: Path, *args: str) -> str:
@@ -772,7 +773,7 @@ def test_outside_a_repository_a_decision_covers_subfolders(tmp_path: Path) -> No
 
 
 async def test_trust_in_the_home_folder_holds_for_the_session_only(tmp_path: Path) -> None:
-    home = Path.home().resolve()
+    home = fake_home().resolve()
     home.mkdir(parents=True, exist_ok=True)
     store = SettingsStore(tmp_path / 'config.db')
     shell = shell_in(home, store)
@@ -856,7 +857,8 @@ def test_repository_files_lists_names_only(repository: Path) -> None:
     )
     store = SettingsStore(repository.parent / 'config.db')
     assert (
-        'Found here: CLAUDE.md, .agents/agents (agent folders are not loaded until you trust the folder).'
+        'Found here: CLAUDE.md, .agents/agents (agent folders are listed to the model, and running one asks you first; '
+        'trusting the folder gives them full authority).'
         in describe(WorkspaceTrust.saved(store, repository), repository)
     )
 
@@ -979,7 +981,7 @@ async def test_trust_changes_reach_other_live_sessions_in_the_same_process(repos
         await parent_shell.close('exit')
 
     # Session-only `$HOME` trust is shared across live sessions in the same process and seeded on reload.
-    home = Path.home().resolve()
+    home = fake_home().resolve()
     home.mkdir(parents=True, exist_ok=True)
     home_a = open_in(home, AuthorityProbe())
     home_b = open_in(home, AuthorityProbe())
@@ -1111,7 +1113,7 @@ def test_repository_git_dirs_verifies_layouts_and_fails_closed(tmp_path: Path) -
 
 
 def test_display_path_abbreviates_home_and_sanitizes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = Path.home().resolve()
+    home = fake_home().resolve()
     home.mkdir(parents=True, exist_ok=True)
     assert display_path(home) == '~'
     assert display_path(home / 'src' / 'foo') == str(Path('~', 'src', 'foo'))
@@ -1130,12 +1132,19 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
     trust = WorkspaceTrust.saved(store, repository)
     assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
 
-    # Declining leaves the folder's agent folders unloaded, but the detail still names only instruction files and skills:
-    # agent folders stay out of what the prompt counts as found.
+    # Declining keeps the folder's agent folders untrusted: their sub-agents are still offered, but each run asks first.
     (repository / '.agents' / 'agents').mkdir(parents=True)
-    assert prompt_detail(trust, repository) == 'No keeps this folder untrusted; /trust changes it.'
+    assert prompt_detail(trust, repository) == (
+        'No keeps its agent folders untrusted; each run of their sub-agents asks you first; /trust changes it.'
+    )
 
     (repository / 'AGENTS.md').write_text('Rules')
+    assert prompt_detail(trust, repository) == (
+        'No keeps its AGENTS.md and agent folders untrusted; each run of their sub-agents asks you first; '
+        '/trust changes it.'
+    )
+
+    (repository / '.agents' / 'agents').rmdir()
     assert prompt_detail(trust, repository) == 'No keeps its AGENTS.md untrusted; /trust changes it.'
 
     (repository / '.claude' / 'skills').mkdir(parents=True)
@@ -1168,7 +1177,7 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
         == 'No keeps its AGENTS.md and skills untrusted; MCP servers still need approval.'
     )
 
-    home = Path.home().resolve()
+    home = fake_home().resolve()
     home.mkdir(parents=True, exist_ok=True)
     home_trust = WorkspaceTrust.saved(store, home)
     assert prompt_detail(home_trust, home) == 'No keeps this folder untrusted; asked again next session.'
@@ -1182,7 +1191,7 @@ def test_prompt_detail_is_one_concise_line(repository: Path, tmp_path: Path) -> 
 
 
 async def test_no_in_home_folder_says_session_only(tmp_path: Path, terminal: Console) -> None:
-    home = Path.home().resolve()
+    home = fake_home().resolve()
     home.mkdir(parents=True, exist_ok=True)
     store = SettingsStore(tmp_path / 'config.db')
 
@@ -1296,7 +1305,7 @@ def test_repository_files_lists_a_claude_folders_instruction_file(repository: Pa
 
 def test_repository_files_leaves_out_the_global_claude_file() -> None:
     """In `~`, `.claude/CLAUDE.md` is Claude Code's user-global file, which the walk-up doesn't load."""
-    home = Path.home()
+    home = fake_home()
     (home / '.claude').mkdir(parents=True)
     (home / '.claude' / 'CLAUDE.md').write_text('x')
     assert repository_files(home).trusted == ()

@@ -78,6 +78,8 @@ print(result.output)
 #> True
 ```
 
+Nace serves its Drex decision models over this API too: set `SYSTEM_ONE_BASE_URL` to `https://console.nace.ai/v1` and `SYSTEM_ONE_API_KEY` to your Nace API key, then use `system-one:drex-latest` or another ID from [Nace's model list](https://console.nace.ai/docs/drex/reference/models). Some Drex models also read images, but `SystemOneModel` does not send them. See [Nace's Pydantic AI guide](https://console.nace.ai/docs/integrations/pydantic-ai) for more.
+
 ## `provider` argument
 
 You can provide a custom `Provider` via the `provider` argument:

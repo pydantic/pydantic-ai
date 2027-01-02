@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import stat
 from collections.abc import AsyncIterator
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import anyio
+from anyio.streams.memory import MemoryObjectSendStream
 from claude_agent_sdk import (
     ClaudeAgentOptions,
     CLIConnectionError,
@@ -132,6 +134,8 @@ class FakeClaudeCode:
     """Set once a response waits on its `hold`."""
     missing: bool = False
     """There's no Claude Code executable to start."""
+    skip_post_tool_hooks: bool = False
+    """Skip `PostToolUse` / `PostToolUseFailure` callbacks, as on a hook timeout or an older CLI."""
     transcripts: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
     """The transcript each session has left, as its assistant messages' UUIDs, by session ID."""
     untracked: bool = False
@@ -151,6 +155,8 @@ class FakeSession(Transport):
         self.session_id = session_id
         self.frames: list[dict[str, Any]] = []
         """The user and assistant frames the SDK sent, history replay included."""
+        self.post_tool_context: list[tuple[str, str]] = []
+        """`(hook_event_name, additionalContext)` returned by `PostToolUse` / `PostToolUseFailure` hooks."""
         self.tool_results: list[dict[str, Any]] = []
         self.tool_names: list[str] = []
         """The tools the SDK's MCP server offered when the last turn started."""
@@ -165,8 +171,8 @@ class FakeSession(Transport):
         """Writing to the process fails with this error, as when it fails between requests."""
         self._outbox: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._hooks: list[tuple[str, list[str]]] = []
-        """Each `PreToolUse` matcher the SDK registered, with its callback IDs."""
+        self._hooks: dict[str, list[tuple[str, list[str]]]] = {}
+        """Each hook event's matchers the SDK registered, with their callback IDs."""
         self.status_polls = 0
         """How many times the SDK asked for the MCP servers' status."""
         self._counter = 0
@@ -231,8 +237,11 @@ class FakeSession(Transport):
                 else:
                     assert request['subtype'] == 'initialize'
                     hooks: dict[str, list[dict[str, Any]]] = request.get('hooks') or {}
-                    for matcher in hooks.get('PreToolUse', []):
-                        self._hooks.append((matcher['matcher'], matcher['hookCallbackIds']))
+                    for event_name, matchers in hooks.items():
+                        for matcher in matchers:
+                            self._hooks.setdefault(event_name, []).append(
+                                (matcher['matcher'], matcher['hookCallbackIds'])
+                            )
                 self._send({'type': 'control_response', 'response': self._success(message['request_id'], response)})
             case 'control_response':
                 response = message['response']
@@ -487,7 +496,7 @@ class FakeSession(Transport):
             'tool_use_id': block['id'],
         }
         decisions: list[str] = []
-        for matcher, callback_ids in self._hooks:
+        for matcher, callback_ids in self._hooks.get('PreToolUse', []):
             if not re.search(matcher, block['name']):
                 continue
             for callback_id in callback_ids:
@@ -521,7 +530,73 @@ class FakeSession(Transport):
         assert decisions == ['allow']
         name = block['name'].removeprefix('mcp__pydantic_ai__')
         result = await self._mcp('tools/call', {'name': name, 'arguments': block['input']})
-        self.tool_results.append({'tool_use_id': block['id'], **result['result']})
+        tool_result = {'tool_use_id': block['id'], **result['result']}
+        self.tool_results.append(tool_result)
+        if self.script.skip_post_tool_hooks:
+            return
+        post_event = 'PostToolUseFailure' if tool_result.get('isError') else 'PostToolUse'
+        post_input: dict[str, Any] = {
+            **hook_input,
+            'hook_event_name': post_event,
+            **({'error': 'tool error'} if post_event == 'PostToolUseFailure' else {'tool_response': tool_result}),
+        }
+        for matcher, callback_ids in self._hooks.get(post_event, []):
+            if re.search(matcher, block['name']):  # pragma: no branch
+                for callback_id in callback_ids:
+                    output = await self._request(
+                        {
+                            'subtype': 'hook_callback',
+                            'callback_id': callback_id,
+                            'input': post_input,
+                            'tool_use_id': block['id'],
+                        }
+                    )
+                    if (specific := output.get('hookSpecificOutput')) and (
+                        additional := specific.get('additionalContext')
+                    ):
+                        self.post_tool_context.append((specific['hookEventName'], additional))
+
+
+class FakeClaudeCodeProcess:
+    """A `FakeSession` behind a subprocess's pipes, so the SDK's own transport reads what Claude Code writes.
+
+    Each message is a line of stdout. After a call to one of Pydantic AI's tools, it writes the result back as Claude
+    Code does, holding the content twice.
+    """
+
+    def __init__(self, session: FakeSession) -> None:
+        self.session = session
+        self.returncode: int | None = None
+        send, self.stdout = anyio.create_memory_object_stream[bytes](math.inf)
+        self.stdin = self
+        self.stderr = None
+        self._reader = asyncio.create_task(self._write_stdout(send))
+
+    async def _write_stdout(self, stdout: MemoryObjectSendStream[bytes]) -> None:
+        with stdout:
+            async for message in self.session.read_messages():
+                stdout.send_nowait(f'{json.dumps(message)}\n'.encode())
+
+    async def send(self, data: bytes) -> None:
+        message = json.loads(data)
+        if message['type'] == 'control_response':
+            content = message['response'].get('response', {}).get('mcp_response', {}).get('result', {}).get('content')
+            if content:
+                result = {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': content}
+                user = {'type': 'user', 'message': {'role': 'user', 'content': [result]}, 'parent_tool_use_id': None}
+                self.session._send({**user, 'tool_use_result': content})  # pyright: ignore[reportPrivateUsage]
+        await self.session.write(data.decode())
+
+    async def aclose(self) -> None:
+        pass
+
+    async def wait(self) -> int:
+        await self.session.close()
+        await self._reader
+        # The SDK leaves stdout for the process's exit to close.
+        self.stdout.close()
+        self.returncode = 0
+        return self.returncode
 
 
 def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
@@ -530,3 +605,11 @@ def frame_shape(session: FakeSession) -> list[tuple[str, list[str], bool]]:
         (frame['type'], [block['type'] for block in frame['message']['content']], frame.get('shouldQuery', True))
         for frame in session.frames
     ]
+
+
+def claude_agent(*responses: FakeResponse) -> tuple[ClaudeAgentModel, FakeClaudeCode]:
+    fake = FakeClaudeCode(list(responses))
+    provider = ClaudeAgentProvider()
+    provider._sessions.transport_factory = fake  # pyright: ignore[reportPrivateUsage]
+    # Each test scripts every request it expects; `test_a_failed_request_is_retried` covers the default retries.
+    return ClaudeAgentModel('claude-sonnet-5-5', provider=provider, settings={'max_retries': 0}), fake

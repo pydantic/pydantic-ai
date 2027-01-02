@@ -197,7 +197,10 @@ capability, `run(agent, prompt)` runs the agent in process the way the engine ru
 returns an `EngineRun` with the units it recorded (agent name left out) and the output or the error,
 and `recover(run, *, after=None)` recovers the run from its record, keeping only the first `after` units
 when given. Unwrap a refusal the engine wraps back into `UserError`. Return `False` from
-`can_fork_mid_run` when the engine can't recover from part of its record, and document the limit.
+`can_fork_mid_run` when the engine can't recover from part of its record, and `True` from
+`runs_background_in_foreground` when it runs a backgrounded call in the foreground (one tool call at a time), and
+document the limit. The built-in suites set `background_in_foreground` on `BuiltInEngineSuite` instead, which also
+filters the foreground warning.
 Start the engine once per class (`scope='class'`, as a `classmethod`), with no real waits.
 
 `expected_units` pins the sequence of non-model units. The suite counts model requests separately:

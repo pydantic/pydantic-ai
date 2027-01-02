@@ -329,7 +329,13 @@ Key fields: `llm=None`, `allowed_domains=None`, `block_ip_addresses=True`, `head
 `max_steps=50`, `use_vision=True` (`'auto'`/`False`), `output_schema=None`, `sensitive_data=None`,
 `extend_system_message=None` (steers the sub-agent), `guidance=None` (steers the host),
 `session_scope='call'` or `'agent'`, `cdp_url=None`, `browser_profile=None`, `browser_agent=None`
-(factory, for tests or custom setup), `browser_use_telemetry=False`.
+(factory, for tests or custom setup), `browser_use_telemetry=False`. For multi-tenant agents,
+`browser_profile`, `allowed_domains`, and `sensitive_data` accept a sync `RunContext` callable
+resolved per run (or on load with `defer_loading=True`) via `DynamicToolset` (must be
+deterministic given `ctx.deps` with no I/O under durable execution), and `cdp_url` accepts a sync
+or async callable resolved lazily on each `browse_web` call (requires `session_scope='call'`;
+`from_spec` stays static-only). `cdp_url` (`None`/blank) and `allowed_domains` (`None`/`[]`/non-list)
+fail closed with `UserError`; ending a call disconnects rather than kills a remote `cdp_url` browser.
 
 Gotchas:
 
@@ -347,7 +353,8 @@ Gotchas:
   Secret values, and their JSON-escaped and `quote_plus`-encoded forms, are replaced with
   their placeholder in the `browse_web` result. Screenshots are not redacted.
 - `session_scope='agent'` reuses one browser across calls (serialized); close with `aclose()` or
-  `async with BrowserUse(...) as browser:`. Durable execution needs the default `'call'` scope.
+  `async with BrowserUse(...) as browser:`. Any durability capability refuses `'agent'` scope with
+  `UserError` at `Agent(...)`: use the default `'call'` scope.
 - Without `llm`, an engine that runs tools in another process (Temporal, Hatchet, Render Workflows,
   Azure Durable Task) refuses the agent: the tool's unit has no run's model. Set `llm` there.
   Under DBOS, recovery reruns the browser agent (#14885): keep its tasks read-only or idempotent.
@@ -356,8 +363,9 @@ Gotchas:
   that reaches 100 entries once the harness's `file://` rules (and, with `block_ip_addresses`, its
   localhost rules) are added raises `ValueError`.
   The default factory removes `read_file` and `upload_file`.
-  With `sensitive_data` set, every factory's `settings.tools` drops `evaluate`; a factory that builds
-  its own `Tools` must drop it too.
+  When resolved `sensitive_data` is not `None`, every factory's `settings.tools` drops `evaluate`
+  (when callable `sensitive_data` is paired with a custom `agent_settings.tools`, `evaluate` is
+  dropped upfront); a factory that builds its own `Tools` must drop it too.
 - browser-use's per-run telemetry event (task, visited URLs, result) is off for the capability's
   agents; `browser_use_telemetry=True` sends it. Set `ANONYMIZED_TELEMETRY=false` to also stop
   browser-use's process-wide PostHog client (which captures uncaught exceptions).
@@ -392,10 +400,14 @@ Fields: `headless=True`, `allowed_domains=None` (exact host plus subdomains), `p
 `max_content_tokens=4000`, `action_timeout_ms=5000`, `navigation_timeout_ms=60000` (`0` disables
 either), `chromium_sandbox=True`, `auto_install_chromium=False`, `storage_state=None` (Playwright
 cookies + localStorage object, for logged-in runs), `cdp_url=None` (attach to a running Chromium).
-`cdp_url` also takes a sync or async function of the run context that returns the endpoint: the
-first browser tool call of a run calls it and the result is reused for that run; a timeout is a
-tool error and is retried, an exception ends the run, and the capability only disconnects, so the
-app deletes what the function created (record it on `ctx.deps`). `cdp_context='default'` reuses
+`cdp_url` and `storage_state` also take a sync or async function of the run context resolved
+lazily on the first browser tool call (bounded by `navigation_timeout_ms`; timeouts are retried
+as tool errors), while `allowed_domains` and `policy` take a sync function resolved once per run
+in `for_run` so instructions name the run's actual domains. Invalid values fail closed with
+`UserError` (`cdp_url` rejects `None` or blank strings, `allowed_domains` returning `[]` denies
+everything, `storage_state` allows `None`); `from_spec` stays static-only. For `cdp_url`, the
+capability only disconnects, so the app deletes what the function created (record it on
+`ctx.deps`). `cdp_context='default'` reuses
 sign-ins and tabs instead of creating a `'new'` context. It requires a CDP endpoint and excludes
 `storage_state`. The agent can act as every signed-in account, so attach it to a profile dedicated
 to the agent, never an everyday browser, and set `allowed_domains` for untrusted pages. Only
@@ -416,7 +428,7 @@ Playwright routes service-worker requests through the guards unless
 `PLAYWRIGHT_DISABLE_SERVICE_WORKER_NETWORK` is set. Connections opened before attachment bypass
 them, as does a new WebSocket opened through the native `WebSocket` constructor that script running
 before attachment kept, and a page loaded before attachment can register a worker until it navigates.
-Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, payment manifests, reports from a launched browser whose Playwright `--disable-features` list could not be read, and reports from a browser reached over `cdp_url` stay outside the policy.
+Under an enforced policy, browser-level CDP `Fetch` interception also checks redirect hops and worker HTTP requests the route guard misses, and pages lose WebRTC, WebTransport, `WebSocketStream`, FedCM, `SharedWorker`, and speculation rules (plus `WebSocket`, `WebSocketStream`, and `WebTransport` in dedicated and nested workers where setup reaches them); dedicated and nested worker sockets and WebTransport that setup misses, the first scripts of page-opened tabs, isolated sandboxed iframes, documents loaded before attachment, speculation rules in declarative closed shadow DOM, `103 Early Hints` and `<link rel="preconnect">`, payment manifests, reports from a launched browser whose Playwright `--disable-features` list could not be read, and reports and desktop app links (`mailto:`) from a browser reached over `cdp_url` stay outside the policy.
 
 `EgressPolicy` (from `pydantic_ai_harness.playwright`) fields: `allowed_domains=None`,
 `blocked_domains=None`, `block_private_addresses=True`, `include_subdomains=True`,
@@ -499,6 +511,10 @@ Fields: `headless=True`, `chrome_path=None` (`CHROME_PATH`, then the usual insta
   sending one command at a time, relaunching one that exited between runs, until `aclose()` or the end of `async with
   CDPBrowser(...)`. `aclose()` closes the capability for good: a later run raises, and runs in progress keep Chrome
   until the last ends. A lost DevTools connection kills Chrome at once in either scope.
+- For multi-tenant apps sharing one `Agent`, `user_data_dir`, `allowed_domains`, and `policy` accept sync or async
+  `RunContext` callables (requires `session_scope='run'`). Callables resolve once per run (or when loaded with
+  `defer_loading=True`) via `DynamicToolset` and fail closed with `UserError` on `None` or invalid values without
+  launching Chrome; make I/O callables `async` since sync callables run inline on the event loop.
 - Commands outside `allowed_methods`, non-http(s) `Page.navigate` URLs, URLs the egress policy refuses,
   protocol errors and commands that time out (`timeout=30` covers the command and `wait_for_event`) are retries.
 - The egress policy applies to every HTTP request of the tab, its frames, popups and workers through CDP `Fetch`

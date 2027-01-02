@@ -44,30 +44,36 @@ with try_import() as imports_successful:
     from pydantic_ai.usage import RequestUsage
 
     from ..ws_cassettes import CassetteClose, CassetteMessage, RealtimeCassette
-    from ._cassette_replay import CASSETTES_DIR, replay_codec_events, replay_lifecycle_events, websocket_cassettes
+    from ._cassette_replay import (
+        CASSETTES_DIR,
+        replay_both,
+        replay_codec_events,
+        replay_lifecycle_events,
+        websocket_cassettes,
+    )
     from ._conformance import LifecycleChecker
 
 pytestmark = pytest.mark.skipif(not imports_successful(), reason='realtime provider SDKs not installed')
 
 
 @pytest.mark.parametrize(
-    'recording',
-    [pytest.param(path, id=f'{path.parent.name}/{path.stem}') for path in websocket_cassettes()]
-    if imports_successful()
-    else [],
+    'directory',
+    sorted(p.name for p in CASSETTES_DIR.iterdir() if p.is_dir()) if imports_successful() else [],
 )
-async def test_cassette_obeys_the_codec_lifecycle(recording: Path) -> None:
-    for events in await replay_codec_events(recording):
-        checker = LifecycleChecker()
-        for event in events:
-            checker.feed(event)
-        assert checker.issues == []
-    for events, inputs_sent in await replay_lifecycle_events(recording):
-        checker = LifecycleChecker(lifecycle=True, inputs_sent=lambda sent=inputs_sent: sent)
-        for event in events:
-            checker.feed(event)
-        checker.finish()
-        assert checker.issues == []
+async def test_cassette_obeys_the_codec_lifecycle(directory: str) -> None:
+    for recording in websocket_cassettes(directory):
+        codec_streams, lifecycle_streams = await replay_both(recording)
+        for events in codec_streams:
+            checker = LifecycleChecker()
+            for event in events:
+                checker.feed(event)
+            assert checker.issues == [], recording.name
+        for events, inputs_sent in lifecycle_streams:
+            checker = LifecycleChecker(lifecycle=True, inputs_sent=lambda sent=inputs_sent: sent)
+            for event in events:
+                checker.feed(event)
+            checker.finish()
+            assert checker.issues == [], recording.name
 
 
 def _response(event_type: str, response_id: str, status: str, inputs: str) -> dict[str, Any]:

@@ -55,7 +55,7 @@ with try_import() as imports_successful:
     from google.genai import Client
     from openai import AsyncAzureOpenAI, AsyncOpenAI
 
-    from pydantic_ai.exceptions import UserError
+    from pydantic_ai.exceptions import ModelFeatureUnsupportedError, UserError
     from pydantic_ai.models.anthropic import AnthropicModel
     from pydantic_ai.models.bedrock import BedrockConverseModel
     from pydantic_ai.models.google import GoogleModel
@@ -1526,8 +1526,9 @@ async def test_anthropic_file_and_container_ids_by_client(case: AnthropicClientC
         assert model._messages_use_anthropic_uploaded_file(prompt_with_file)  # pyright: ignore[reportPrivateUsage]
     else:
         assert not model._messages_use_anthropic_uploaded_file(prompt_with_file)  # pyright: ignore[reportPrivateUsage]
-        with pytest.raises(UserError, match='is an Anthropic Files API file'):
+        with pytest.raises(ModelFeatureUnsupportedError, match='is an Anthropic Files API file') as exc_info:
             await model._map_message(prompt_with_file, params, {})  # pyright: ignore[reportPrivateUsage]
+        assert exc_info.value.feature == 'uploaded_file_input'
 
     # Nor is a paused turn's container.
     paused: list[ModelMessage] = [
