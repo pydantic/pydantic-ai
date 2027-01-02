@@ -239,9 +239,11 @@ store takes the same connection arguments as the matching step store and can sha
 - They implement core's `pydantic_ai.conversation_store.ConversationStore`. Use them to keep a conversation between runs:
   `conversation = await store.load(id) or Conversation(conversation_id=id)`, run with
   `conversation=conversation`, then `await store.save(result.conversation)`.
-- `save` raises `ConversationConflict` when the conversation was saved by someone else since it was loaded
-  (it checks `Conversation.revision`, which `load` sets and a run carries through). Load it again, and run the
-  turn again only if repeating its tool calls is safe.
+- `save` raises `ConversationConflict` when the conversation was saved by someone else since it was loaded,
+  or a new conversation reuses a stored one's ID (it checks `Conversation.revision`, which `load` sets and a run carries through).
+  Load it again with your `scope=` and continue the stored conversation. If that returns `None`, it was deleted or
+  its ID belongs to a conversation in another scope: start a new `Conversation` under an ID the store doesn't have.
+  An ID is unique across the whole store, not per scope. Run the turn again only if repeating its tool calls is safe.
   `save` advances that revision on the conversation it's given, so keep that object to save again.
 - With `connection=` (a caller-owned `sqlite3.Connection` or asyncpg-compatible connection), every call joins the
   transaction open on it, so a save commits or rolls back with the application's own writes. A save runs in a

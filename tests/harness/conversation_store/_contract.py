@@ -195,6 +195,17 @@ class ConversationStoreContract:
         assert await store.load(conversation.conversation_id) == conversation
         assert await backend.count_entries() == (1 if backend.atomic else 3)
 
+    async def test_a_conversation_id_is_unique_across_scopes(self, backend: Backend) -> None:
+        store = backend.store
+        await store.save(Conversation(conversation_id='shared', messages=[_prompt('one')]), scope='alice')
+
+        with pytest.raises(ConversationConflict):
+            await store.save(Conversation(conversation_id='shared', messages=[_prompt('two')]), scope='bob')
+
+        assert await store.load('shared', scope='bob') is None
+        record = await store.read_record('shared')
+        assert record is not None and record.scope == 'alice'
+
     async def test_a_title_set_since_a_save_read_the_conversation_survives_the_save(self, backend: Backend) -> None:
         store = backend.store
         conversation = Conversation(messages=[_prompt('one')])
