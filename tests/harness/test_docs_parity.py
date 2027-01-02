@@ -214,6 +214,7 @@ _CAPABILITY_PAGE_META = {
     'subagents.md': ('sub_agents', 'Sub-agents'),
     'peers.md': ('peers', 'Peers'),
     'timers.md': ('timers', 'Timers'),
+    'schedules.md': ('schedules', 'Schedules'),
     'dynamic-workflow.md': ('dynamic_workflow', 'Dynamic Workflow'),
     'planning.md': ('planning', 'Planning'),
     'plan-mode.md': ('plan_mode', 'Plan Mode'),

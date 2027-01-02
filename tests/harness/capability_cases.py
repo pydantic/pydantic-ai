@@ -117,6 +117,7 @@ from pydantic_ai_harness.logfire_mcp import LogfireMCP
 from pydantic_ai_harness.notion import Notion
 from pydantic_ai_harness.peers import InMemoryPeerNetwork
 from pydantic_ai_harness.plan_mode import PlanModeGuard
+from pydantic_ai_harness.schedules import InMemoryScheduleBackend
 from pydantic_ai_harness.shell import ShellJobWatcher
 from pydantic_ai_harness.skills import Skills
 from pydantic_ai_harness.slack import Slack
@@ -2233,6 +2234,79 @@ CASES: dict[str, CapabilityCase] = {
         ),
         build=_capabilities_of(CALLS['Timers'].build),
         calls=CALLS['Timers'],
+    ),
+    'Schedules': CapabilityCase(
+        Narrows(
+            'one schedule backend and scope per id; merging two scopes would widen access',
+            lambda cls: (
+                cls(backend=InMemoryScheduleBackend(), scope='first'),
+                cls(backend=InMemoryScheduleBackend(), scope='second'),
+            ),
+        ),
+        build=_capabilities_of(CALLS['Schedules'].build),
+        calls=CALLS['Schedules'],
+        streams=(
+            Stream('instructions', 'operator', 'operator', None),
+            Stream('tool_definitions', 'operator', 'operator', None),
+            Stream('tool_returns', 'tool-result', 'none', None),
+        ),
+        durable_steps=DurableSteps(
+            requests=('schedules.create', 'schedules.list', 'schedules.update', 'schedules.delete'),
+            dbos=(
+                'capability__schedules.create',
+                'capability__schedules.list',
+                'capability__schedules.update',
+                'capability__schedules.delete',
+            ),
+            temporal=(
+                'toolset__schedules__validate_args',
+                'toolset__schedules__call_tool',
+                'toolset__schedules__call_tool',
+                'toolset__schedules__validate_args',
+                'toolset__schedules__call_tool',
+                'toolset__schedules__call_tool',
+            ),
+            prefect=(
+                'Validate Tool Args: create_schedule',
+                'Call Tool: create_schedule',
+                'Call Tool: list_schedules',
+                'Validate Tool Args: update_schedule',
+                'Call Tool: update_schedule',
+                'Call Tool: delete_schedule',
+            ),
+            aws_lambda=(
+                'function_toolset__schedules.validate_args',
+                'function_toolset__schedules.call_tool:create_schedule',
+                'function_toolset__schedules.call_tool:list_schedules',
+                'function_toolset__schedules.validate_args',
+                'function_toolset__schedules.call_tool:update_schedule',
+                'function_toolset__schedules.call_tool:delete_schedule',
+            ),
+            absurd=(
+                'function_toolset__schedules.validate_args',
+                'function_toolset__schedules.call_tool:create_schedule',
+                'function_toolset__schedules.call_tool:list_schedules',
+                'function_toolset__schedules.validate_args',
+                'function_toolset__schedules.call_tool:update_schedule',
+                'function_toolset__schedules.call_tool:delete_schedule',
+            ),
+            pgtask=(
+                'function_toolset__schedules.validate_args',
+                'function_toolset__schedules.call_tool:create_schedule',
+                'function_toolset__schedules.call_tool:list_schedules',
+                'function_toolset__schedules.validate_args',
+                'function_toolset__schedules.call_tool:update_schedule',
+                'function_toolset__schedules.call_tool:delete_schedule',
+            ),
+            azure_durable_task=(
+                'function_toolset__schedules.validate_args',
+                'function_toolset__schedules.call_tool',
+                'function_toolset__schedules.call_tool',
+                'function_toolset__schedules.validate_args',
+                'function_toolset__schedules.call_tool',
+                'function_toolset__schedules.call_tool',
+            ),
+        ),
     ),
     'Shell': CapabilityCase(
         Collides(

@@ -19,6 +19,8 @@ independently run sessions), `DynamicWorkflow` (the model scripts sub-agent call
 | Keep a checklist across a long run, or hand a plan from a planner run to an executor run | `Planning` |
 | Explore and plan read-only until a person approves `exit_plan_mode`, then continue implementing in the same run | `PlanMode` |
 | A slow tool should not block the agent | `BackgroundTools` |
+| Short in-process check-in timers inside a run or session | `Timers` |
+| Durable wall-clock cron or one-shot schedules stored in your app's backend | `Schedules` |
 
 Start with `SubAgents` when unsure; its sub-agents move to a `DynamicWorkflow` catalog unchanged.
 
@@ -777,6 +779,27 @@ agent = Agent('test', capabilities=[Timers()])
   wakes idle sessions with `agent.run(None, ...)`, or drained with `keep_run_alive=True`.
 - Does not support durable execution (`UserError` at `Agent(...)` construction).
 
+## Schedules
+
+`Schedules` lets the model manage durable wall-clock schedules (`create_schedule`, `list_schedules`,
+`update_schedule`, `delete_schedule`) in an application-owned `ScheduleBackend`. Unlike `Timers`,
+`Schedules` supports durable execution and never runs a firing loop itself; the host scheduler starts
+runs with `ScheduleFiredPart.from_record(record, scheduled_for=...)` (authority `'none'`).
+
+```python
+from pydantic_ai import Agent
+
+from pydantic_ai_harness import Schedules
+from pydantic_ai_harness.schedules import InMemoryScheduleBackend
+
+agent = Agent('test', capabilities=[Schedules(backend=InMemoryScheduleBackend(), scope='workspace-1')])
+```
+
+- `scope` is required (non-empty string or sync/async `RunContext -> str` resolver) so agents are never unscoped.
+- Optional `metadata` (static strict-JSON mapping or side-effect-free sync/async `RunContext` resolver) attaches creation-only host context to `ScheduleSpec.metadata`; it is never a model tool argument and is omitted from tool returns sent to the model.
+- `ScheduleFiredPart.from_record(record, scheduled_for=..., source=...)` defaults to `ModelSource('scheduling agent')`; pass `UserSource()` or `OperatorSource()` only when both the current `name` and `prompt` were written by that source (reset authorship on model edits to either field).
+- Backends must check `idempotency_key` first, raise `ScheduleRefused` for policy/past-time/limit refusals, hide other scopes identically to unknown IDs, commit and return without launching workflows inside the step, choose `id`/`next_run_at`, and persist/preserve `metadata` across updates.
+
 ## See also
 
 - https://pydantic.dev/docs/ai/harness/planning/
@@ -787,5 +810,6 @@ agent = Agent('test', capabilities=[Timers()])
 - https://pydantic.dev/docs/ai/harness/adaptive-reasoning/
 - https://pydantic.dev/docs/ai/harness/background-tools/
 - https://pydantic.dev/docs/ai/harness/timers/
+- https://pydantic.dev/docs/ai/harness/schedules/
 - https://pydantic.dev/docs/ai/guides/multi-agent-applications/
 - https://pydantic.dev/docs/ai/capabilities/on-demand/

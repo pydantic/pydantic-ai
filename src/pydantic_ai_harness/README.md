@@ -324,6 +324,7 @@ How the agent thinks and divides the work.
 | [Advisor](pydantic_ai_harness/advisor/) | Harness | Let an executor consult a stronger model mid-run |
 | [Background Tools](pydantic_ai_harness/background_tools/) | Harness | Run selected tools concurrently; results arrive as follow-up messages |
 | [Timers](pydantic_ai_harness/timers/) | Harness | Schedule one-shot or recurring wake-up timers instead of polling or sleeping |
+| [Schedules](pydantic_ai_harness/schedules/) | Harness | Manage durable wall-clock cron and one-shot schedules in an application-owned `ScheduleBackend` |
 
 ### Context management
 
