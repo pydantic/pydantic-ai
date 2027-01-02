@@ -293,6 +293,24 @@ class SettingsStore:
         """Resolve persisted overrides against built-in defaults."""
         return resolve_settings(self.overrides(), stored=True)
 
+    def invalid(self) -> dict[str, str]:
+        """Each saved setting this build rejects on its own, with the reason, to name it when `load` fails."""
+        invalid: dict[str, str] = {}
+        with self._connect() as connection:
+            rows = connection.execute('SELECT key, value_json FROM settings ORDER BY key').fetchall()
+        for key, value_json in rows:
+            if key not in SETTING_FIELDS:
+                continue
+            try:
+                resolve_settings({key: _JSON.validate_json(value_json)}, stored=True)
+            except ValidationError as exc:
+                # A validator's own `ValueError` keeps its message as written; pydantic's `msg` prefixes it.
+                error = exc.errors()[0]
+                invalid[key] = (
+                    str(error['ctx']['error']) if error['type'] == 'value_error' and 'ctx' in error else error['msg']
+                )
+        return invalid
+
     def kept_worktree(self, path: Path) -> str | None:
         """The checkout identity whose exit cleanup was declined permanently, if saved."""
         with self._connect() as connection:
