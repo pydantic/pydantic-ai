@@ -25,6 +25,7 @@ import base64
 import inspect
 import json
 import os
+import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -828,6 +829,32 @@ def test_request_telemetry_serializes_by_inference_beside_a_native_tool_type_wit
     serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
     assert isinstance(serialized, str)
     assert json.loads(serialized) == serialize_any(parameters)
+
+
+@pytest.mark.parametrize(
+    'siblings,recorded',
+    [pytest.param([], [], id='utf8'), pytest.param([b'\xff'], ['_w=='], id='beside-non-utf8-bytes')],
+)
+def test_serialize_any_emits_no_serializer_warning(siblings: list[bytes], recorded: list[str]) -> None:
+    """A value that doesn't match its schema is recorded without a warning that prints it to the process log.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    class SerializesAsCredentials:
+        __pydantic_serializer__ = Credentials.__pydantic_serializer__
+
+        def __init__(self) -> None:
+            self.token = b'b'
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        assert serialize_any([*siblings, SerializesAsCredentials()]) == [*recorded, {'token': 'b'}]
+
+    assert caught == []
 
 
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:
