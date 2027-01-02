@@ -528,6 +528,7 @@ class JsonSchemaTransformer(ABC):
             handled['$defs'] = {k: self._handle(v) for k, v in self.defs.items()}
             return handled
 
+        # `discriminator.mapping` isn't walked, so its entries can name dropped definitions.
         defs = {key: self._copy_walked_def(key) for key in self.recursive_refs}
         if (writer := self._unwalked_ref_writer) is not None and writer.kept:
             handled = self._add_kept_definitions(writer, defs, handled)
@@ -1008,6 +1009,9 @@ class InlineDefsJsonSchemaTransformer(JsonSchemaTransformer):
     definition as written, named `<name>_as_written`, with any `%` in the name replaced by `_`, and `_2`, `_3` and so
     on added where that is taken. A change to `title`, `$comment`, `examples` or `discriminator` alone
     makes no copy.
+
+    An OpenAPI `discriminator.mapping` is left as written, so its entries can name definitions that are no longer in
+    the output.
     """
 
     def __init__(self, schema: JsonSchema, *, strict: bool | None = None):

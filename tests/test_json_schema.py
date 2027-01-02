@@ -8,12 +8,12 @@ import sys
 from collections.abc import Container
 from copy import deepcopy
 from itertools import islice, product
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import pytest
 from dirty_equals import IsPartialDict
 from jsonschema.validators import validator_for
-from pydantic import BaseModel, create_model
+from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypeAliasType
 
 from pydantic_ai import Agent, ModelMessage, ModelResponse, PromptedOutput, TextPart, Tool, UserError
@@ -2674,3 +2674,94 @@ async def test_openrouter_recursive_ref_that_stays(
     assert request_capture.body('/chat/completions')['tools'] == [
         IsPartialDict(function=IsPartialDict(parameters=expected))
     ]
+
+
+class _Cat(BaseModel):
+    kind: Literal['cat']
+
+
+class _Dog(BaseModel):
+    kind: Literal['dog']
+
+
+class _Feline(BaseModel):
+    kind: Literal['house_cat']
+
+
+class _Canine(BaseModel):
+    kind: Literal['guard_dog']
+
+
+class _PlainUnion(BaseModel):
+    pet: Annotated[_Cat | _Dog, Field(discriminator='kind')]
+
+
+class _RenamedTagsUnion(BaseModel):
+    pet: Annotated[_Feline | _Canine, Field(discriminator='kind')]
+
+
+def test_inline_defs_keeps_discriminator_mapping() -> None:
+    """The entries stay although their definitions are inlined: each variant of these unions keeps its own `const` tag.
+
+    Unit test: the claim is about the walker's output, and a cassette would only pin one provider's copy of it.
+    """
+    assert InlineDefsJsonSchemaTransformer(_PlainUnion.model_json_schema()).walk() == snapshot(
+        {
+            'properties': {
+                'pet': {
+                    'discriminator': {
+                        'mapping': {'cat': '#/$defs/_Cat', 'dog': '#/$defs/_Dog'},
+                        'propertyName': 'kind',
+                    },
+                    'oneOf': [
+                        {
+                            'properties': {'kind': {'const': 'cat', 'title': 'Kind', 'type': 'string'}},
+                            'required': ['kind'],
+                            'title': '_Cat',
+                            'type': 'object',
+                        },
+                        {
+                            'properties': {'kind': {'const': 'dog', 'title': 'Kind', 'type': 'string'}},
+                            'required': ['kind'],
+                            'title': '_Dog',
+                            'type': 'object',
+                        },
+                    ],
+                    'title': 'Pet',
+                }
+            },
+            'required': ['pet'],
+            'title': '_PlainUnion',
+            'type': 'object',
+        }
+    )
+    assert InlineDefsJsonSchemaTransformer(_RenamedTagsUnion.model_json_schema()).walk() == snapshot(
+        {
+            'properties': {
+                'pet': {
+                    'discriminator': {
+                        'mapping': {'house_cat': '#/$defs/_Feline', 'guard_dog': '#/$defs/_Canine'},
+                        'propertyName': 'kind',
+                    },
+                    'oneOf': [
+                        {
+                            'properties': {'kind': {'const': 'house_cat', 'title': 'Kind', 'type': 'string'}},
+                            'required': ['kind'],
+                            'title': '_Feline',
+                            'type': 'object',
+                        },
+                        {
+                            'properties': {'kind': {'const': 'guard_dog', 'title': 'Kind', 'type': 'string'}},
+                            'required': ['kind'],
+                            'title': '_Canine',
+                            'type': 'object',
+                        },
+                    ],
+                    'title': 'Pet',
+                }
+            },
+            'required': ['pet'],
+            'title': '_RenamedTagsUnion',
+            'type': 'object',
+        }
+    )
