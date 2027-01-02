@@ -7476,6 +7476,27 @@ async def test_deferred_tool_validation_event_in_stream():
     assert tool_call_events[0].args_valid is True
 
 
+async def test_stream_text_gives_other_tasks_a_turn_per_event():
+    """A model stream that never waits still gives other tasks a turn for each event."""
+    text = ' '.join(['word'] * 200)
+    agent = Agent(TestModel(custom_output_text=text))
+    loop = asyncio.get_running_loop()
+    turns = 0
+
+    def count_turn() -> None:
+        nonlocal turns, handle
+        turns += 1
+        handle = loop.call_soon(count_turn)
+
+    async with agent.run_stream('Hello') as result:
+        handle = loop.call_soon(count_turn)
+        deltas = [delta async for delta in result.stream_text(delta=True, debounce_by=None)]
+        handle.cancel()
+
+    assert ''.join(deltas) == text
+    assert turns >= len(deltas)
+
+
 # region: Stream cancellation tests
 
 
@@ -8970,10 +8991,10 @@ async def test_stream_replaced_by_wrap_model_request_driving_its_handler_under_e
         ) -> ModelResponse:
             handling = handler(request_context)
             assert inspect.iscoroutine(handling)
-            # Runs the handler to its first suspension, stops it there without the event loop, then drops it.
+            # Runs the handler to its first suspension and stops it there without the event loop.
             handling.send(None)
-            handling.throw(RuntimeError('stop'))
-            handling.close()
+            with pytest.raises(RuntimeError, match='stop'):
+                handling.throw(RuntimeError('stop'))
             return ModelResponse(parts=[TextPart('replacement')])
 
     agent = Agent(TestModel(custom_output_text='hello back'), deps_type=NoneType, capabilities=[DrivesHandlerByHand()])
