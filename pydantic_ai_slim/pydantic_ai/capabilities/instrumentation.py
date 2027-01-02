@@ -46,6 +46,7 @@ from pydantic_ai._instrumentation import (
     safe_to_json,
     serialize_any,
     serialize_tool_args,
+    serialize_unserializable,
     tool_result_otel_value,
     track_top_level_conversation,
     unowned_part_capability_ids,
@@ -881,7 +882,7 @@ class Instrumentation(AbstractCapability[Any]):
             try:
                 metadata_str = to_json(redacted_metadata).decode()
             except (TypeError, ValueError):
-                metadata_str = repr(redacted_metadata)
+                metadata_str = serialize_unserializable(redacted_metadata)
             span.set_attribute(names.tool_deferral_metadata_attr, metadata_str)
         if settings.version < 5:
             _record_exception(span, exc, include_content=include_content)
