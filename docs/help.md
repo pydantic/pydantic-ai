@@ -1,5 +1,5 @@
 ---
-description: "Where to get help with Pydantic AI, from getting started to advanced usage: ask the community in the Pydantic Slack or open an issue on GitHub."
+description: "Where to get help with Pydantic AI, from getting started to advanced usage: ask questions in the Pydantic Slack, and report bugs as GitHub issues."
 ---
 
 # Getting Help
@@ -14,7 +14,7 @@ If you're on a [Logfire][logfire] Pro plan, you can also get a dedicated private
 
 ## :simple-github: GitHub Issues
 
-The [Pydantic AI GitHub Issues][github-issues] are a great place to ask questions and give us feedback.
+If you've found a bug or want to propose a feature, open an issue on [Pydantic AI GitHub Issues][github-issues]. For questions and help with your own code, ask in [Slack](#slack) instead: you'll get an answer sooner, and issues stay focused on changes to Pydantic AI.
 
 [slack]: https://logfire.pydantic.dev/docs/join-slack/
 [github-issues]: https://github.com/pydantic/pydantic-ai/issues

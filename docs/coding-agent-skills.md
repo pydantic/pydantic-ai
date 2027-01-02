@@ -68,7 +68,7 @@ The `advising-pydantic-ai-repos` skill has your coding agent review an applicati
 - what upgrading to the latest release would add that replaces code you have;
 - which notes in the [upgrade guide](changelog.md#catching-up-across-v2-minor-releases) affect your code;
 - bugs it finds in your own code along the way;
-- feedback for Pydantic AI: what your code works around that Pydantic AI should handle itself, as one block you can paste into `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/) or file as an issue. We'd love to get it, and nothing is sent unless you send it.
+- feedback for Pydantic AI: what your code works around that Pydantic AI should handle itself, as one block you can paste into `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/), where the team files the issues. We'd love to get it, and nothing is sent unless you send it.
 
 It works from the current documentation, release notes, and upgrade guide, read when it runs, so its advice follows the latest release. Each finding cites the file and line, the built-in that replaces it, the version that has it, and when to keep your own code instead. The skill only reports: ask your coding agent to apply the findings you choose. For example:
 
