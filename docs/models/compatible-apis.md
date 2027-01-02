@@ -676,6 +676,27 @@ agent = Agent(model)
 
 If port 8000 is taken, the server listens on the next free port, and its startup banner prints the URL. `GET http://127.0.0.1:8000/v1/models` lists the model the server is serving. Aliases such as `qwen3.5-9b-4bit` have no `<vendor>/` prefix, so each model gets the profile OpenAI-compatible APIs share. The server checks no API key unless you start it with `--api-key` or `RAPID_MLX_API_KEY`; then pass the same key as `api_key`. The [Rapid-MLX guide for Pydantic AI](https://rapidmlx.com/docs/pydantic-ai) has a multi-turn tool example.
 
+### Wafer {#wafer}
+
+[Wafer](https://docs.wafer.ai/serverless/models) serves open-weight models (Kimi, GLM, DeepSeek, Qwen) through an OpenAI-compatible API at `https://pass.wafer.ai/v1`. Pass your [Wafer API key](https://app.wafer.ai) (`WAFER_API_KEY` in their documentation) as `api_key`:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
+
+provider = OpenAICompatibleProvider(
+    'wafer',
+    base_url='https://pass.wafer.ai/v1',
+    api_key='your-wafer-api-key',
+)
+model = OpenAIChatModel('Kimi-K3.1-Pro', provider=provider)
+agent = Agent(model)
+...
+```
+
+Wafer's model IDs have no `<vendor>/` prefix, so `Kimi-K3.1-Pro` gets the profile OpenAI-compatible APIs share, as [Other endpoints](#other-endpoints) explains, which ignores the [`thinking`](../capabilities/thinking.md) setting. To control reasoning, set [`openai_reasoning_effort`][pydantic_ai.models.openai.OpenAIChatModelSettings.openai_reasoning_effort] to one of the levels Wafer's [model list](https://docs.wafer.ai/serverless/models) reports for the model. Both `OpenAIChatModel` and `OpenAIResponsesModel` run against this base URL, and `GET https://pass.wafer.ai/v1/models` lists the current model IDs without an API key.
+
 ### WaveSpeed AI {#wavespeed-ai}
 
 [WaveSpeed AI](https://wavespeed.ai/llm) serves models from many vendors through an [OpenAI-compatible Chat Completions API](https://wavespeed.ai/docs/llm-service-quick-start) at `https://llm.wavespeed.ai/v1`. Pass your WaveSpeed API key as `api_key`:
