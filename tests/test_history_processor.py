@@ -798,6 +798,67 @@ def context_processor(ctx: Ctx, messages: list[ModelMessage]) -> list[ModelMessa
     assert result.output == 'Provider response'
 
 
+async def test_history_processor_with_annotated_context(
+    function_model: FunctionModel, create_module: Callable[[str], Any]
+):
+    """Test history processor whose context parameter is annotated `Annotated[RunContext[str], ...]`.
+
+    `RunContext` classification is a local signature check when the processor is built, so a
+    recorded model response adds no coverage; this is not a VCR test.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import RunContext
+from pydantic_ai.messages import ModelMessage
+
+seen_deps: list[str] = []
+
+
+def context_processor(ctx: Annotated[RunContext[str], 'meta'], messages: list[ModelMessage]) -> list[ModelMessage]:
+    seen_deps.append(ctx.deps)
+    return messages
+    """)
+
+    agent = Agent(function_model, capabilities=[ProcessHistory(mod.context_processor)], deps_type=str)
+    result = await agent.run('test', deps='PREFIX')
+
+    assert mod.seen_deps == ['PREFIX']
+    assert result.output == 'Provider response'
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='PEP 695 type alias syntax requires Python 3.12+')
+async def test_history_processor_with_alias_of_annotated_context(
+    function_model: FunctionModel, create_module: Callable[[str], Any]
+):
+    """Test history processor whose context parameter uses a PEP 695 alias of `Annotated[RunContext[str], ...]`.
+
+    `RunContext` classification is a local signature check when the processor is built, so a
+    recorded model response adds no coverage; this is not a VCR test.
+    """
+    mod = create_module("""
+from typing import Annotated
+
+from pydantic_ai import RunContext
+from pydantic_ai.messages import ModelMessage
+
+type Ctx = Annotated[RunContext[str], 'meta']
+
+seen_deps: list[str] = []
+
+
+def context_processor(ctx: Ctx, messages: list[ModelMessage]) -> list[ModelMessage]:
+    seen_deps.append(ctx.deps)
+    return messages
+    """)
+
+    agent = Agent(function_model, capabilities=[ProcessHistory(mod.context_processor)], deps_type=str)
+    result = await agent.run('test', deps='PREFIX')
+
+    assert mod.seen_deps == ['PREFIX']
+    assert result.output == 'Provider response'
+
+
 async def test_history_processor_with_context_async(
     function_model: FunctionModel, received_messages: list[ModelMessage]
 ):
