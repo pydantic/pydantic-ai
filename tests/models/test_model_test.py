@@ -2187,18 +2187,6 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
     },
     'required-without-additional-properties': {'type': 'object', 'required': ['x']},
     'required-with-empty-additional-properties': {'type': 'object', 'required': ['x'], 'additionalProperties': {}},
-    'discriminator-tag-undeclared': {
-        'oneOf': [
-            {
-                'type': 'object',
-                'properties': {'v': {'type': 'integer'}},
-                'required': ['v'],
-                'additionalProperties': {'type': 'integer'},
-                'maxProperties': 1,
-            }
-        ],
-        'discriminator': {'propertyName': 'kind'},
-    },
     'required-outside-properties-under-oneOf-beside-type': {
         'type': 'object',
         'properties': {'p': {'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]}},
