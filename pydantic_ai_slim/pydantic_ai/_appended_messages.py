@@ -21,7 +21,7 @@ class AppendedMessages:
     """
 
     messages: list[ModelMessage] | None = None
-    """The history as it stood when the run first appended to it, then every message appended since. `None` until then."""
+    """The history as it stood when the record started, then every message appended since. `None` until then."""
 
     new_message_index: int = 0
     """Where the messages the run added start in `messages`."""
@@ -30,7 +30,11 @@ class AppendedMessages:
     """Whether `messages` is the full history kept once the run ended, rather than the record kept while it runs."""
 
     def start(self, history: list[ModelMessage]) -> list[ModelMessage]:
-        """Record `history` as the history the run was given, unless the run already appended to it."""
+        """Record `history` as the history the run was given, unless the record already started.
+
+        Call it before running anything that can rewrite the history ahead of the run's first append, such as the
+        hooks of resumed tool calls.
+        """
         if self.messages is None:
             self.messages = list(history)
             self.new_message_index = len(history)

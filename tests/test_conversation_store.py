@@ -11,6 +11,7 @@ import asyncio
 import copy
 import dataclasses
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any, Literal
 from unittest.mock import Mock
 
@@ -24,6 +25,7 @@ from pydantic_ai import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryPromptPart,  # pyright: ignore[reportDeprecated]
     RunContext,
     TextPart,
     ToolCallPart,
@@ -41,7 +43,14 @@ from pydantic_ai.conversation_store import (
     ConversationStore,
     InMemoryConversationStore,
 )
-from pydantic_ai.exceptions import ApprovalRequired, ModelRetry, RunCancelled, UsageLimitExceeded, UserError
+from pydantic_ai.exceptions import (
+    ApprovalRequired,
+    CallDeferred,
+    ModelRetry,
+    RunCancelled,
+    UsageLimitExceeded,
+    UserError,
+)
 from pydantic_ai.messages import ModelSettingsDeltaPart, SystemPromptPart, ToolReturnPart, repair_messages
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -52,7 +61,7 @@ from pydantic_ai.usage import RunUsage, UsageLimits
 from pydantic_graph import End
 
 from ._inline_snapshot import snapshot
-from .conftest import conversation_view
+from .conftest import conversation_view, legacy_retry_prompt_part
 from .function_model_prefix import COMPACTION_REWRITES_HISTORY
 
 pytestmark = pytest.mark.anyio
@@ -1323,6 +1332,86 @@ async def test_a_tool_result_a_capability_clears_in_place_is_kept_as_it_was_retu
             'text: done',
         ]
     )
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_rewritten_retry_in_a_request_with_no_timestamp_is_stored_once() -> None:
+    retry = legacy_retry_prompt_part('not found, try again', tool_name='lookup', tool_call_id='call-1')
+    shortened = legacy_retry_prompt_part('[shortened]', tool_name='lookup', tool_call_id='call-1')
+
+    def shorten(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [
+            dataclasses.replace(message, parts=[shortened])
+            if isinstance(message, ModelRequest) and message.parts == [retry]
+            else message
+            for message in messages
+        ]
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look it up')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 1}, tool_call_id='call-1')]),
+        ModelRequest(parts=[retry]),
+        ModelResponse(parts=[TextPart('giving up')]),
+    ]
+    agent = Agent(FunctionModel(_LookUp()), capabilities=[ProcessHistory(shorten)])
+
+    result = await agent.run('go on', conversation=Conversation(conversation_id='c', messages=history))
+
+    assert shortened in [part for message in result.all_messages() for part in message.parts]
+    retries = [
+        part.content
+        for message in result.conversation.messages
+        for part in message.parts
+        if isinstance(part, RetryPromptPart)  # pyright: ignore[reportDeprecated]
+    ]
+    assert retries == ['not found, try again']
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_rewritten_return_reusing_the_id_of_a_dropped_one_keeps_both() -> None:
+    def drop_first_and_clear_second(messages: list[ModelMessage]) -> list[ModelMessage]:
+        second = messages[3]
+        assert isinstance(second, ModelRequest)
+        cleared = ToolReturnPart('lookup', '[cleared]', tool_call_id='X')
+        return [dataclasses.replace(second, parts=[cleared]), *messages[4:]]
+
+    history: list[ModelMessage] = [
+        ModelResponse(parts=[ToolCallPart('lookup', tool_call_id='X')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'first', tool_call_id='X')]),
+        ModelResponse(parts=[ToolCallPart('lookup', tool_call_id='X')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'second', tool_call_id='X')]),
+    ]
+    agent = Agent(FunctionModel(_LookUp()), capabilities=[ProcessHistory(drop_first_and_clear_second)])
+
+    result = await agent.run('go on', conversation=Conversation(conversation_id='c', messages=history))
+
+    assert conversation_view(result.conversation.messages) == snapshot(
+        ['call X', 'return X: first', 'call X', 'return X: second', 'user-prompt: go on', 'text: done']
+    )
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason='https://github.com/pydantic/pydantic-ai/issues/14932')
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_rewritten_prompt_in_a_request_with_no_timestamp_is_stored_once() -> None:
+    """It answers no tool call, so nothing says which request it is a copy of."""
+
+    def redact(messages: list[ModelMessage]) -> list[ModelMessage]:
+        return [dataclasses.replace(messages[0], parts=[UserPromptPart('[redacted]')]), *messages[1:]]
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('my secret')]),
+        ModelResponse(parts=[TextPart('noted')]),
+    ]
+    agent = Agent(FunctionModel(_LookUp()), capabilities=[ProcessHistory(redact)])
+
+    result = await agent.run('go on', conversation=Conversation(conversation_id='c', messages=history))
+
+    assert conversation_view(result.conversation.messages) == [
+        'user-prompt: my secret',
+        'text: noted',
+        'user-prompt: go on',
+        'text: done',
+    ]
 
 
 async def test_an_edit_to_a_run_s_history_after_it_reaches_its_conversation() -> None:
@@ -3197,3 +3286,159 @@ async def test_a_nested_run_s_cancellation_keeps_its_own_conversation_as_the_cau
     assert isinstance(nested, RunCancelled)
     assert nested.conversation is not None and nested.conversation.conversation_id == 'inner'
     assert nested.conversation.messages == nested.all_messages()
+
+
+@dataclasses.dataclass
+class _ClearsOldResult(AbstractCapability[object]):
+    """Rewrites the result of the `old` call in the history when a later call is about to run."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        for index, message in enumerate(ctx.messages):
+            if any(isinstance(part, ToolReturnPart) and part.tool_call_id == 'old' for part in message.parts):
+                assert isinstance(message, ModelRequest)
+                cleared = ToolReturnPart('lookup', '[cleared]', tool_call_id='old')
+                ctx.messages[index] = dataclasses.replace(message, parts=[cleared])
+        return args
+
+
+def _old_results(messages: list[ModelMessage]) -> list[object]:
+    return [
+        part.content
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_call_id == 'old'
+    ]
+
+
+def _resumed_calls_agent(
+    capabilities: list[AbstractCapability[object]],
+) -> Agent[object, str | DeferredToolRequests]:
+    agent = Agent(
+        FunctionModel(_LookUp()),
+        deps_type=object,
+        output_type=[str, DeferredToolRequests],
+        capabilities=capabilities,
+    )
+
+    @agent.tool_plain
+    def lookup(n: int) -> str:
+        return f'fact {n}'
+
+    @agent.tool_plain
+    def report() -> str:
+        raise CallDeferred
+
+    return agent
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('timestamp', [datetime(2026, 1, 1, tzinfo=UTC), None], ids=['timestamp', 'none'])
+@pytest.mark.parametrize('resume', ['response', 'pause', 'results', 'results-and-prompt'])
+async def test_a_rewrite_while_resumed_calls_run_keeps_the_given_message(
+    resume: Literal['response', 'pause', 'results', 'results-and-prompt'], timestamp: datetime | None
+) -> None:
+    calls = [ToolCallPart('lookup', {'n': 2}, tool_call_id='new')]
+    if resume == 'pause':
+        calls.append(ToolCallPart('report', tool_call_id='deferred'))
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look it up')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 1}, tool_call_id='old')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'fact 1', tool_call_id='old')], timestamp=timestamp),
+        ModelResponse(parts=calls),
+    ]
+    if resume == 'pause':
+        # A run that paused writes the results it has after the response.
+        history = (await _resumed_calls_agent([]).run(message_history=history)).all_messages()
+    store = InMemoryConversationStore()
+    json_store = InMemoryConversationStore()
+    for target in (store, json_store):
+        await target.save(Conversation(conversation_id='c', messages=history))
+    loaded = await store.load('c')
+    json_loaded = await json_store.load('c')
+    assert loaded is not None and json_loaded is not None
+    agent = _resumed_calls_agent([_ClearsOldResult()])
+    results = DeferredToolResults(approvals={'new': True}) if resume.startswith('results') else None
+    prompt = 'and then?' if resume == 'results-and-prompt' else None
+
+    result = await agent.run(prompt, conversation=loaded, deferred_tool_results=results)
+    json_result = await agent.run(prompt, conversation=json_loaded, deferred_tool_results=results)
+
+    assert _old_results(result.all_messages()) == ['[cleared]']
+    assert _old_results(result.conversation.messages) == ['fact 1']
+    await store.save(result)
+    dumped = ConversationTypeAdapter.dump_json(json_result.conversation)
+    await json_store.save(ConversationTypeAdapter.validate_json(dumped))
+    for target in (store, json_store):
+        reloaded = await target.load('c')
+        record = await target.read_record('c')
+        assert reloaded is not None and record is not None
+        assert _old_results(reloaded.messages) == ['fact 1']
+        assert record.branches == []
+
+
+class _RedactsFirstPrompt(AbstractCapability[object]):
+    """Rewrites the first prompt in the history when a resumed call is about to run."""
+
+    async def before_tool_execute(
+        self, ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        ctx.messages[0] = dataclasses.replace(ctx.messages[0], parts=[UserPromptPart('[redacted]')])
+        return args
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason='https://github.com/pydantic/pydantic-ai/issues/14932')
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+async def test_a_prompt_rewritten_while_resumed_calls_run_is_stored_once() -> None:
+    """The request has no timestamp and answers no tool call, so nothing says which request the copy is of."""
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('my secret')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 1}, tool_call_id='new')]),
+    ]
+    store = InMemoryConversationStore()
+    await store.save(Conversation(conversation_id='c', messages=history))
+    agent = _resumed_calls_agent([_RedactsFirstPrompt()])
+
+    await store.save(await agent.run(conversation=await store.load('c')))
+
+    reloaded = await store.load('c')
+    assert reloaded is not None
+    assert [line for line in conversation_view(reloaded.messages) if line.startswith('user-prompt')] == [
+        'user-prompt: my secret'
+    ]
+
+
+@pytest.mark.moves_cache_prefix(reason=COMPACTION_REWRITES_HISTORY)
+@pytest.mark.parametrize('entry_point', ['run_stream', 'iter'])
+async def test_streamed_and_iterated_resumed_calls_keep_the_given_message(
+    entry_point: Literal['run_stream', 'iter'],
+) -> None:
+    async def answer(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'done'
+
+    agent = Agent(FunctionModel(_LookUp(), stream_function=answer), deps_type=object, capabilities=[_ClearsOldResult()])
+
+    @agent.tool_plain
+    def lookup(n: int) -> str:
+        return f'fact {n}'
+
+    history: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('look it up')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 1}, tool_call_id='old')]),
+        ModelRequest(parts=[ToolReturnPart('lookup', 'fact 1', tool_call_id='old')]),
+        ModelResponse(parts=[ToolCallPart('lookup', {'n': 2}, tool_call_id='new')]),
+    ]
+    if entry_point == 'run_stream':
+        async with agent.run_stream(message_history=history) as stream:
+            await stream.get_output()
+        messages, conversation = stream.all_messages(), stream.result.conversation
+    else:
+        async with agent.iter(message_history=history) as run:
+            async for _ in run:
+                pass
+        assert run.result is not None
+        messages, conversation = run.result.all_messages(), run.result.conversation
+
+    assert _old_results(messages) == ['[cleared]']
+    assert _old_results(conversation.messages) == ['fact 1']
