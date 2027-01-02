@@ -19,7 +19,7 @@ from types import FrameType
 from typing import Annotated, Any, Literal, cast, get_args, get_origin, overload
 
 import pytest
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, SerializationInfo, TypeAdapter, ValidationError, field_serializer
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
 
 from pydantic_ai import (
@@ -2568,6 +2568,147 @@ def test_tool_return_python_dump_encoded_as_json_keeps_its_files():
     assert message_part(loaded, ToolReturnPart).content == ImageUrl(
         'https://example.com/a.png', vendor_metadata={'raw': 'abc'}
     )
+
+
+def _any_key(key: object) -> bool:
+    raise AssertionError('a callable selection is never called')  # pragma: no cover
+
+
+@pytest.mark.parametrize('content', [{'a': 1, 'b': 2}, {'b': {'c': 1}}])
+@pytest.mark.parametrize('argument', ['include', 'exclude'])
+def test_tool_return_callable_content_selection_raises(content: Any, argument: str):
+    """A callable selection over dict tool return content raises, rather than being ignored.
+
+    Pydantic doesn't support callables in `include` or `exclude`
+    ([issue #19057](https://github.com/pydantic/pydantic-ai/issues/19057)). Dumping is local, so there is no provider exchange to record.
+    """
+    message = 'TypeError: `include` and `exclude` for tool return content must be a set or dict, not a callable'
+    parts: list[tuple[type, Any, str]] = [
+        (ToolReturnPart, ToolReturnPart('t', content, 'c'), 'content'),
+        (NativeToolReturnPart, NativeToolReturnPart('t', content, 'c'), 'content'),
+        (ToolReturn, ToolReturn(content), 'return_value'),
+    ]
+    for part_type, part, field in parts:
+        adapter = TypeAdapter[Any](part_type)
+        for dump in (adapter.dump_python, adapter.dump_json):
+            kwargs: dict[str, Any] = {argument: {field: _any_key}}
+            with pytest.raises(PydanticSerializationError, match=re.escape(message)):
+                dump(part, **kwargs)
+
+    messages: list[ModelMessage] = [ModelRequest(parts=[ToolReturnPart('t', content, 'c')])]
+    for dump in (ModelMessagesTypeAdapter.dump_python, ModelMessagesTypeAdapter.dump_json):
+        kwargs = {argument: {0: {'parts': {0: {'content': _any_key}}}}}
+        with pytest.raises(PydanticSerializationError, match=re.escape(message)):
+            dump(messages, **kwargs)
+
+
+@pytest.mark.parametrize('argument', ['include', 'exclude'])
+def test_tool_return_callable_selection_over_list_content_raises(argument: str):
+    """Pydantic itself rejects a callable selection over non-empty list content.
+
+    Dumping is local, so there is no provider exchange to record.
+    """
+    kwargs: dict[str, Any] = {argument: {'content': _any_key}}
+
+    with pytest.raises(
+        PydanticSerializationError, match=re.escape(f'TypeError: `{argument}` argument must be a set or dict.')
+    ):
+        TypeAdapter(ToolReturnPart).dump_python(ToolReturnPart('t', [1, 2], 'c'), **kwargs)
+
+
+_UNFILTERED_CONTENT: list[Any] = ['text', b'x', 3, True, None, {}, [], {1}]
+_IGNORED_SELECTIONS: list[tuple[Any, str, Any, Any]] = [
+    *[(content, argument, _any_key, content) for content in _UNFILTERED_CONTENT for argument in ('include', 'exclude')],
+    ({'a': 1}, 'include', {'a': _any_key}, {'a': 1}),
+    ({'a': 1}, 'exclude', {'a': _any_key}, {'a': 1}),
+    ({'a': {}}, 'exclude', {'a': _any_key}, {'a': {}}),
+    ({'a': 1}, 'include', {'z': _any_key}, {}),
+    ({'a': 1}, 'exclude', {'z': _any_key}, {'a': 1}),
+]
+
+
+@pytest.mark.parametrize('content, argument, selection, expected', _IGNORED_SELECTIONS)
+def test_tool_return_callable_content_selection_pydantic_ignores(
+    content: Any, argument: str, selection: Any, expected: Any
+):
+    """Where Pydantic ignores a callable selection, so does a tool return.
+
+    Dumping is local, so there is no provider exchange to record.
+    """
+
+    class AnyContent(BaseModel):
+        content: Any
+
+    kwargs: dict[str, Any] = {argument: {'content': selection}}
+
+    assert AnyContent(content=content).model_dump(**kwargs)['content'] == expected
+    adapter = TypeAdapter(ToolReturnPart)
+    part = ToolReturnPart('t', content, 'c')
+    assert adapter.dump_python(part, **kwargs)['content'] == expected
+    dumped = json.loads(adapter.dump_json(part, **kwargs))['content']
+    assert dumped == json.loads(adapter.dump_json(ToolReturnPart('t', expected, 'c')))['content']
+
+
+class _ReadsContext(BaseModel):
+    name: str
+
+    @field_serializer('name')
+    def _prefixed_name(self, name: str, info: SerializationInfo) -> str:
+        assert info.context is not None
+        prefix: str = info.context['prefix']
+        return prefix + name
+
+
+@pytest.mark.parametrize(
+    'content, selection, expected',
+    [
+        (_ReadsContext(name='ada'), {'name': _any_key}, {'name': 'x-ada'}),
+        ({'user': _ReadsContext(name='ada')}, {'user': _any_key}, {'user': {'name': 'x-ada'}}),
+    ],
+)
+def test_tool_return_content_serializer_context(content: Any, selection: Any, expected: Any):
+    """Content whose serializer reads `context` dumps with it, next to an ignored nested callable selection.
+
+    Dumping is local, so there is no provider exchange to record.
+    """
+    part = ToolReturnPart('t', content, 'c')
+    adapter = TypeAdapter(ToolReturnPart)
+    kwargs: dict[str, Any] = {'exclude': {'content': selection}, 'context': {'prefix': 'x-'}}
+
+    assert adapter.dump_python(part, **kwargs)['content'] == expected
+    assert json.loads(adapter.dump_json(part, **kwargs))['content'] == expected
+
+
+@pytest.mark.parametrize(
+    'argument, selection, expected',
+    [
+        ('include', {'b'}, {'b': {'c': 1, 'd': 2}}),
+        ('include', {'b': {'c'}}, {'b': {'c': 1}}),
+        ('include', ..., {'a': 1, 'b': {'c': 1, 'd': 2}}),
+        ('include', None, {'a': 1, 'b': {'c': 1, 'd': 2}}),
+        ('exclude', {'b'}, {'a': 1}),
+        ('exclude', {'b': {'c'}}, {'a': 1, 'b': {'d': 2}}),
+        ('exclude', ..., '<absent>'),
+        ('exclude', None, {'a': 1, 'b': {'c': 1, 'd': 2}}),
+    ],
+)
+def test_tool_return_content_selection(argument: str, selection: Any, expected: Any):
+    """A selection without a callable narrows tool return content.
+
+    Dumping is local, so there is no provider exchange to record.
+    """
+    part = ToolReturnPart('t', {'a': 1, 'b': {'c': 1, 'd': 2}}, 'c')
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+
+    direct_kwargs: dict[str, Any] = {argument: {'content': selection}}
+    direct = TypeAdapter(ToolReturnPart).dump_python(part, **direct_kwargs)
+
+    assert direct.get('content', '<absent>') == expected
+    # Pydantic 2.12 raises for any `include` that narrows a message part inside a history.
+    if argument == 'exclude':
+        history_kwargs: dict[str, Any] = {argument: {0: {'parts': {0: {'content': selection}}}}}
+        history = ModelMessagesTypeAdapter.dump_python(messages, **history_kwargs)
+        assert history[0].get('parts', [{}])[0].get('content', '<absent>') == expected
 
 
 @pytest.mark.parametrize('url_type', [ImageUrl, AudioUrl, VideoUrl, DocumentUrl])

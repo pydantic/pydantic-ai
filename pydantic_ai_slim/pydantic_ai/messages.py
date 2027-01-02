@@ -1452,6 +1452,15 @@ class _RecordsContentFiles:
         self, value: Any, handler: pydantic.SerializerFunctionWrapHandler, info: pydantic.FieldSerializationInfo
     ):
         # Left unannotated: a return annotation would replace the serialization JSON schema with its own.
+        # Pydantic rejects a callable selection, but for dict content the content union swallows that error and dumps
+        # the dict unfiltered (https://github.com/pydantic/pydantic-ai/issues/19057). Other content is left alone.
+        if (
+            info.field_name == self._content_field
+            and isinstance(value, dict)
+            and value
+            and (callable(info.include) or callable(info.exclude))
+        ):
+            raise TypeError('`include` and `exclude` for tool return content must be a set or dict, not a callable')
         record = _content_file_record.get()
         if record is None or info.field_name != self._content_field:
             return handler(value)
