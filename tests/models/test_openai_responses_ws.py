@@ -4286,6 +4286,41 @@ async def test_deleted_image_generation_call_is_left_out_on_the_socket(
     assert [frame.get('stream_id') for frame in socket.sent] == [None, None]
 
 
+@pytest.mark.parametrize(
+    ('refusal', 'history'),
+    [
+        pytest.param(_GONE, _stored_history, id='previous-response'),
+        pytest.param(
+            {
+                'type': 'error',
+                'status': 404,
+                'error': {'type': 'invalid_request_error', 'message': "Item with id 'ig_gone' not found."},
+            },
+            _image_history,
+            id='image-call',
+        ),
+    ],
+)
+async def test_gone_state_is_raised_on_the_socket_with_the_profile_flag_off(
+    allow_model_requests: None,
+    sockets: SocketHarness,
+    refusal: Frame,
+    history: Callable[[], list[ModelMessage]],
+):
+    """Not a VCR test: scripted errors stand in for OpenAI deleting a response."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[refusal], text_events()])
+    model = _gone_model(
+        settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
+        profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False),
+    )
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await Agent(model).run('second', message_history=history())
+
+    assert exc_info.value.status_code == refusal['status']
+    assert len(socket.sent) == 1
+
+
 async def test_image_resend_that_falls_back_to_http_is_not_resent_again(
     allow_model_requests: None, sockets: SocketHarness, http: HTTPResponses, monkeypatch: pytest.MonkeyPatch
 ):

@@ -2880,6 +2880,13 @@ async def test_openai_previous_response_id_auto_resends_the_history_after_the_re
     assert isinstance(resent_input, list)
     assert refused['previous_response_id'] == response_id
     assert 'previous_response_id' not in resent
+    refused_cache_options, resent_cache_options = (
+        refused['prompt_cache_options'],
+        resent.get('prompt_cache_options', {}),
+    )
+    assert isinstance(refused_cache_options, dict) and isinstance(resent_cache_options, dict)
+    assert refused_cache_options['comparison_response_id'] == response_id
+    assert 'comparison_response_id' not in resent_cache_options
     assert [item.get('type', item.get('role')) for item in resent_input if isinstance(item, dict)] == [
         'user',
         'reasoning',
