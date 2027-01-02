@@ -32,6 +32,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory, WrapModelRequestHandler
 from pydantic_ai.conversation import Conversation
 from pydantic_ai.conversation_store import InMemoryConversationStore
+from pydantic_ai.exceptions import SkipModelRequest
 from pydantic_ai.messages import ModelRequest, TextPart, UserPromptPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -430,11 +431,8 @@ async def test_settling_a_run_after_model_request_rejection_is_refused(late: boo
     assert isinstance(streamed.all_messages()[-1], ModelResponse)
 
 
-async def test_settling_a_run_rejected_while_the_model_was_streaming_is_refused() -> None:
-    """A `wrap_model_request` hook that stops the model stream to reject it leaves no settled result, even in context.
-
-    Not a VCR test: the hook has to cut the stream between two chunks, which a replayed response can't order.
-    """
+def agent_cutting_the_model_stream(replacement: ModelResponse | None) -> Agent[None, str]:
+    """An agent whose hook stops the model stream after its first chunk, then replaces the response or rejects it."""
     first_chunk_sent = asyncio.Event()
 
     async def stall_after_first_chunk(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
@@ -442,7 +440,7 @@ async def test_settling_a_run_rejected_while_the_model_was_streaming_is_refused(
         first_chunk_sent.set()
         await asyncio.Event().wait()
 
-    class RejectMidStream(AbstractCapability[None]):
+    class CutStream(AbstractCapability[None]):
         async def wrap_model_request(
             self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
         ) -> ModelResponse:
@@ -450,18 +448,39 @@ async def test_settling_a_run_rejected_while_the_model_was_streaming_is_refused(
             await first_chunk_sent.wait()
             handler_task.cancel()
             await asyncio.gather(handler_task, return_exceptions=True)
-            raise ModelRetry('Reject the response mid-stream.')
+            if replacement is None:
+                raise ModelRetry('Reject the response mid-stream.')
+            raise SkipModelRequest(replacement)
 
-    agent = Agent(
-        FunctionModel(stream_function=stall_after_first_chunk),
-        deps_type=type(None),
-        capabilities=[RejectMidStream()],
+    return Agent(
+        FunctionModel(stream_function=stall_after_first_chunk), deps_type=type(None), capabilities=[CutStream()]
     )
+
+
+async def test_settling_a_run_rejected_while_the_model_was_streaming_is_refused() -> None:
+    """A `wrap_model_request` hook that stops the model stream to reject it leaves no settled result, even in context.
+
+    Not a VCR test: the hook has to cut the stream between two chunks, which a replayed response can't order.
+    """
+    agent = agent_cutting_the_model_stream(None)
     with pytest.raises(UnexpectedModelBehavior, match='hook rejected the streamed response'):
         async with agent.run_stream('Stream this') as streamed:
             assert await streamed.get_output() == 'Partial'
             with pytest.raises(UserError, match='rejected'):
                 streamed.result
+
+
+async def test_settling_a_run_whose_response_was_replaced_while_the_model_was_streaming() -> None:
+    """A `wrap_model_request` hook that stops the model stream to replace its response leaves a settled result.
+
+    Not a VCR test: the hook has to cut the stream between two chunks, which a replayed response can't order.
+    """
+    agent = agent_cutting_the_model_stream(ModelResponse(parts=[TextPart('Replaced.')]))
+    async with agent.run_stream('Stream this') as streamed:
+        await streamed.get_output()
+        assert streamed.result.output == 'Replaced.'
+
+    assert streamed.result.output == 'Replaced.'
 
 
 async def test_settling_a_run_cancelled_while_it_finishes_is_refused() -> None:
