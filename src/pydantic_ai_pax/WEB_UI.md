@@ -57,7 +57,10 @@ is gone, such as a removed worktree, opens read-only; so does, with `/web` from 
 session saved in another directory, since the terminal works where it started. Keyboard: Enter
 sends, Shift+Enter adds a line, Esc interrupts the shown session's turn and no other, Cmd/Ctrl+K
 searches sessions (Down moves to the results, Enter opens the first), Cmd/Ctrl+Shift+O starts a new
-one, Cmd/Ctrl+B hides the sidebar. In the session list, Up and Down move between rows, Enter opens
+one, Cmd/Ctrl+B hides the sidebar. At 760 pixels wide and under, the sidebar is a drawer, closed
+until you open it and narrowed to leave the page visible behind a scrim; tap the scrim, press Esc,
+or pick a session, **New session**, **Orchestrator**, Settings, or Plugins and it closes, so Esc
+closes the drawer before it can interrupt a turn. In the session list, Up and Down move between rows, Enter opens
 one, and Left and Right fold and open a project. As in the terminal, Up on the composer's first line
 recalls the session's sent prompts, newest first, and Down on its last line steps back toward your
 unsent draft. Each session's unsent text draft is also saved in this browser's `localStorage` (up to

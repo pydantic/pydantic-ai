@@ -10,6 +10,19 @@ function useLatest<T>(value: T) {
   return latest
 }
 
+/** Whether the page matches `query`, kept up to date as the viewport changes. */
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches)
+  useEffect(() => {
+    const media = window.matchMedia(query)
+    setMatches(media.matches)
+    const change = (event: MediaQueryListEvent) => setMatches(event.matches)
+    media.addEventListener('change', change)
+    return () => media.removeEventListener('change', change)
+  }, [query])
+  return matches
+}
+
 /** Esc calls `onEscape`, in the capture phase, before the page's own Esc handler can interrupt a turn.
  *
  * `alone` keeps Esc from every later handler; `underDialogs` leaves it to an open dialog; `underFields` leaves it to a

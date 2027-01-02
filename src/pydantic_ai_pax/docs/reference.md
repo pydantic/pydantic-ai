@@ -5056,6 +5056,11 @@ many sessions run at once.
   project's menu archives all its chats. The sidebar's **Archived** view lists them
   with **Unarchive**.
 - **Esc** and the stop button interrupt the session you are looking at, and only it.
+- **The sidebar on a narrow screen.** At 760 pixels wide and under, the sidebar starts
+  closed and opens as a drawer over the page, narrowed to leave the page visible behind
+  a scrim. Picking a session, **New session**, **Orchestrator**, Settings, or Plugins
+  closes it, as does tapping the scrim or pressing Esc; while the drawer is open, Esc
+  closes it before it interrupts the turn.
 - **Steering and the queue.** As at the terminal's prompt, Enter queues a message
   while a turn runs and Alt+Enter (Option+Enter), or the bolt button, steers the turn
   with it; Alt+Enter with nothing typed steers the oldest queued message. The page

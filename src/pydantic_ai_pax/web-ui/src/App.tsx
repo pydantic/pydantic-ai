@@ -36,6 +36,7 @@ import {
 } from './state'
 import { WorkersContext } from './workers'
 import { loadDrafts, saveSessionDraft, setSessionDraft, storedDraft, type Drafts } from './drafts'
+import { useMediaQuery } from './hooks'
 
 type Theme = 'dark' | 'light'
 /** What the main pane shows: the session, or the orchestrator chat. */
@@ -123,7 +124,17 @@ export function App() {
   )
   const [connection, setConnection] = useState<Connection>('connecting')
   const [theme, setTheme] = useState<Theme>(initialTheme)
-  const [sidebar, setSidebar] = useState(true)
+  // The sidebar is a drawer under the same breakpoint as the layout: closed by default, with a scrim while open.
+  const narrow = useMediaQuery('(max-width: 760px)')
+  const [sidebar, setSidebar] = useState(!narrow)
+  const closeSidebarIfNarrow = useCallback(() => {
+    if (narrow) setSidebar(false)
+  }, [narrow])
+  const wasNarrow = useRef(narrow)
+  useEffect(() => {
+    if (narrow && !wasNarrow.current) setSidebar(false)
+    wasNarrow.current = narrow
+  }, [narrow])
   // Monty, the Changes panel, and a plugin's side panel share the right-hand column: opening one closes the others.
   const [changes, setChanges] = useState(() => localStorage.getItem('pax-changes') === 'open')
   const [monty, setMonty] = useState(
@@ -141,10 +152,14 @@ export function App() {
   // The plugin the Plugins section opens on, when a side panel asks to set its plugin up.
   const [pluginFocus, setPluginFocus] = useState<string | null>(null)
   const openPlugins = useCallback(() => {
+    closeSidebarIfNarrow()
     setPluginFocus(null)
     setSettings('plugins')
-  }, [])
-  const openSettings = useCallback(() => setSettings((open) => open ?? 'general'), [])
+  }, [closeSidebarIfNarrow])
+  const openSettings = useCallback(() => {
+    closeSidebarIfNarrow()
+    setSettings((open) => open ?? 'general')
+  }, [closeSidebarIfNarrow])
   const closeSettings = useCallback(() => setSettings(null), [])
   // The bare command whose menu shows in the page, such as `/theme`.
   const [commandMenu, setCommandMenu] = useState<string | null>(null)
@@ -493,17 +508,21 @@ export function App() {
   const showNotice = useCallback((message: string) => showToast(message, 'info'), [showToast])
 
   // Show a live session, by conversation ID; the effect above watches it, and its snapshot replaces what shows.
-  const show = useCallback((id: string) => {
-    // A session picked earlier and still opening loses to this one.
-    picked.current++
-    if (focusing.current?.id !== id) focusing.current = null
-    // Its own spinner stays until it shows; one for a session picked before goes.
-    setOpening((current) => (current?.id === id ? current : null))
-    setPane('session')
-    setWorker(null)
-    setPreview(null)
-    dispatch({ type: 'show', id, reconnect: false })
-  }, [])
+  const show = useCallback(
+    (id: string) => {
+      closeSidebarIfNarrow()
+      // A session picked earlier and still opening loses to this one.
+      picked.current++
+      if (focusing.current?.id !== id) focusing.current = null
+      // Its own spinner stays until it shows; one for a session picked before goes.
+      setOpening((current) => (current?.id === id ? current : null))
+      setPane('session')
+      setWorker(null)
+      setPreview(null)
+      dispatch({ type: 'show', id, reconnect: false })
+    },
+    [closeSidebarIfNarrow],
+  )
 
   // The session shown when a new one was asked for. With `/web` from a terminal, `new` answers that session's ID while
   // it switches to the new conversation, whose snapshot follows by itself.
@@ -556,6 +575,7 @@ export function App() {
   )
   const followsWorkspace = state.followsWorkspace
   const newSession = useCallback(() => {
+    closeSidebarIfNarrow()
     setPane('session')
     newFrom.current = shown
     if (followsWorkspace) {
@@ -571,7 +591,7 @@ export function App() {
         if (request === picked.current) showNew(id)
       })
       .catch((error: unknown) => showError(errorMessage(error)))
-  }, [followsWorkspace, shown, showNew, showError])
+  }, [followsWorkspace, shown, showNew, showError, closeSidebarIfNarrow])
 
   // Closing the preview also drops a transcript still on its way, so it cannot reopen it.
   const closePreview = useCallback(() => {
@@ -600,6 +620,7 @@ export function App() {
 
   const view = useCallback(
     async (session: Opening) => {
+      closeSidebarIfNarrow()
       // Only the last session clicked is shown, however the requests for earlier ones resolve.
       const request = ++picked.current
       setPane('session')
@@ -655,13 +676,17 @@ export function App() {
         showError(errorMessage(error))
       }
     },
-    [shown, chats, live, show, showError],
+    [shown, chats, live, show, showError, closeSidebarIfNarrow],
   )
 
-  const openWorker = useCallback((id: string) => {
-    setPreview(null)
-    setWorker(id)
-  }, [])
+  const openWorker = useCallback(
+    (id: string) => {
+      closeSidebarIfNarrow()
+      setPreview(null)
+      setWorker(id)
+    },
+    [closeSidebarIfNarrow],
+  )
   const workerTask = worker === null ? null : (chat.tasks.find((task) => task.id === worker) ?? null)
   const links = useMemo(() => ({ tasks: chat.tasks, parent: null, open: openWorker }), [chat.tasks, openWorker])
 
@@ -701,6 +726,16 @@ export function App() {
         setSidebar((open) => !open)
       } else if (
         event.key === 'Escape' &&
+        narrow &&
+        sidebar &&
+        !event.defaultPrevented &&
+        !event.isComposing
+      ) {
+        // On a narrow viewport the open sidebar is a drawer: Esc closes it before the page can interrupt a turn.
+        event.preventDefault()
+        setSidebar(false)
+      } else if (
+        event.key === 'Escape' &&
         running &&
         (orchestrating || (!workerTask && !preview)) &&
         !event.defaultPrevented &&
@@ -717,7 +752,7 @@ export function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [running, stop, orchestrating, workerTask, preview, showError, togglePanel, toggleChanges, toggleMonty, openSettings, newSession, focusSessions, toggleAttention])
+  }, [running, stop, orchestrating, workerTask, preview, showError, togglePanel, toggleChanges, toggleMonty, openSettings, newSession, focusSessions, toggleAttention, narrow, sidebar])
 
   const status = chat.status
   // A session still opening is named from its sidebar row, never as a new session while its snapshot comes.
@@ -767,6 +802,9 @@ export function App() {
       className={`app ${sidebar ? '' : 'no-sidebar'} ${monty && !orchestrating ? 'with-monty' : ''} ${(shownPanel || changes) && !orchestrating ? 'with-side-panel' : ''}`}
       style={{ '--side-panel-width': `min(${panelWidth}px, 70vw)` } as CSSProperties}
     >
+      {sidebar && narrow && (
+        <div className="sidebar-scrim" aria-hidden="true" onClick={() => setSidebar(false)} />
+      )}
       {sidebar && (
         <Sidebar
           ref={sidebarRef}
@@ -789,6 +827,7 @@ export function App() {
           orchestrating={orchestrating}
           orchestratorRunning={orchestration.chat.running}
           onOrchestrator={() => {
+            closeSidebarIfNarrow()
             setPane('orchestrator')
             setPreview(null)
           }}
