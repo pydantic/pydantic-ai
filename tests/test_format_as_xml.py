@@ -1,6 +1,6 @@
 from __future__ import annotations as _annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -8,7 +8,7 @@ from typing import Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, computed_field, create_model
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import format_as_xml
@@ -716,4 +716,115 @@ def test_model_with_non_primitive_types():
 <name>John</name>
 <age>123.45</age>
 <uuid>123e4567-e89b-12d3-a456-426614174000</uuid>\
+""")
+
+
+def test_field_info_of_same_named_classes():
+    A = make_dataclass('Record', [('value', int, field(metadata={'description': 'first'}))])
+    B = make_dataclass('Record', [('value', int, field(metadata={'description': 'second'}))])
+
+    assert format_as_xml([A(1), B(2), A(3)], include_field_info='once') == snapshot("""\
+<Record>
+  <value description="first">1</value>
+</Record>
+<Record>
+  <value description="second">2</value>
+</Record>
+<Record>
+  <value>3</value>
+</Record>\
+""")
+
+
+def test_field_info_of_same_named_models():
+    A = create_model('Record', value=(int, Field(description='first')))
+    B = create_model('Record', value=(int, Field(description='second')))
+
+    assert format_as_xml([A(value=1), B(value=2), A(value=3)], include_field_info='once') == snapshot("""\
+<Record>
+  <value description="first">1</value>
+</Record>
+<Record>
+  <value description="second">2</value>
+</Record>
+<Record>
+  <value>3</value>
+</Record>\
+""")
+
+
+def test_field_info_of_keys_containing_dots():
+    A = make_dataclass('First', [('value', int, field(metadata={'description': 'first'}))])
+    B = make_dataclass('Second', [('value', int, field(metadata={'description': 'second'}))])
+
+    assert format_as_xml({'a.b': A(1), 'a': {'b': B(2)}}, include_field_info=True) == snapshot("""\
+<a.b>
+  <value description="first">1</value>
+</a.b>
+<a>
+  <b>
+    <value description="second">2</value>
+  </b>
+</a>\
+""")
+
+
+def test_field_info_of_str_enum_keys():
+    A = make_dataclass('Record', [('value', int, field(metadata={'description': 'first'}))])
+
+    assert format_as_xml({ExampleStrEnum.FOO: A(1)}, include_field_info=True) == snapshot("""\
+<foo>
+  <value description="first">1</value>
+</foo>\
+""")
+
+
+def test_element_names_of_keys_containing_dots():
+    A = make_dataclass('First', [('value', int)])
+    B = make_dataclass('Second', [('value', int)])
+    Items = make_dataclass('Items', [('items', list[object])])
+
+    assert format_as_xml({'a.b': Items([A(1)]), 'a': {'b': Items([B(2)])}}) == snapshot("""\
+<a.b>
+  <items>
+    <First>
+      <value>1</value>
+    </First>
+  </items>
+</a.b>
+<a>
+  <b>
+    <items>
+      <Second>
+        <value>2</value>
+      </Second>
+    </items>
+  </b>
+</a>\
+""")
+
+
+def test_field_info_of_classes_created_while_rendering():
+    # Each class made during rendering gets its own descriptions, though the classes share a name
+    class Model(BaseModel):
+        text: str
+
+        @computed_field
+        @property
+        def record(self) -> object:
+            return make_dataclass('Record', [('value', int, field(metadata={'description': self.text}))])(1)
+
+    assert format_as_xml([Model(text='first'), Model(text='second')], include_field_info='once') == snapshot("""\
+<Model>
+  <text>first</text>
+  <record>
+    <value description="first">1</value>
+  </record>
+</Model>
+<Model>
+  <text>second</text>
+  <record>
+    <value description="second">1</value>
+  </record>
+</Model>\
 """)
