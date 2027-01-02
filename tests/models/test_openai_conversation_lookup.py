@@ -1840,7 +1840,18 @@ async def test_openai_responses_resend_without_image_calls_keeps_the_previous_re
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-@pytest.mark.parametrize('case', ['id-not-sent', 'other-404', 'flag-off', 'input-in-extra-body', 'conversation'])
+@pytest.mark.parametrize(
+    'case',
+    [
+        'id-not-sent',
+        'other-404',
+        'flag-off',
+        'input-in-extra-body',
+        'conversation-in-extra-body',
+        'previous-response-id-in-extra-body',
+        'conversation',
+    ],
+)
 async def test_openai_responses_does_not_resend_without_image_calls(allow_model_requests: None, case: str):
     """Not a VCR test: a scripted refusal stands in for OpenAI deleting a response."""
     refusals = {
@@ -1854,6 +1865,10 @@ async def test_openai_responses_does_not_resend_without_image_calls(allow_model_
     settings = OpenAIResponsesModelSettings()
     if case == 'input-in-extra-body':
         settings['extra_body'] = {'input': 'Second turn'}
+    elif case == 'conversation-in-extra-body':
+        settings['extra_body'] = {'conversation': 'conv_1'}
+    elif case == 'previous-response-id-in-extra-body':
+        settings['extra_body'] = {'previous_response_id': 'resp_mine'}
     elif case == 'conversation':
         settings['openai_conversation_id'] = 'conv_1'
     profile = (

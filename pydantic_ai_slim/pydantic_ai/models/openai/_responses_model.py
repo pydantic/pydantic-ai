@@ -2215,14 +2215,12 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         It looks those up by ID even when the item is sent inline, so the call goes with the response that made it,
         see https://github.com/pydantic/pydantic-ai/pull/9388.
         """
-        # An `input` in `extra_body` replaces the request's, so a resend would send the same items.
-        extra_body = given_settings.get('extra_body')
         body = error.body
         if (
             error.status_code != 404
             or not self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
             or isinstance(create_params.get('conversation'), str)
-            or (_utils.is_body_mapping(extra_body) and 'input' in extra_body)
+            or _extra_body_rules_out_resend(given_settings)
             or not _is_str_dict(body)
         ):
             return False
@@ -4746,13 +4744,10 @@ def binary_content_to_response_content(
 
 
 def _extra_body_rules_out_resend(given_settings: OpenAIResponsesModelSettings) -> bool:
-    """Whether `extra_body` sets a field that a resend can't work with, so the refusal is raised instead.
+    """Whether `extra_body` sets a field that rules out sending the request again, so the first error is raised.
 
-    A `previous_response_id` there replaces the chain's, so a resend would name it all the same. An `input` there
-    replaces the request's, so a resend that changes the previous response would lose the history. A `conversation`
-    there can't be combined with a `previous_response_id`
-    (https://developers.openai.com/api/reference/resources/responses/methods/create), so the request is refused, and a
-    resend without the ID would write into the conversation.
+    A `previous_response_id` or `input` there replaces the request's. A `conversation` there is one the user picked,
+    which a resend with a changed history shouldn't write into.
     """
     extra_body = given_settings.get('extra_body')
     return _utils.is_body_mapping(extra_body) and bool(
