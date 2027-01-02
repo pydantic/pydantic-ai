@@ -1,0 +1,743 @@
+version: 1
+interactions:
+- request:
+    method: DELETE
+    uri: >-
+      https://api.openai.com/v1/conversations/conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "739"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842
+        object: conversation.deleted
+        deleted: true
+  recorded_at: 2027-01-02T04:26:58.322914+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/conversations/conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842/items?limit=100&order=desc
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "519"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        object: list
+        data:
+        - id: fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"gamma\"}"
+          call_id: call_NOr3HAfhdxMTRpDemB9YD9Lh
+          name: lookup
+        - id: fc_02f966f572c7b842006b387c8de2bc8196b41530bb3d41d852
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"beta\"}"
+          call_id: call_MxVel5kBWwpr8SLk9m1M97Y3
+          name: lookup
+        - id: fc_02f966f572c7b842006b387c8de2ac8196937974abc73eab42
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"alpha\"}"
+          call_id: call_jdkPzkH6to8BUGUVyymNZwve
+          name: lookup
+        - id: msg_02f966f572c7b842006b387c8d20688196926ffa47f11b27f3
+          type: message
+          status: completed
+          content:
+          - type: input_text
+            text: Look them up.
+          role: user
+        first_id: fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a
+        has_more: false
+        last_id: msg_02f966f572c7b842006b387c8d20688196926ffa47f11b27f3
+  recorded_at: 2027-01-02T04:26:55.096241+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/conversations/conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842/items?limit=100&order=desc
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "308"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        object: list
+        data:
+        - id: fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"gamma\"}"
+          call_id: call_NOr3HAfhdxMTRpDemB9YD9Lh
+          name: lookup
+        - id: fc_02f966f572c7b842006b387c8de2bc8196b41530bb3d41d852
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"beta\"}"
+          call_id: call_MxVel5kBWwpr8SLk9m1M97Y3
+          name: lookup
+        - id: fc_02f966f572c7b842006b387c8de2ac8196937974abc73eab42
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"alpha\"}"
+          call_id: call_jdkPzkH6to8BUGUVyymNZwve
+          name: lookup
+        - id: msg_02f966f572c7b842006b387c8d20688196926ffa47f11b27f3
+          type: message
+          status: completed
+          content:
+          - type: input_text
+            text: Look them up.
+          role: user
+        first_id: fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a
+        has_more: false
+        last_id: msg_02f966f572c7b842006b387c8d20688196926ffa47f11b27f3
+  recorded_at: 2027-01-02T04:26:55.994487+00:00
+- request:
+    method: GET
+    uri: >-
+      https://api.openai.com/v1/responses/resp_02f966f572c7b842006b387c8d062c81969f3cc569a2ee20c5
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      host:
+      - api.openai.com
+    body:
+      type: none
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "54"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_02f966f572c7b842006b387c8d062c81969f3cc569a2ee20c5
+        object: response
+        created_at: 1798864013
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1798864013
+        conversation:
+          id: conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: >-
+          Look up alpha, beta and gamma with three `lookup` calls in parallel, before you
+          answer.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: fc_02f966f572c7b842006b387c8de2ac8196937974abc73eab42
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"alpha\"}"
+          call_id: call_jdkPzkH6to8BUGUVyymNZwve
+          name: lookup
+        - id: fc_02f966f572c7b842006b387c8de2bc8196b41530bb3d41d852
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"beta\"}"
+          call_id: call_MxVel5kBWwpr8SLk9m1M97Y3
+          name: lookup
+        - id: fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a
+          type: function_call
+          status: completed
+          arguments: "{\"name\":\"gamma\"}"
+          call_id: call_NOr3HAfhdxMTRpDemB9YD9Lh
+          name: lookup
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_key: null
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: none
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: auto
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: lookup
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              name:
+                type: string
+            required:
+            - name
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 62
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 59
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 121
+        user: null
+        metadata: {}
+  recorded_at: 2027-01-02T04:26:56.224613+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/conversations
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "2"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content: {}
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "432"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842
+        object: conversation
+        created_at: 1798864012
+        metadata: {}
+  recorded_at: 2027-01-02T04:26:52.739366+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "578"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: true
+        conversation: conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842
+        include:
+        - reasoning.encrypted_content
+        input:
+        - role: user
+          content: Look them up.
+        instructions: >-
+          Look up alpha, beta and gamma with three `lookup` calls in parallel, before you
+          answer.
+        reasoning:
+          effort: none
+          context: all_turns
+        tool_choice: auto
+        tools:
+        - name: lookup
+          parameters:
+            additionalProperties: false
+            properties:
+              name:
+                type: string
+            required:
+            - name
+            type: object
+          type: function
+          description: null
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - text/event-stream; charset=utf-8
+      openai-processing-ms:
+      - "400"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: text
+      content: |+
+        event: response.created
+        data: {"type":"response.created","response":{"id":"resp_02f966f572c7b842006b387c8d062c81969f3cc569a2ee20c5","object":"response","created_at":1798864013,"status":"in_progress","access_programs":null,"background":false,"completed_at":null,"conversation":{"id":"conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842"},"error":null,"frequency_penalty":0.0,"image":{"context_compression":"disabled"},"incomplete_details":null,"input_transformations":[],"instructions":"Look up alpha, beta and gamma with three `lookup` calls in parallel, before you answer.","max_output_tokens":null,"max_tool_calls":null,"model":"gpt-6-luna","moderation":null,"output":[],"parallel_tool_calls":true,"presence_penalty":0.0,"previous_response_id":null,"prompt_cache_key":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"none","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"auto","store":true,"temperature":1.0,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"type":"function","description":null,"name":"lookup","output_schema":null,"parameters":{"additionalProperties":false,"properties":{"name":{"type":"string"}},"required":["name"],"type":"object"},"strict":true}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":null,"user":null,"metadata":{}},"sequence_number":0}
+
+        event: response.in_progress
+        data: {"type":"response.in_progress","response":{"id":"resp_02f966f572c7b842006b387c8d062c81969f3cc569a2ee20c5","object":"response","created_at":1798864013,"status":"in_progress","access_programs":null,"background":false,"completed_at":null,"conversation":{"id":"conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842"},"error":null,"frequency_penalty":0.0,"image":{"context_compression":"disabled"},"incomplete_details":null,"input_transformations":[],"instructions":"Look up alpha, beta and gamma with three `lookup` calls in parallel, before you answer.","max_output_tokens":null,"max_tool_calls":null,"model":"gpt-6-luna","moderation":null,"output":[],"parallel_tool_calls":true,"presence_penalty":0.0,"previous_response_id":null,"prompt_cache_key":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"none","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"auto","store":true,"temperature":1.0,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"type":"function","description":null,"name":"lookup","output_schema":null,"parameters":{"additionalProperties":false,"properties":{"name":{"type":"string"}},"required":["name"],"type":"object"},"strict":true}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":null,"user":null,"metadata":{}},"sequence_number":1}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","item":{"id":"fc_02f966f572c7b842006b387c8de2ac8196937974abc73eab42","type":"function_call","status":"in_progress","arguments":"","call_id":"call_jdkPzkH6to8BUGUVyymNZwve","name":"lookup"},"output_index":0,"sequence_number":2}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","delta":"{\"name\":\"alpha\"}","item_id":"fc_02f966f572c7b842006b387c8de2ac8196937974abc73eab42","obfuscation":"","output_index":0,"sequence_number":3}
+
+        event: response.function_call_arguments.done
+        data: {"type":"response.function_call_arguments.done","arguments":"{\"name\":\"alpha\"}","item_id":"fc_02f966f572c7b842006b387c8de2ac8196937974abc73eab42","output_index":0,"sequence_number":4}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","item":{"id":"fc_02f966f572c7b842006b387c8de2ac8196937974abc73eab42","type":"function_call","status":"completed","arguments":"{\"name\":\"alpha\"}","call_id":"call_jdkPzkH6to8BUGUVyymNZwve","name":"lookup"},"output_index":0,"sequence_number":5}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","item":{"id":"fc_02f966f572c7b842006b387c8de2bc8196b41530bb3d41d852","type":"function_call","status":"in_progress","arguments":"","call_id":"call_MxVel5kBWwpr8SLk9m1M97Y3","name":"lookup"},"output_index":1,"sequence_number":6}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","delta":"{\"name\":\"beta\"}","item_id":"fc_02f966f572c7b842006b387c8de2bc8196b41530bb3d41d852","obfuscation":"s","output_index":1,"sequence_number":7}
+
+        event: response.function_call_arguments.done
+        data: {"type":"response.function_call_arguments.done","arguments":"{\"name\":\"beta\"}","item_id":"fc_02f966f572c7b842006b387c8de2bc8196b41530bb3d41d852","output_index":1,"sequence_number":8}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","item":{"id":"fc_02f966f572c7b842006b387c8de2bc8196b41530bb3d41d852","type":"function_call","status":"completed","arguments":"{\"name\":\"beta\"}","call_id":"call_MxVel5kBWwpr8SLk9m1M97Y3","name":"lookup"},"output_index":1,"sequence_number":9}
+
+        event: response.output_item.added
+        data: {"type":"response.output_item.added","item":{"id":"fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a","type":"function_call","status":"in_progress","arguments":"","call_id":"call_NOr3HAfhdxMTRpDemB9YD9Lh","name":"lookup"},"output_index":2,"sequence_number":10}
+
+        event: response.function_call_arguments.delta
+        data: {"type":"response.function_call_arguments.delta","delta":"{\"name\":\"gamma\"}","item_id":"fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a","obfuscation":"","output_index":2,"sequence_number":11}
+
+        event: response.function_call_arguments.done
+        data: {"type":"response.function_call_arguments.done","arguments":"{\"name\":\"gamma\"}","item_id":"fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a","output_index":2,"sequence_number":12}
+
+        event: response.output_item.done
+        data: {"type":"response.output_item.done","item":{"id":"fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a","type":"function_call","status":"completed","arguments":"{\"name\":\"gamma\"}","call_id":"call_NOr3HAfhdxMTRpDemB9YD9Lh","name":"lookup"},"output_index":2,"sequence_number":13}
+
+        event: response.completed
+        data: {"type":"response.completed","response":{"id":"resp_02f966f572c7b842006b387c8d062c81969f3cc569a2ee20c5","object":"response","created_at":1798864013,"status":"completed","access_programs":null,"background":false,"completed_at":1798864013,"conversation":{"id":"conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842"},"error":null,"frequency_penalty":0.0,"image":{"context_compression":"disabled"},"incomplete_details":null,"input_transformations":[],"instructions":"Look up alpha, beta and gamma with three `lookup` calls in parallel, before you answer.","max_output_tokens":null,"max_tool_calls":null,"model":"gpt-6-luna","moderation":null,"output":[{"id":"fc_02f966f572c7b842006b387c8de2ac8196937974abc73eab42","type":"function_call","status":"completed","arguments":"{\"name\":\"alpha\"}","call_id":"call_jdkPzkH6to8BUGUVyymNZwve","name":"lookup"},{"id":"fc_02f966f572c7b842006b387c8de2bc8196b41530bb3d41d852","type":"function_call","status":"completed","arguments":"{\"name\":\"beta\"}","call_id":"call_MxVel5kBWwpr8SLk9m1M97Y3","name":"lookup"},{"id":"fc_02f966f572c7b842006b387c8de2c481969ca807cc3a15ad9a","type":"function_call","status":"completed","arguments":"{\"name\":\"gamma\"}","call_id":"call_NOr3HAfhdxMTRpDemB9YD9Lh","name":"lookup"}],"parallel_tool_calls":true,"presence_penalty":0.0,"previous_response_id":null,"prompt_cache_key":null,"prompt_cache_retention":"24h","reasoning":{"context":"all_turns","effort":"none","mode":"standard","summary":null},"safety_identifier":null,"service_tier":"default","store":true,"temperature":1.0,"text":{"format":{"type":"text"},"verbosity":"medium"},"tool_choice":"auto","tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"image_tokens":0,"text_tokens":0},"output_tokens":0,"output_tokens_details":{"image_tokens":0,"text_tokens":0},"total_tokens":0},"web_search":{"num_requests":0}},"tools":[{"type":"function","description":null,"name":"lookup","output_schema":null,"parameters":{"additionalProperties":false,"properties":{"name":{"type":"string"}},"required":["name"],"type":"object"},"strict":true}],"top_logprobs":0,"top_p":0.98,"truncation":"disabled","usage":{"input_tokens":62,"input_tokens_details":{"cache_write_tokens":0,"cache_write_tokens_details":{"ttl_12h_tokens":0,"ttl_30m_tokens":0},"cached_tokens":0},"output_tokens":59,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":121},"user":null,"metadata":{}},"sequence_number":14}
+
+  recorded_at: 2027-01-02T04:26:54.332262+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "838"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        conversation: conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842
+        include:
+        - reasoning.encrypted_content
+        input:
+        - type: function_call_output
+          call_id: call_jdkPzkH6to8BUGUVyymNZwve
+          output: The tool call was interrupted before a result was produced.
+        - role: user
+          content: "Reply exactly: done"
+        instructions: >-
+          Look up alpha, beta and gamma with three `lookup` calls in parallel, before you
+          answer.
+        prompt_cache_options:
+          comparison_response_id: resp_02f966f572c7b842006b387c8d062c81969f3cc569a2ee20c5
+        reasoning:
+          effort: none
+          context: all_turns
+        tool_choice: none
+        tools:
+        - name: lookup
+          parameters:
+            additionalProperties: false
+            properties:
+              name:
+                type: string
+            required:
+            - name
+            type: object
+          type: function
+          description: null
+          strict: true
+  response:
+    status: 400
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "228"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        error:
+          message: No tool output found for function call call_MxVel5kBWwpr8SLk9m1M97Y3.
+          type: invalid_request_error
+          param: input
+          code: validation_error
+  recorded_at: 2027-01-02T04:26:55.517138+00:00
+- request:
+    method: POST
+    uri: https://api.openai.com/v1/responses
+    headers:
+      accept:
+      - application/json
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "1128"
+      content-type:
+      - application/json
+      host:
+      - api.openai.com
+    body:
+      type: json
+      content:
+        model: gpt-6-luna
+        stream: false
+        conversation: conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842
+        include:
+        - reasoning.encrypted_content
+        input:
+        - type: function_call_output
+          call_id: call_jdkPzkH6to8BUGUVyymNZwve
+          output: The tool call was interrupted before a result was produced.
+        - type: function_call_output
+          call_id: call_MxVel5kBWwpr8SLk9m1M97Y3
+          output: The tool call was interrupted before a result was produced.
+        - type: function_call_output
+          call_id: call_NOr3HAfhdxMTRpDemB9YD9Lh
+          output: The tool call was interrupted before a result was produced.
+        - role: user
+          content: "Reply exactly: done"
+        instructions: >-
+          Look up alpha, beta and gamma with three `lookup` calls in parallel, before you
+          answer.
+        prompt_cache_options:
+          comparison_response_id: resp_02f966f572c7b842006b387c8d062c81969f3cc569a2ee20c5
+        reasoning:
+          effort: none
+          context: all_turns
+        tool_choice: none
+        tools:
+        - name: lookup
+          parameters:
+            additionalProperties: false
+            properties:
+              name:
+                type: string
+            required:
+            - name
+            type: object
+          type: function
+          description: null
+          strict: true
+  response:
+    status: 200
+    headers:
+      access-control-expose-headers:
+      - X-Request-ID, Server-Timing-Total, X-OpenAI-Inference-Capacity-Reason
+      - CF-Ray
+      - CF-Ray
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - application/json
+      openai-processing-ms:
+      - "972"
+      openai-version:
+      - 2020-10-01
+      strict-transport-security:
+      - max-age=31536000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: json
+      content:
+        id: resp_02f966f572c7b842006b387c905f4c8196838195ac01da3c4e
+        object: response
+        created_at: 1798864016
+        status: completed
+        access_programs: null
+        background: false
+        billing:
+          payer: developer
+        completed_at: 1798864017
+        conversation:
+          id: conv_6b387c8c9b408196824c552746fb2bd802f966f572c7b842
+        error: null
+        frequency_penalty: 0.0
+        image:
+          context_compression: disabled
+        incomplete_details: null
+        input_transformations: []
+        instructions: >-
+          Look up alpha, beta and gamma with three `lookup` calls in parallel, before you
+          answer.
+        max_output_tokens: null
+        max_tool_calls: null
+        model: gpt-6-luna
+        moderation: null
+        output:
+        - id: msg_02f966f572c7b842006b387c90e13081968a431608fb54c696
+          type: message
+          status: completed
+          content:
+          - type: output_text
+            annotations: []
+            logprobs: []
+            text: done
+          phase: final_answer
+          role: assistant
+        parallel_tool_calls: true
+        presence_penalty: 0.0
+        previous_response_id: null
+        prompt_cache_diagnostics:
+          type: cache_hit
+        prompt_cache_key: null
+        prompt_cache_options:
+          comparison_response_id: resp_02f966f572c7b842006b387c8d062c81969f3cc569a2ee20c5
+          mode: implicit
+          ttl: 30m
+        prompt_cache_retention: 24h
+        reasoning:
+          context: all_turns
+          effort: none
+          mode: standard
+          summary: null
+        safety_identifier: null
+        service_tier: default
+        store: true
+        temperature: 1.0
+        text:
+          format:
+            type: text
+          verbosity: medium
+        tool_choice: none
+        tool_usage:
+          image_gen:
+            input_tokens: 0
+            input_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            output_tokens: 0
+            output_tokens_details:
+              image_tokens: 0
+              text_tokens: 0
+            total_tokens: 0
+          web_search:
+            num_requests: 0
+        tools:
+        - type: function
+          description: null
+          name: lookup
+          output_schema: null
+          parameters:
+            additionalProperties: false
+            properties:
+              name:
+                type: string
+            required:
+            - name
+            type: object
+          strict: true
+        top_logprobs: 0
+        top_p: 0.98
+        truncation: disabled
+        usage:
+          input_tokens: 188
+          input_tokens_details:
+            cache_write_tokens: 0
+            cache_write_tokens_details:
+              ttl_12h_tokens: 0
+              ttl_30m_tokens: 0
+            cached_tokens: 0
+          output_tokens: 5
+          output_tokens_details:
+            reasoning_tokens: 0
+          total_tokens: 193
+        user: null
+        metadata: {}
+  recorded_at: 2027-01-02T04:26:57.385461+00:00

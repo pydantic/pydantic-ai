@@ -525,6 +525,8 @@ The check can't tell when the response has no output items to look up, or when t
 - A response whose stream dropped or was cancelled is sent again.
 - A response whose stream ended before OpenAI reported that it finished is taken as held, and only the input after it is sent.
 
+OpenAI can also complete a cut-off response with more function calls than Pydantic AI received, and then refuse the conversation's requests until each call has an output. When a request is refused with a 400 after a response whose stream was cancelled or raised an error, Pydantic AI lists the conversation's newest 100 items, retrieves that response, adds an output reporting an interruption for each of its calls that is still waiting, and sends the request once more. It uses the retrieved response only if that belongs to the same conversation. If there's none to add, or the lookup, the retrieval or the second request fails, the original refusal is raised. Once OpenAI accepts the second request, its errors are handled like any other request's. A request whose `extra_body` sets `conversation` or `input` isn't sent again. This follows the [`openai_responses_rejects_cut_off_previous_response`][pydantic_ai.profiles.openai.OpenAIModelProfile.openai_responses_rejects_cut_off_previous_response] profile setting, and doesn't apply to [WebSocket](#responses-websockets) or background responses. A [`FallbackModel`](overview.md#fallback-model) sees the outcome of the second request rather than the first refusal.
+
 When message-level [`conversation_id`][pydantic_ai.messages.ModelResponse.conversation_id] values are available, `auto` only reuses an OpenAI conversation from the current Pydantic AI conversation; pass a concrete OpenAI conversation ID to reuse one explicitly:
 
 ```python
