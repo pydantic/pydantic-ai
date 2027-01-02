@@ -754,16 +754,21 @@ class OpenAIModelProfile(ModelProfile, total=False):
     `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False)`."""
 
     openai_responses_rejects_cut_off_previous_response: bool
-    """Whether the Responses API can refuse a request that continues from a response whose stream was cut off.
+    """Whether the Responses API can refuse the response a request continues from, so the request is sent again.
     Default: `False`.
 
     When enabled, `OpenAIResponsesModel` sends a request refused with a 400 once more, without continuing from any
     cut-off response, if `openai_previous_response_id='auto'` continued from one. This doesn't apply to background
     responses or over a WebSocket. `OpenAIProvider` enables it. The Codex, ChatGPT and Gateway Doubleword profiles, and
     Muse models reached through `OpenAIProvider`, turn it off, and `OpenAIResponsesModel` turns it off for an Azure
-    OpenAI client. `openai_model_profile` leaves it off. The refusal was reproduced on the OpenAI API only.
+    OpenAI client. `openai_model_profile` leaves it off. The cut-off refusal was reproduced on the OpenAI API only.
     `OpenAIProvider(base_url=...)` keeps the flag, as a proxy to OpenAI should; to raise the refusal instead, pass
-    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)`."""
+    `profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)`.
+
+    The flag also covers a response the API no longer has: when an `'auto'` request is answered with
+    `previous_response_not_found`, over HTTP or a WebSocket, it is sent once more with the whole history, no
+    `previous_response_id` and no image generation calls. Over HTTP, a cut-off response is handled as above instead,
+    so the error is raised if the earlier response is gone too."""
 
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.
