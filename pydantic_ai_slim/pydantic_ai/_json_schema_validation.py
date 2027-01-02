@@ -6,8 +6,10 @@ model output can't stall the event loop.
 
 from __future__ import annotations
 
+import itertools
 import math
-from collections.abc import Callable, Iterable, Iterator
+import struct
+from collections.abc import Callable, Hashable, Iterable, Iterator
 from contextvars import ContextVar
 from typing import Any, cast
 
@@ -44,13 +46,20 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
     matchers = _compile_schema_patterns(json_schema)
     # `pattern` checks use pydantic-core's linear-time regex engine rather than Python's backtracking `re`, so
     # crafted model output can't stall the event loop on a pattern like `^(a+)+$`.
+    overrides: dict[str, Callable[..., Iterator[Any]]] = {
+        # `jsonschema` compares every pair of items when it can't sort them, as for objects, which is quadratic.
+        'uniqueItems': _unique_items,
+        # `jsonschema` collects every error in each branch, so only the first ones per branch are kept.
+        'anyOf': _any_of,
+        'oneOf': _one_of,
+        'pattern': _pattern_keyword(matchers),
+        'patternProperties': _pattern_properties_keyword(matchers),
+        'additionalProperties': _additional_properties_keyword(matchers),
+    }
+    # Only keywords the dialect has are replaced, so a Draft 3 schema doesn't start enforcing `anyOf` and `oneOf`.
     validator_class: Any = cast(Any, extend)(
         base_validator,
-        {
-            'pattern': _pattern_keyword(matchers),
-            'patternProperties': _pattern_properties_keyword(matchers),
-            'additionalProperties': _additional_properties_keyword(matchers),
-        },
+        {keyword: check for keyword, check in overrides.items() if keyword in base_validator.VALIDATORS},
     )
     # An empty registry resolves references inside the schema and never fetches a remote one.
     # A `$schema` would make `jsonschema` switch back to its stock validator, which checks patterns with Python's `re`,
@@ -80,9 +89,17 @@ def json_schema_validator(json_schema: JsonSchemaValue) -> Callable[[dict[str, A
 
 
 def _schema_problems(validator: Any, value: dict[str, Any], unresolvable: type[Exception]) -> list[str]:
-    """What's wrong with `value` according to `validator`, one line per problem."""
+    """What's wrong with `value` according to `validator`, one line per problem.
+
+    It lists at most `_MAX_PROBLEMS`, so output with many errors is still checked quickly.
+    """
     try:
-        return [_error_message(error) for error in sorted(validator.iter_errors(value), key=_error_path)]
+        found: Iterator[Any] = validator.iter_errors(value)
+        errors = list(itertools.islice(found, _MAX_PROBLEMS + 1))
+        problems = [_error_message(error) for error in sorted(errors[:_MAX_PROBLEMS], key=_error_path)]
+        if len(errors) > _MAX_PROBLEMS:
+            problems.append(f'(only the first {_MAX_PROBLEMS} problems are listed)')
+        return problems
     except unresolvable as e:
         raise exceptions.UserError(
             f'`StructuredDict(validate=True)` can only resolve references inside the schema, not {getattr(e, "ref", e)!r}.'
@@ -110,6 +127,9 @@ def _error_message(error: Any) -> str:
         message += f' (closest: {_error_message(closest)})'
     return message
 
+
+_MAX_PROBLEMS = 20
+"""How many schema errors a retry message lists, and how many `anyOf`/`oneOf` keep from each branch."""
 
 VALIDATING_PARTIAL_OUTPUT: ContextVar[bool] = ContextVar('pydantic_ai.output.validating_partial', default=False)
 """Whether output is being validated as a partial, streamed result, which `StructuredDict(validate=True)` skips."""
@@ -244,6 +264,91 @@ def _additional_keys(instance: dict[str, Any], schema: dict[str, Any], matchers:
     properties = schema.get('properties', {})
     patterns = [matchers[pattern] for pattern in schema.get('patternProperties', {})]
     return [key for key in instance if key not in properties and not any(match(key) for match in patterns)]
+
+
+def _any_of(validator: Any, any_of: list[Any], instance: Any, schema: Any) -> Iterator[Any]:
+    """`anyOf`, keeping only the first errors under each branch as context."""
+    from jsonschema.exceptions import ValidationError
+
+    valid_index, errors = _first_valid_branch(validator, any_of, instance)
+    if valid_index is None:
+        yield ValidationError(f'{instance!r} is not valid under any of the given schemas', context=errors)
+
+
+def _one_of(validator: Any, one_of: list[Any], instance: Any, schema: Any) -> Iterator[Any]:
+    """`oneOf`, keeping only the first errors under each branch as context."""
+    from jsonschema.exceptions import ValidationError
+
+    valid_index, errors = _first_valid_branch(validator, one_of, instance)
+    if valid_index is None:
+        yield ValidationError(f'{instance!r} is not valid under any of the given schemas', context=errors)
+        return
+    more_valid = [each for each in one_of[valid_index + 1 :] if validator.evolve(schema=each).is_valid(instance)]
+    if more_valid:
+        reprs = ', '.join(repr(each) for each in [*more_valid, one_of[valid_index]])
+        yield ValidationError(f'{instance!r} is valid under each of {reprs}')
+
+
+def _first_valid_branch(validator: Any, branches: list[Any], instance: Any) -> tuple[int | None, list[Any]]:
+    """The index of the first branch `instance` is valid under, if any, and the errors under the branches before it.
+
+    It keeps at most `_MAX_PROBLEMS + 1` errors per branch, which is enough for a useful `(closest: ...)` hint;
+    later, possibly closer, errors are dropped, as `_schema_problems` drops later top-level ones.
+    """
+    errors: list[Any] = []
+    for index, branch in enumerate(branches):
+        found: Iterator[Any] = validator.descend(instance, branch, schema_path=index)
+        branch_errors = list(itertools.islice(found, _MAX_PROBLEMS + 1))
+        if not branch_errors:
+            return index, errors
+        errors.extend(branch_errors)
+    return None, errors
+
+
+def _unique_items(validator: Any, unique_items: Any, instance: Any, schema: Any) -> Iterator[Any]:
+    """`uniqueItems`, comparing a hashable form of each item rather than every pair of items."""
+    from jsonschema.exceptions import ValidationError
+
+    if not unique_items or not validator.is_type(instance, 'array'):
+        return
+    seen: set[Hashable] = set()
+    for item in cast(list[Any], instance):
+        key = _unique_key(item)
+        if key in seen:
+            yield ValidationError(f'{instance!r} has non-unique elements')
+            return
+        seen.add(key)
+
+
+def _unique_key(value: Any) -> Hashable:
+    """A hashable form of a JSON value that's equal for values JSON Schema considers equal.
+
+    As in `jsonschema`, `1` and `1.0` are equal, `true` and `1` are not, and object key order doesn't matter.
+    Numbers are keyed by their bytes, whose hash is randomized, because Python hashes integers deterministically and
+    chosen distinct integers would all collide. A number is keyed as a float when a float equals it, so `1` and `1.0`
+    match, and as an integer otherwise: the two are tagged apart so their bytes can't coincide.
+    """
+    if isinstance(value, bool):
+        return ('boolean', value)
+    if isinstance(value, int) and _as_float(value) == value:
+        value = float(value)
+    if isinstance(value, float):
+        return ('number', struct.pack('<d', value + 0.0))  # `+ 0.0` turns `-0.0` into `0.0`, which it equals.
+    if isinstance(value, int):
+        return ('integer', value.to_bytes(value.bit_length() // 8 + 1, 'little', signed=True))
+    if isinstance(value, dict):
+        return ('object', frozenset((key, _unique_key(item)) for key, item in cast(dict[Any, Any], value).items()))
+    if isinstance(value, list):
+        return ('array', tuple(_unique_key(item) for item in cast(list[Any], value)))
+    return value
+
+
+def _as_float(value: int) -> float | None:
+    """`value` as the nearest float, or `None` if it's beyond the float range."""
+    try:
+        return float(value)
+    except OverflowError:
+        return None
 
 
 def _non_finite_numbers(value: Any, path: str = '') -> list[tuple[str, float]]:
