@@ -66,7 +66,19 @@ _OPEN_PAGE_LIMIT = 10
 _CLOSED_SEARCH_LIMIT = 30
 # A maintainer decided these closes; the canary neither refiles them nor reports their passes.
 _SETTLED_CLOSES = frozenset({'not_planned', 'duplicate'})
-_LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})')
+_LEG = re.compile(r'latest-versions-canary-(3\.\d{1,2})-([a-z0-9-]+)')
+LEG_SUITES = frozenset(
+    {
+        'all-extras-1',
+        'all-extras-2',
+        'all-extras-3',
+        'all-extras-4',
+        'durable-exec',
+        'harness-temporal',
+    }
+)
+# Every `(python, suite)` the canary's matrix runs. A test keeps it in step with the workflow.
+EXPECTED_LEGS = frozenset((python, suite) for python in ('3.11', '3.15') for suite in LEG_SUITES)
 # pytest's traceback location lines: `path:line: ` closing a long entry's source, `path:line: in function`
 # opening a short one, and `path:line: ExceptionName` closing the last entry of each chained traceback.
 _LOCATION = re.compile(r'^(\S+\.py):\d+: (.*)$', re.MULTILINE)
@@ -90,13 +102,28 @@ Status = Literal['failing', 'passing']
 class LegOutcome(BaseModel):
     """The `steps.<id>.outcome` of each stage one canary leg ran."""
 
-    resolve: StepOutcome
     install: StepOutcome
     test: StepOutcome
     # `strategy.job-total`: how many legs the run had, so a missing one is noticed.
     legs: int
     # pytest's exit status, when the test step ran: 1 means tests failed and the session finished.
     pytest_exit: int | None = None
+    # The run attempt that resolved the lock this leg installed.
+    resolve_attempt: int | None = None
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """What the workflow says about the job that resolves the dependencies every leg installs.
+
+    An empty string or `None` means the workflow did not say.
+    """
+
+    # The job's result, and the outcome of its resolve step.
+    result: str = 'success'
+    step: str = 'success'
+    # The run attempt that last ran the job.
+    attempt: int | None = 1
 
 
 class Marker(BaseModel):
@@ -146,6 +173,8 @@ class Failure:
     # First lines of failures tied to no test, such as the node a crashed worker was running, and why a report
     # was read only in part. Untrusted too.
     details: list[str] = field(default_factory=list[str])
+    # Legs that showed the failure without naming a test, such as `3.15-harness-temporal`.
+    legs: set[str] = field(default_factory=set[str])
     # What the legs showed when none reported a failure, though the canary job did not succeed.
     note: str = ''
 
@@ -158,7 +187,8 @@ class Observation:
     failures: dict[str, Failure]
     # Every leg finished its test session, so a signature missing from `failures` passed.
     complete: bool
-    # The Python version of each leg that uploaded a report, and how many legs those reports say the run had.
+    # Each leg that uploaded a report (its suffix after `latest-versions-canary-`), and how many legs those reports say
+    # the run had.
     reported: list[str] = field(default_factory=list[str])
     expected: int = 0
 
@@ -209,18 +239,67 @@ class Tracked:
         return [*markers, (self.body, self.issue.created_at)]
 
 
-def collect(reports: Path, root: Path) -> Observation:
+def match_leg(name: str) -> tuple[str, str] | None:
+    """Return `(python, suite)` if `name` is a recognized canary leg directory."""
+    if not (match := _LEG.fullmatch(name)):
+        return None
+    python, suite = match.group(1), match.group(2)
+    if suite not in LEG_SUITES:
+        return None
+    return python, suite
+
+
+def _outcome(leg: Path) -> LegOutcome | None:
+    try:
+        return LegOutcome.model_validate_json(_read(leg / 'outcome.json'))
+    except (OSError, ValidationError):
+        return None
+
+
+def _resolve_failure(resolution: Resolution) -> tuple[str, Failure] | None:
+    """The signature of a resolve job that did not succeed. Its step's outcome says more than its result."""
+    result, step = resolution.result, resolution.step
+    if step == 'failure':
+        return 'dependency resolution fails', Failure()
+    if step == 'cancelled':
+        return 'resolve step times out or is cancelled', Failure()
+    if step == 'skipped':
+        note = 'the resolve job stopped before its resolve step'
+        return 'canary resolve job fails before its resolve step', Failure(note=note)
+    if result == 'failure' and step == 'success':
+        note = 'the resolve job failed after its resolve step succeeded'
+        return 'canary resolve job fails after resolving', Failure(note=note)
+    if result in ('failure', 'cancelled'):
+        signature = 'canary resolve job fails' if result == 'failure' else 'canary resolve job is cancelled'
+        return signature, Failure(note=f'the resolve job ended `{result}`')
+    return None
+
+
+def _legs(reports: Path, attempt: int | None) -> Iterator[tuple[str, str, Path, LegOutcome | None]]:
+    """Each leg's `(python, suite, directory, outcome)`, less those that name another attempt's lock.
+
+    A leg with no readable outcome names none, and is kept so that it is reported.
+    """
+    for leg in _children(reports):
+        if (parsed := match_leg(leg.name)) is None:
+            continue
+        outcome = _outcome(leg)
+        if attempt is None or outcome is None or outcome.resolve_attempt == attempt:
+            yield *parsed, leg, outcome
+
+
+def collect(reports: Path, root: Path, resolution: Resolution = Resolution()) -> Observation:
     """Reduce every leg's uploaded report to failure signatures."""
-    legs = [(match.group(1), leg) for leg in _children(reports) if (match := _LEG.fullmatch(leg.name))]
+    if (unresolved := _resolve_failure(resolution)) is not None:
+        signature, failure = unresolved
+        return Observation(failures={signature: failure}, complete=False, reported=[], expected=1)
     failures: dict[str, Failure] = {}
+    legs = list(_legs(reports, resolution.attempt))
     totals: set[int] = set()
     complete = bool(legs)
-    for python, leg in legs:
-        try:
-            outcome = LegOutcome.model_validate_json(_read(leg / 'outcome.json'))
-        except (OSError, ValidationError):
-            outcome = None
-        found = _leg_failures(leg, python, outcome, root)
+    for python, suite, leg, outcome in legs:
+        label = f'{python}-{suite}'
+        found = _leg_failures(leg, python, label, outcome, root)
         # A failed session counts only if it finished: an interrupted, internally failed or worker-starved
         # one writes JUnit for just the tests it reached, and the absent rest must not read as passes.
         # Failures not tied to a test, xdist's included, carry no test ID, as does the reason a report was
@@ -235,16 +314,22 @@ def collect(reports: Path, root: Path) -> Observation:
             failure.pythons.add(python)
             if test:
                 failure.tests.setdefault(test, message)
-            elif message and message not in failure.details:
+                continue
+            failure.legs.add(label)
+            if message and message not in failure.details:
                 failure.details.append(message)
     ranked = sorted(
         failures,
         key=lambda signature: (bool(failures[signature].tests), -len(failures[signature].tests), signature),
     )
+    # A run counts as complete only when its dependency resolution succeeded and every expected Python version and
+    # suite has reported. An empty result, step outcome or attempt counts as unknown.
+    resolved = resolution.result == resolution.step == 'success' and resolution.attempt is not None
+    expected_reported = frozenset((python, suite) for python, suite, _, _ in legs) == EXPECTED_LEGS
     return Observation(
         failures={signature: failures[signature] for signature in ranked},
-        complete=complete and totals == {len(legs)},
-        reported=[python for python, _ in legs],
+        complete=complete and totals == {len(legs)} and resolved and expected_reported,
+        reported=[leg.name.removeprefix('latest-versions-canary-') for _, _, leg, _ in legs],
         expected=max(totals, default=0),
     )
 
@@ -253,21 +338,20 @@ def _children(directory: Path) -> list[Path]:
     return sorted(directory.iterdir()) if directory.is_dir() else []
 
 
-def _leg_failures(leg: Path, python: str, outcome: LegOutcome | None, root: Path) -> list[tuple[str, str, str]]:
+def _leg_failures(
+    leg: Path, python: str, label: str, outcome: LegOutcome | None, root: Path
+) -> list[tuple[str, str, str]]:
     if outcome is None:
-        return [(f'canary job on Python {python} left no readable report', '', '')]
-    for stage, result in (('resolve', outcome.resolve), ('install', outcome.install), ('test', outcome.test)):
+        return [(f'canary job on Python {python} left no readable report', '', f'leg {label}')]
+    for stage, result in (('install', outcome.install), ('test', outcome.test)):
         if result == 'success':
             continue
         if result == 'skipped':
-            return [(f'canary job on Python {python} fails before its {stage} step', '', '')]
+            return [(f'canary job on Python {python} fails before its {stage} step', '', f'leg {label}')]
         if result == 'cancelled':
-            return [(f'{stage} step times out or is cancelled on Python {python}', '', '')]
-        if stage == 'resolve':
-            # One universal resolution serves every interpreter, so its failure has no version.
-            return [('dependency resolution fails', '', '')]
+            return [(f'{stage} step times out or is cancelled on Python {python}', '', f'leg {label}')]
         if stage == 'install':
-            return [(f'install fails on Python {python}', '', '')]
+            return [(f'install fails on Python {python}', '', f'leg {label}')]
         tests: list[tuple[str, str, str]] = []
         try:
             for failure in _test_failures(leg / 'junit.xml', root):
@@ -275,12 +359,18 @@ def _leg_failures(leg: Path, python: str, outcome: LegOutcome | None, root: Path
         except (OSError, ElementTree.ParseError) as error:
             reason = _first_line(str(error))
             if not tests:
-                return [(f'pytest fails on Python {python} and leaves no readable JUnit report', '', reason)]
+                return [
+                    (
+                        f'pytest fails on Python {python} and leaves no readable JUnit report',
+                        '',
+                        f'leg {label}: {reason}',
+                    )
+                ]
             # A report past the read limit, as one with every test failing can be, or broken partway still
             # names the failures before that point. Each of their issues says its count stops there.
-            cut = f'Python {python} JUnit report read only in part: {reason}'
+            cut = f'Python {python} ({label}) JUnit report read only in part: {reason}'
             return [*tests, *((signature, '', cut) for signature in dict.fromkeys(name for name, _, _ in tests))]
-        return tests or [(f'pytest fails on Python {python} with no failing test reported', '', '')]
+        return tests or [(f'pytest fails on Python {python} with no failing test reported', '', f'leg {label}')]
     return []
 
 
@@ -401,20 +491,30 @@ def _fenced(lines: list[str]) -> str:
     return f'{fence}text\n{text}\n{fence}'
 
 
-def read_moved(reports: Path) -> dict[str, list[str]]:
-    """Each leg's report of the dependencies that moved past `uv.lock`."""
-    moved: dict[str, list[str]] = {}
-    for leg in _children(reports):
-        if not (match := _LEG.fullmatch(leg.name)):
+def read_moved(reports: Path, resolution: Resolution = Resolution()) -> dict[str, list[str]]:
+    """The dependencies that moved past `uv.lock` on each Python version, merged across its `all-extras` shards."""
+    if _resolve_failure(resolution) is not None:
+        return {}
+    # Each row is keyed by its words, as a report pads its columns to its own longest name.
+    all_extras: dict[str, dict[str, str]] = {}
+    for python, suite, leg, outcome in _legs(reports, resolution.attempt):
+        if not suite.startswith('all-extras') or (outcome is None and resolution.attempt is not None):
             continue
         try:
             lines = _read(leg / 'moved.txt').decode(errors='replace').splitlines()
         except OSError:
             continue
-        kept = [_first_line(line) for line in lines[:_MOVED_LINE_LIMIT]]
+        rows = all_extras.setdefault(python, {})
+        for line in lines:
+            if line.strip():
+                row = _first_line(line)
+                rows.setdefault(' '.join(row.split()), row)
+    moved: dict[str, list[str]] = {}
+    for python, rows in sorted(all_extras.items()):
+        lines = list(rows.values())
+        moved[python] = lines[:_MOVED_LINE_LIMIT]
         if len(lines) > _MOVED_LINE_LIMIT:
-            kept.append(f'... and {len(lines) - _MOVED_LINE_LIMIT} more')
-        moved[match.group(1)] = kept
+            moved[python].append(f'... and {len(lines) - _MOVED_LINE_LIMIT} more')
     return moved
 
 
@@ -439,10 +539,17 @@ def _by_bot(item: Issue | Comment) -> bool:
 def _counts(failure: Failure) -> str:
     if failure.note:
         return failure.note
+    if not failure.pythons:
+        return 'the resolve job'
     pythons = ', '.join(sorted(failure.pythons))
     count = len(failure.tests)
-    tests = f'; {count} failing test{"" if count == 1 else "s"}' if count else ''
-    return f'Python {pythons}{tests}'
+    if count:
+        where = f'; {count} failing test{"" if count == 1 else "s"}'
+    elif failure.legs:
+        where = f'; leg{"" if len(failure.legs) == 1 else "s"} {", ".join(sorted(failure.legs))}'
+    else:
+        where = ''
+    return f'Python {pythons}{where}'
 
 
 def _track(client: attention.GitHubClient, repo: str, issue: Issue) -> Tracked | None:
@@ -619,6 +726,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description='File scheduled latest-versions canary failures as issues.')
     parser.add_argument('--reports', type=Path, required=True, help='directory of downloaded leg artifacts')
     parser.add_argument('--result', required=True, help="the canary job's `needs.<job>.result`")
+    parser.add_argument('--resolve-result', required=True, help="the dependency resolution job's result")
+    parser.add_argument('--resolve-step', required=True, help="the outcome of that job's resolve step")
+    parser.add_argument('--resolve-attempt', required=True, help='the run attempt that last ran that job')
     parser.add_argument('--tested-at', type=dt.datetime.fromisoformat, required=True, help='tested commit time')
     args = parser.parse_args()
     result: str = args.result
@@ -638,7 +748,9 @@ def main() -> int:
         server_url=os.environ.get('GITHUB_SERVER_URL', 'https://github.com'),
         tested_at=args.tested_at,
     )
-    observation = collect(args.reports, Path(os.environ.get('GITHUB_WORKSPACE', '.')))
+    attempt: str = args.resolve_attempt
+    resolution = Resolution(args.resolve_result, args.resolve_step, int(attempt) if attempt else None)
+    observation = collect(args.reports, Path(os.environ.get('GITHUB_WORKSPACE', '.')), resolution)
     if result == 'success':
         # Only a green run proves every leg passed; a leftover report cannot contradict it.
         observation = Observation(failures={}, complete=True)
@@ -648,12 +760,12 @@ def main() -> int:
         if not reported:
             note = 'no leg left a report'
         elif (missing := observation.expected - len(reported)) > 0:
-            note = f'{missing} of {observation.expected} legs left no report; Python {", ".join(reported)} passed'
+            note = f'{missing} of {observation.expected} legs left no report; legs {", ".join(reported)} passed'
         else:
             note = f'all {len(reported)} legs reported success, though the canary job ended `{result}`'
         failure = Failure(note=note)
         observation = Observation(failures={'canary run fails with no readable report': failure}, complete=False)
-    log = reconcile(attention.GitHubClient(token), run, observation, read_moved(args.reports))
+    log = reconcile(attention.GitHubClient(token), run, observation, read_moved(args.reports, resolution))
     for line in log or ['nothing to report']:
         print(line)
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
