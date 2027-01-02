@@ -255,6 +255,7 @@ from .tools import (
     NativeToolFunc,
     RunContext,
     ToolDefinition,
+    ToolDenied,
     ToolUIVisibility,
 )
 from .toolsets._capability_owned import stored_tool_members
@@ -2363,12 +2364,18 @@ class UserPromptNode(AgentNode[DepsT, NodeRunEndT]):
 
         tool_call_results: dict[str, DeferredToolResult | Literal['skip']] = {}
         tool_call_results.update(deferred_tool_results.to_tool_call_results())
+        response_calls = {(call.tool_name, call.tool_call_id) for call in last_model_response.tool_calls}
         # A resumed pause can leave several requests after the response, such as ones with different instructions.
         for request in reversed(messages[response_index + 1 :]):
             for part in request.parts:
                 if not _is_tool_result_part(part):
                     continue
-                if part.tool_call_id in tool_call_results:
+                if part.tool_call_id in tool_call_results and not _repeats_recorded_denial(
+                    tool_call_results[part.tool_call_id],
+                    part,
+                    response_calls,
+                    deferred_tool_results.answered_by,
+                ):
                     raise exceptions.UserError(
                         f'Tool call {part.tool_call_id!r} was already executed and its result cannot be overridden.'
                     )
@@ -2414,6 +2421,29 @@ def _check_results_can_answer(response: _messages.ModelResponse) -> None:
             'tool calls cannot be approved or answered. Resume without `deferred_tool_results`, or with a '
             'new prompt, instead.'
         )
+
+
+def _repeats_recorded_denial(
+    supplied: DeferredToolResult | Literal['skip'],
+    part: _messages.ModelRequestPart,
+    response_calls: set[tuple[str, str]],
+    answered_by: dict[str, str],
+) -> bool:
+    """Whether `supplied` is the denial `part` already records for one of `response_calls`.
+
+    A run that failed after it recorded a denial it was given leaves it in the history, so resuming with the
+    same results supplies it again. Naming a different answerer for the call isn't a repeat.
+
+    `response_calls` holds the `(tool_name, tool_call_id)` pairs of the response being resumed.
+    """
+    return (
+        isinstance(supplied, ToolDenied)
+        and isinstance(part, _messages.ToolReturnPart)
+        and part.outcome == 'denied'
+        and part.content == supplied.message
+        and answered_by.get(part.tool_call_id, part.answered_by) == part.answered_by
+        and (part.tool_name, part.tool_call_id) in response_calls
+    )
 
 
 def _with_system_prompt_statements(
