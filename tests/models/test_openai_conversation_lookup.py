@@ -1467,8 +1467,8 @@ async def test_openai_previous_response_id_auto_continues_from_a_response_whose_
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 async def test_openai_conversation_id_sends_only_the_history_after_a_cut_off_response(allow_model_requests: None):
-    """A conversation that holds a cut-off response gets what the history holds: the response isn't retrieved, and a
-    refusal is raised.
+    """A conversation that holds a cut-off response gets what the history holds: only the conversation's items are
+    looked up, the response itself isn't retrieved, and a refusal is raised.
 
     A mock transport stands in for a cassette: no real provider drops a stream on demand.
     """
@@ -1498,6 +1498,10 @@ async def test_openai_conversation_id_sends_only_the_history_after_a_cut_off_res
         with pytest.raises(ModelHTTPError):
             await agent.run('Continue', message_history=history)
 
+    # The transport records every GET here, so this also shows that the response wasn't retrieved.
+    assert transport.item_lookups == snapshot(
+        ['https://api.openai.com/v1/conversations/conv_1/items?limit=100&order=desc']
+    )
     assert len(transport.bodies) == 2
     assert transport.bodies[1]['input'] == [
         {
