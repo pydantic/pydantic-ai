@@ -8991,10 +8991,12 @@ class _RecursiveNode(BaseModel):
     next: _RecursiveNode | None = None
 
 
+# The tool never runs: each test stops at the model's request or its tool call.
 def _save_tree(root: _RecursiveNode) -> str:
     return 'saved'  # pragma: no cover
 
 
+# The tool never runs, like `_save_tree`.
 def _save_labelled_tree(root: _RecursiveNode, label: str) -> str:
     return 'saved'  # pragma: no cover
 
@@ -9061,6 +9063,13 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
     assert schema == expected
 
 
+@pytest.fixture
+def single_attempt_bedrock_provider(env: TestEnv, request: pytest.FixtureRequest) -> BedrockProvider:
+    """`bedrock_provider` with botocore's retries off, so recording a test sends one request."""
+    env.set('AWS_MAX_ATTEMPTS', '1')
+    return request.getfixturevalue('bedrock_provider')
+
+
 @pytest.mark.vcr()
 @pytest.mark.parametrize(
     'tool_function,prompt',
@@ -9079,13 +9088,16 @@ async def test_bedrock_minimax_recursive_tool_schema_has_root_type(
     ],
 )
 async def test_bedrock_minimax_recursive_tool_call(
-    allow_model_requests: None, bedrock_provider: BedrockProvider, tool_function: Callable[..., str], prompt: str
+    allow_model_requests: None,
+    single_attempt_bedrock_provider: BedrockProvider,
+    tool_function: Callable[..., str],
+    prompt: str,
 ):
-    """Bedrock accepts a strict recursive tool, and MiniMax fills the nested nodes as objects.
+    """Records Bedrock's answer to a strict recursive tool and the arguments MiniMax fills the nested nodes with.
 
     See https://github.com/pydantic/pydantic-ai/issues/21043.
     """
-    model = BedrockConverseModel('minimax.minimax-m2', provider=bedrock_provider)
+    model = BedrockConverseModel('minimax.minimax-m2', provider=single_attempt_bedrock_provider)
 
     response = await model_request(
         model,
@@ -9095,6 +9107,23 @@ async def test_bedrock_minimax_recursive_tool_call(
 
     [tool_call] = [part for part in response.parts if isinstance(part, ToolCallPart)]
     assert tool_call.args_as_dict() == snapshot()
+
+
+@pytest.mark.vcr()
+async def test_bedrock_minimax_recursive_native_output(
+    allow_model_requests: None, single_attempt_bedrock_provider: BedrockProvider
+):
+    """Records Bedrock's answer to a recursive `NativeOutput` type for MiniMax.
+
+    See https://github.com/pydantic/pydantic-ai/issues/21043.
+    """
+    model = BedrockConverseModel('minimax.minimax-m2', provider=single_attempt_bedrock_provider)
+    # No retries: an output that fails validation must not send a second request.
+    agent = Agent(model, output_type=NativeOutput(_RecursiveNode), retries=0)
+
+    result = await agent.run("Give a tree: root n is 1, its next node has n 2, and that node's next node has n 3.")
+
+    assert result.output == snapshot()
 
 
 @pytest.mark.vcr()
