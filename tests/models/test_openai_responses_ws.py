@@ -4242,9 +4242,7 @@ async def test_filtered_http_resend_of_a_gone_response_raises_the_first_error(
     )
     model = _gone_model(
         AzureProvider(openai_client=client),
-        profile=OpenAIModelProfile(
-            openai_responses_rejects_cut_off_previous_response=True, openai_responses_supports_websocket=True
-        ),
+        profile=OpenAIModelProfile(openai_responses_stored_items_expire=True, openai_responses_supports_websocket=True),
     )
     agent = Agent(model)
     async with agent:
@@ -4312,13 +4310,29 @@ async def test_gone_state_is_raised_on_the_socket_with_the_profile_flag_off(
     socket.responses = deque([[refusal], text_events()])
     model = _gone_model(
         settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
-        profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False),
+        profile=OpenAIModelProfile(openai_responses_stored_items_expire=False),
     )
     with pytest.raises(ModelHTTPError) as exc_info:
         await Agent(model).run('second', message_history=history())
 
     assert exc_info.value.status_code == refusal['status']
     assert len(socket.sent) == 1
+
+
+async def test_gone_response_is_resent_on_the_socket_with_the_cut_off_flag_off(
+    allow_model_requests: None, sockets: SocketHarness
+):
+    """Not a VCR test: a scripted error stands in for OpenAI deleting a response."""
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE], text_events()])
+    model = _gone_model(
+        settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'),
+        profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False),
+    )
+    result = await Agent(model).run('second', message_history=_stored_history())
+
+    assert result.output == 'ready'
+    assert [frame.get('previous_response_id') for frame in socket.sent] == ['resp_seed', None]
 
 
 async def test_image_resend_that_falls_back_to_http_is_not_resent_again(

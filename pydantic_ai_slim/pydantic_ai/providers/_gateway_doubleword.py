@@ -33,8 +33,11 @@ def doubleword_model_profile(model_name: str) -> ModelProfile:
         OpenAIProvider.model_profile(model_name),
         vendor_family_model_profile(model_name),
         special_token_route_profile('openai', model_name),
-        # The resend is for a refusal reproduced on the OpenAI API only, so Doubleword raises the refusal.
-        OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False),
+        # The resends are for refusals seen on the OpenAI API only, so Doubleword raises them.
+        OpenAIModelProfile(
+            openai_responses_rejects_cut_off_previous_response=False,
+            openai_responses_stored_items_expire=False,
+        ),
     )
     if not profile.get('supports_thinking'):
         return profile

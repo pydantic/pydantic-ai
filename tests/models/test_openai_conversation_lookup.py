@@ -2145,6 +2145,18 @@ async def test_openai_conversation_id_raises_a_refusal_it_does_not_recover_from(
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_conversation_id_resend_does_not_follow_the_stored_items_flag(allow_model_requests: None):
+    """Not a VCR test: no provider drops a stream on demand."""
+    server = _WaitingCallServer()
+    async with server.client() as client:
+        model = _server_model(client, OpenAIModelProfile(openai_responses_stored_items_expire=False))
+        history = await _cut_off_history(server, model, _call_item('call_1'), _call_item('call_2'))
+        await model.request([*history, _continue(_returned('call_1'))], _CONVERSATION, _LOOKUP_PARAMETERS)
+
+    assert server.requests.count('create') == 2
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
 async def test_openai_conversation_id_leaves_a_refusal_alone_when_continuing_from_an_incomplete_response(
     allow_model_requests: None,
 ):
@@ -2557,7 +2569,7 @@ async def test_openai_previous_response_id_auto_raises_the_first_error_when_azur
         model = OpenAIResponsesModel(
             'gpt-5',
             provider=AzureProvider(openai_client=azure_client),
-            profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=True),
+            profile=OpenAIModelProfile(openai_responses_stored_items_expire=True),
         )
         agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
         history = (await agent.run('First turn')).all_messages()
@@ -2587,9 +2599,7 @@ async def test_openai_previous_response_id_does_not_resend_the_history(allow_mod
         settings['extra_body'] = {'previous_response_id': 'resp_seed'}
     elif case == 'input-in-extra-body':
         settings['extra_body'] = {'input': 'Second turn'}
-    profile = (
-        OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False) if case == 'flag-off' else None
-    )
+    profile = OpenAIModelProfile(openai_responses_stored_items_expire=False) if case == 'flag-off' else None
     async with transport.openai_client() as openai_client:
         model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client), profile=profile)
         agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
@@ -2599,6 +2609,68 @@ async def test_openai_previous_response_id_does_not_resend_the_history(allow_mod
 
     assert len(transport.bodies) == 2
     assert transport.bodies[1]['previous_response_id'] == ('resp_seed' if case == 'extra-body' else 'resp_final')
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize(
+    'flag_off', ['openai_responses_rejects_cut_off_previous_response', 'openai_responses_stored_items_expire']
+)
+@pytest.mark.parametrize('resend', ['history', 'image-calls', 'cut-off', 'cut-off-not-found'])
+async def test_openai_responses_each_resend_has_its_own_profile_flag(
+    allow_model_requests: None, resend: str, flag_off: str
+):
+    """The resend after a cut-off response and the resends for state OpenAI no longer has are turned off separately.
+
+    Not a VCR test: a scripted refusal stands in for each failure, and no provider drops a stream on demand.
+    """
+    refusals = {
+        'history': _refusal('not-stored'),
+        'image-calls': _image_gone(),
+        'cut-off': _refusal('more-calls'),
+        'cut-off-not-found': _refusal('not-stored'),
+    }
+    turns = [refusals[resend], httpx2.Response(200, json=_FINAL_MESSAGE_JSON)]
+    transport = _ConversationTransport(turns=turns, conversation_items=[])
+    profile = OpenAIModelProfile()
+    if flag_off == 'openai_responses_rejects_cut_off_previous_response':
+        profile['openai_responses_rejects_cut_off_previous_response'] = False
+    else:
+        profile['openai_responses_stored_items_expire'] = False
+    history = with_history_digests(
+        [
+            ModelRequest.user_text_prompt('First turn'),
+            ModelResponse(
+                parts=[NativeToolCallPart(tool_name='image_generation', tool_call_id='ig_gone', provider_name='openai')]
+                if resend == 'image-calls'
+                else [TextPart('answer', id='msg_seed', provider_name='openai')],
+                provider_name='openai',
+                provider_url='https://api.openai.com/v1/',
+                provider_response_id=None if resend == 'image-calls' else 'resp_cut',
+                provider_details={'store': True},
+                state='interrupted' if resend.startswith('cut-off') else 'complete',
+            ),
+        ]
+    )
+    owner = (
+        'openai_responses_rejects_cut_off_previous_response'
+        if resend.startswith('cut-off')
+        else 'openai_responses_stored_items_expire'
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client), profile=profile)
+        agent = Agent(
+            model,
+            model_settings=OpenAIResponsesModelSettings(
+                openai_previous_response_id='auto', openai_send_reasoning_ids=True
+            ),
+        )
+        if flag_off == owner:
+            with pytest.raises(ModelHTTPError):
+                await agent.run('Second turn', message_history=history)
+        else:
+            await agent.run('Second turn', message_history=history)
+
+    assert len(transport.bodies) == (1 if flag_off == owner else 2)
 
 
 def _image_gone(image_id: str = 'ig_gone') -> httpx2.Response:
@@ -2715,9 +2787,7 @@ async def test_openai_responses_does_not_resend_without_image_calls(allow_model_
         settings['extra_body'] = {'previous_response_id': 'resp_mine'}
     elif case == 'conversation':
         settings['openai_conversation_id'] = 'conv_1'
-    profile = (
-        OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False) if case == 'flag-off' else None
-    )
+    profile = OpenAIModelProfile(openai_responses_stored_items_expire=False) if case == 'flag-off' else None
     async with transport.openai_client() as openai_client:
         model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client), profile=profile)
         agent = Agent(model)
@@ -2776,7 +2846,7 @@ async def test_openai_responses_raises_the_first_error_when_azure_filters_the_re
         model = OpenAIResponsesModel(
             'gpt-5',
             provider=AzureProvider(openai_client=azure_client),
-            profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=True),
+            profile=OpenAIModelProfile(openai_responses_stored_items_expire=True),
         )
         agent = Agent(model)
         history = (await agent.run('First turn')).all_messages()

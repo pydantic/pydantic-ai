@@ -841,9 +841,14 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         if is_azure_client:
             # Whether Azure rejects an unfinished reasoning item is unverified.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_rejects_cut_off_reasoning=False))
-            # Whether Azure refuses to continue from a cut-off response is unverified.
+            # Whether Azure refuses to continue from a cut-off response, or stops having stored responses and items,
+            # is unverified.
             profile = merge_profile(
-                profile, OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False)
+                profile,
+                OpenAIModelProfile(
+                    openai_responses_rejects_cut_off_previous_response=False,
+                    openai_responses_stored_items_expire=False,
+                ),
             )
             # Background retention is unverified on Azure.
             profile = merge_profile(profile, OpenAIModelProfile(openai_responses_background_items_expire=False))
@@ -2212,7 +2217,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         return (
             not self._omits_image_calls
             and error.provider_error_code == 'previous_response_not_found'
-            and self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
+            and self.profile.get('openai_responses_stored_items_expire', False)
             and given_settings.get('openai_previous_response_id') == 'auto'
             and isinstance(create_params.get('previous_response_id'), str)
             and not _extra_body_rules_out_resend(given_settings)
@@ -2251,7 +2256,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         body = error.body
         if (
             error.status_code != 404
-            or not self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
+            or not self.profile.get('openai_responses_stored_items_expire', False)
             or isinstance(create_params.get('conversation'), str)
             or _extra_body_rules_out_resend(given_settings)
             or not _is_str_dict(body)
