@@ -514,28 +514,6 @@ It bounds the expansion, and with it the recursion of `_key_allowed`, which runs
 a cyclic `$ref` never does. Kept small because every combination is as long as the schema has groups."""
 _KeyAlternatives = list[list[dict[str, Any]]]
 
-_UNDECLARED_REQUIRED_KEY_KEYWORDS = frozenset(
-    {
-        'type',
-        'properties',
-        'required',
-        'additionalProperties',
-        'title',
-        'description',
-        '$defs',
-        '$schema',
-        '$comment',
-        'examples',
-        'default',
-        'deprecated',
-        'readOnly',
-        'writeOnly',
-    }
-)
-"""The keywords an object schema may have for `TestModel` to generate `required` keys `properties` doesn't declare.
-
-Any other keyword can rule such a key out, or change what a `$ref` points at."""
-
 
 class _StepBudgetExceeded(Exception):
     """Generation used more steps than the budget allows."""
@@ -579,6 +557,27 @@ class _JsonSchemaTestData:
         'ipv6': lambda seed: f'2001:db8::{seed % 65536:x}',
     }
     """A value for each string `format` the generator knows, by seed; any other `format` gets an ordinary string."""
+    _UNDECLARED_REQUIRED_KEY_KEYWORDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            'type',
+            'properties',
+            'required',
+            'additionalProperties',
+            'title',
+            'description',
+            '$defs',
+            '$schema',
+            '$comment',
+            'examples',
+            'default',
+            'deprecated',
+            'readOnly',
+            'writeOnly',
+        }
+    )
+    """The keywords an object schema may have for `TestModel` to generate `required` keys `properties` doesn't declare.
+
+    Any other keyword can rule such a key out, or change what a `$ref` points at."""
 
     def __init__(self, schema: ObjectJsonSchema, seed: int = 0):
         self.schema = schema
@@ -881,7 +880,11 @@ class _JsonSchemaTestData:
 
         addition_props = schema.get('additionalProperties')
         has_undeclared = False
-        if not self._choices and addition_props is not False and schema.keys() <= _UNDECLARED_REQUIRED_KEY_KEYWORDS:
+        if (
+            not self._choices
+            and addition_props is not False
+            and schema.keys() <= self._UNDECLARED_REQUIRED_KEY_KEYWORDS
+        ):
             has_undeclared = self._add_undeclared_required(data, required_keys, properties, addition_props)
 
         # Values under `patternProperties` may not be the ones `additionalProperties` describes.

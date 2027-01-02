@@ -2199,19 +2199,11 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
         ],
         'discriminator': {'propertyName': 'kind'},
     },
-    'required-outside-properties-in-overlapping-oneOf': {
-        'oneOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]
-    },
     'required-outside-properties-under-oneOf-beside-type': {
         'type': 'object',
         'properties': {'p': {'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]}},
         'required': ['p'],
         'oneOf': [{'properties': {'p': {'required': ['x']}}}, {'properties': {'p': {'type': 'object'}}}],
-    },
-    'required-outside-properties-in-anyOf-beside-properties': {
-        'type': 'object',
-        'properties': {'id': {'type': 'integer'}},
-        'anyOf': [{'type': 'object', 'required': ['id']}, {'type': 'object'}],
     },
 }
 """Hand-written schemas Pydantic doesn't generate, for the keywords `TestModel` handles."""
@@ -2573,18 +2565,8 @@ def test_test_model_schema_only_tool_required_key_outside_properties():
     assert calls == [0]
 
 
-def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
-    """Under a `oneOf` of two or more members, a required key `properties` doesn't declare stays absent.
-
-    Not a VCR test: `TestModel` talks to no provider.
-    """
-    member: JsonSchema = {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}}
-    schema = _arguments_schema({'oneOf': [member, {'type': 'object'}]}, {})
-    assert _JsonSchemaTestData(schema).generate() == {'field': {'additionalProperty': 0}}
-
-
 @pytest.mark.parametrize(
-    'schema',
+    ('schema', 'expected'),
     [
         pytest.param(
             {
@@ -2592,6 +2574,7 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
                 'properties': {'id': {'type': 'integer'}},
                 'anyOf': [{'type': 'object', 'required': ['id']}, {'type': 'object'}],
             },
+            {},
             id='declared-beside-any-of',
         ),
         pytest.param(
@@ -2602,6 +2585,7 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
                     {'type': 'object', 'maxProperties': 0},
                 ],
             },
+            {},
             id='member-forbids-its-own-required-key',
         ),
         pytest.param(
@@ -2610,6 +2594,7 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
                 'unevaluatedProperties': False,
                 'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}],
             },
+            {},
             id='unevaluated-properties-beside-any-of',
         ),
         pytest.param(
@@ -2618,6 +2603,7 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
                 '$ref': '#/$defs/U',
                 'properties': {'x': {'type': 'integer'}},
             },
+            {},
             id='declared-beside-ref-to-any-of',
         ),
         pytest.param(
@@ -2626,6 +2612,7 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
                 'unevaluatedProperties': False,
                 'allOf': [{'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]}],
             },
+            {},
             id='all-of-around-any-of',
         ),
         pytest.param(
@@ -2635,6 +2622,7 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
                 'unevaluatedProperties': False,
                 'allOf': [{'$ref': '#/$defs/U'}],
             },
+            {},
             id='all-of-around-ref-to-any-of',
         ),
         pytest.param(
@@ -2649,6 +2637,7 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
                     }
                 ],
             },
+            {},
             id='all-of-around-member-forbidding-its-required-key',
         ),
         pytest.param(
@@ -2657,16 +2646,44 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
                 'unevaluatedProperties': False,
                 'allOf': [{'oneOf': [{'type': 'object', 'required': ['x']}, {'type': 'object', 'maxProperties': 0}]}],
             },
+            {},
             id='all-of-around-one-of',
+        ),
+        pytest.param(
+            {'oneOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]},
+            {},
+            id='overlapping-one-of',
+        ),
+        pytest.param(
+            _arguments_schema(
+                {
+                    'oneOf': [
+                        {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}},
+                        {'type': 'object'},
+                    ]
+                },
+                {},
+            ),
+            {'field': {'additionalProperty': 0}},
+            id='nested-one-of',
+        ),
+        pytest.param(
+            {'allOf': [{'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]}]},
+            {},
+            id='all-of-only-around-any-of',
         ),
     ],
 )
-def test_test_model_multi_member_union_leaves_out_undeclared_required_key(schema: JsonSchema):
+def test_test_model_multi_member_union_leaves_out_undeclared_required_key(
+    schema: JsonSchema, expected: dict[str, object]
+):
     """Behind an `anyOf` or `oneOf` of two or more non-null members, an undeclared required key stays absent.
 
     Not a VCR test: `TestModel` talks to no provider.
     """
-    assert _JsonSchemaTestData(schema).generate() == {}
+    assert _JsonSchemaTestData(schema).generate() == expected
+    for seed in range(3):
+        validator_for(schema)(schema).validate(_JsonSchemaTestData(schema, seed).generate())
 
 
 @pytest.mark.parametrize(
@@ -2807,34 +2824,9 @@ _X_UNION: JsonSchema = {'anyOf': [_NEEDS_X, _ANY_OBJECT]}
             },
             id='nullable-recursion',
         ),
-        pytest.param({'oneOf': [_NEEDS_X, _ANY_OBJECT]}, id='overlapping-one-of'),
-        pytest.param(
-            {
-                'type': 'object',
-                'properties': {'id': {'type': 'integer'}},
-                'anyOf': [{'type': 'object', 'required': ['id']}, _ANY_OBJECT],
-            },
-            id='declared-beside-any-of',
-        ),
-        pytest.param(
-            {
-                'type': 'object',
-                'anyOf': [
-                    {'type': 'object', 'required': ['x', 'a'], 'propertyNames': {'const': 'x'}},
-                    {'type': 'object', 'maxProperties': 0},
-                ],
-            },
-            id='member-forbids-its-own-required-key',
-        ),
-        pytest.param({'type': 'object', 'unevaluatedProperties': False, **_X_UNION}, id='unevaluated-properties'),
         pytest.param({'type': 'object', 'dependentSchemas': {'x': False}, **_X_UNION}, id='dependent-schemas'),
         pytest.param({'type': 'object', 'dependentRequired': {'x': ['z']}, **_X_UNION}, id='dependent-required'),
         pytest.param({'type': 'object', 'if': {'required': ['x']}, 'then': False, **_X_UNION}, id='if-then'),
-        pytest.param(
-            {'$defs': {'R': _X_UNION}, '$ref': '#/$defs/R', 'properties': {'x': {'type': 'integer'}}},
-            id='declared-beside-ref',
-        ),
-        pytest.param({'type': 'object', 'unevaluatedProperties': False, 'allOf': [_X_UNION]}, id='all-of'),
         pytest.param(
             {
                 '$defs': {'R': _X_UNION},
