@@ -110,7 +110,9 @@ def _build_output_handlers(
 
     async def do_validate(data: RawOutput) -> Any:
         nonlocal state
-        semantic, state = processor.hook_validate(data, run_context=run_context, allow_partial=allow_partial)
+        semantic, state = await _function_schema.validate_replaying_var_positional(
+            run_context, lambda: processor.hook_validate(data, run_context=run_context, allow_partial=allow_partial)
+        )
         return semantic
 
     async def do_process(output: Any) -> Any:

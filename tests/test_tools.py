@@ -56,7 +56,9 @@ from pydantic_ai import (
     ModelRequest,
     ModelResponse,
     ModelSettingsDeltaPart,
+    NativeOutput,
     PrefixedToolset,
+    PromptedOutput,
     RetryInfo,
     RunContext,
     TextPart,
@@ -95,6 +97,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.output import ToolOutput
+from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.tool_manager import ToolManager
 from pydantic_ai.tools import (
     DeferredToolCallResult,
@@ -8395,6 +8398,171 @@ async def test_args_validator_var_positional_tool(use_async: bool):
     assert await _run_validated_call(toolset, 'sum_all', {'nums': [1, 2, 3]}) == 6
     assert await _run_validated_call(toolset, 'sum_all', {'nums': []}) == 0
     assert received == [(1, 2, 3), ()]
+
+
+def _var_positional_tool(x: int = 0, *rest: int) -> str:
+    return f'{x} {rest}'
+
+
+def _only_var_positional_tool(*rest: int) -> str:
+    return f'{rest}'
+
+
+def _var_keyword_tool(x: int, *rest: int, **extra: int) -> str:
+    return f'{x} {rest} {extra}'
+
+
+def _keyword_only_tool(x: int, *rest: int, y: int = 2) -> str:
+    return f'{x} {rest} {y}'
+
+
+class _TreeNode(BaseModel):
+    children: list['_TreeNode'] = []
+
+
+def _recursive_var_positional_tool(*nodes: _TreeNode) -> str:
+    return f'{nodes}'
+
+
+_TREE_ARGS: dict[str, object] = {'nodes': [{'children': [{}]}]}
+
+
+@pytest.mark.parametrize('as_json', [False, True])
+@pytest.mark.parametrize(
+    'function,args,expected',
+    [
+        (_var_positional_tool, {}, '0 ()'),
+        (_var_positional_tool, {'x': 1, 'rest': [2, 3]}, '1 (2, 3)'),
+        (_only_var_positional_tool, {}, '()'),
+        (_var_keyword_tool, {'x': 1, 'z': 3}, "1 () {'z': 3}"),
+        (_keyword_only_tool, {'x': 1}, '1 () 2'),
+        (_recursive_var_positional_tool, {}, '()'),
+        (
+            _recursive_var_positional_tool,
+            _TREE_ARGS,
+            '(_TreeNode(children=[_TreeNode(children=[])]),)',
+        ),
+    ],
+)
+async def test_tool_call_may_omit_var_positional(
+    function: Callable[..., str], args: dict[str, object], expected: str, as_json: bool
+):
+    """A call that leaves out `*args` runs the tool with none (#8350). Not a VCR test: it checks local argument validation, which needs the model to omit an argument."""
+    sent = json.dumps(args) if as_json else args
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(info.function_tools[0].name, sent)])
+        return ModelResponse(parts=[TextPart('done')])
+
+    result = await Agent(FunctionModel(model), tools=[function]).run('go')
+
+    call, returned = (part for message in result.all_messages()[1:3] for part in message.parts)
+    assert isinstance(call, ToolCallPart) and isinstance(returned, ToolReturnPart)
+    assert returned.content == expected
+    assert call.args == sent
+
+
+def test_var_positional_stays_required_in_json_schema():
+    """Accepting an omitted `*args` leaves the schema the model is sent unchanged. Not a VCR test: it checks schema generation, which makes no request."""
+    assert Tool(_var_positional_tool).tool_def.parameters_json_schema == snapshot(
+        {
+            'additionalProperties': False,
+            'properties': {
+                'x': {'default': 0, 'type': 'integer'},
+                'rest': {'items': {'type': 'integer'}, 'type': 'array'},
+            },
+            'required': ['rest'],
+            'type': 'object',
+        }
+    )
+
+
+def test_omitted_var_positional_is_a_new_list_per_call():
+    """Hooks may mutate validated arguments, so no two calls share the list. Not a VCR test: it checks local argument validation."""
+    validator = Tool(_var_positional_tool).function_schema.validator
+    first, second = validator.validate_python({}), validator.validate_json('{}')
+    assert first == second == {'x': 0, 'rest': []}
+    assert first['rest'] is not second['rest']
+
+
+async def test_omitted_var_positional_revalidates_by_name():
+    """Arguments keyed by Python name may leave `*args` out too, next to an aliased parameter. Not a VCR test: it checks local argument validation."""
+
+    def scale(factor: Annotated[int, Field(alias='by')], *values: int) -> str:
+        return f'{factor} {values}'
+
+    function_schema = Tool(scale).function_schema
+    revalidated = function_schema.revalidate({'factor': 2})
+    assert revalidated == {'factor': 2, 'values': []}
+    assert await function_schema.call(revalidated, build_run_context(None)) == '2 ()'
+    assert function_schema.revalidate({'factor': 2, 'values': [3]}) == {'factor': 2, 'values': [3]}
+
+
+@pytest.mark.parametrize('rest', [None, 'no', ['no']])
+def test_invalid_var_positional_is_rejected(rest: object):
+    """Only leaving `*args` out is accepted. Not a VCR test: it checks local argument validation."""
+    with pytest.raises(ValidationError):
+        Tool(_var_positional_tool).function_schema.validator.validate_python({'rest': rest})
+
+
+@pytest.mark.parametrize('mode', [ToolOutput, NativeOutput, PromptedOutput])
+async def test_output_function_may_omit_var_positional(
+    mode: type[ToolOutput[str] | NativeOutput[str] | PromptedOutput[str]],
+):
+    """An output function is called with no `*args` when the model leaves it out. Not a VCR test: it checks local output validation."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.output_tools:
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {'x': 1})])
+        return ModelResponse(parts=[TextPart('{"x": 1}')])
+
+    agent = Agent(
+        FunctionModel(model, profile=ModelProfile(supports_json_schema_output=True)),
+        output_type=mode(_var_positional_tool),
+    )
+    assert (await agent.run('go')).output == '1 ()'
+
+
+async def test_streamed_output_function_waits_for_var_positional():
+    """Partial arguments that have not reached `*args` yet do not run the function. Not a VCR test: it needs the arguments split at chosen points."""
+
+    async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[DeltaToolCalls]:
+        yield {0: DeltaToolCall(info.output_tools[0].name)}
+        for chunk in ('{"x": 1', '2, "rest": [3', ']}'):
+            yield {0: DeltaToolCall(json_args=chunk)}
+
+    async with Agent(FunctionModel(stream_function=stream), output_type=_var_positional_tool).run_stream(
+        'go'
+    ) as result:
+        outputs = [output async for output in result.stream_output(debounce_by=None)]
+
+    assert set(outputs) == {'12 (3,)'}
+
+
+async def test_omitted_var_positional_survives_approval():
+    """An approved call is validated again and history keeps the model's arguments. Not a VCR test: approval is handled locally."""
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart('_var_positional_tool', {'x': 1}, tool_call_id='call')])
+        return ModelResponse(parts=[TextPart('done')])
+
+    agent = Agent(
+        FunctionModel(model),
+        tools=[Tool(_var_positional_tool, requires_approval=True)],
+        output_type=[str, DeferredToolRequests],
+    )
+    paused = await agent.run('go')
+    assert isinstance(paused.output, DeferredToolRequests)
+    result = await agent.run(
+        message_history=paused.all_messages(), deferred_tool_results=DeferredToolResults(approvals={'call': True})
+    )
+
+    call, returned = (part for message in result.all_messages()[1:3] for part in message.parts)
+    assert isinstance(call, ToolCallPart) and isinstance(returned, ToolReturnPart)
+    assert call.args == {'x': 1}
+    assert returned.content == '1 ()'
 
 
 async def test_args_validator_positional_only_tool():

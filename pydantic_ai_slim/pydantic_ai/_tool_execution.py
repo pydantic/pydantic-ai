@@ -1181,7 +1181,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             # Tracked like an output tool's status part, so retry-wins can replace it.
             self.winning_output_part = part
 
-    def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
+    async def _raise_if_cut_off(self, validated: ValidatedToolCall[DepsT]) -> None:
         """Raise `IncompleteToolCall` for a function tool call whose arguments the token limit cut off.
 
         Re-prompting the model with the same token limit would only cut the arguments off again, so the call isn't
@@ -1197,11 +1197,10 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
             not validated.args_valid
             and self.final_result is None
             and self.ctx.state.is_incomplete_tool_call(validated.call)
-            and not any(
-                self.tool_manager._output_tool_call_args_valid(self.tool_calls[i])  # pyright: ignore[reportPrivateUsage]
-                for i in self.output_indices
-            )
         ):
+            for i in self.output_indices:
+                if await self.tool_manager._output_tool_call_args_valid(self.tool_calls[i]):  # pyright: ignore[reportPrivateUsage]
+                    return
             raise exceptions.IncompleteToolCall(_output.incomplete_tool_call_message(self.ctx.state.last_max_tokens))
 
     def _release_unrun_call(self, call: _messages.ToolCallPart) -> None:
@@ -1265,7 +1264,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
-            self._raise_if_cut_off(validated)
+            await self._raise_if_cut_off(validated)
             validated_calls[call.tool_call_id] = validated
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
@@ -1931,7 +1930,7 @@ class _ToolCallProcessor(Generic[DepsT, NodeRunEndT], ABC):
                 self.ctx.state.check_incomplete_tool_call()
                 yield _messages.FunctionToolCallEvent(call, args_valid=False)
                 raise
-            self._raise_if_cut_off(validated)
+            await self._raise_if_cut_off(validated)
 
             yield _messages.FunctionToolCallEvent(call, args_valid=validated.args_valid)
 
@@ -2290,6 +2289,7 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
         task_indices = sorted(set(executable_indices) - results.output_results.keys())
         segments = self._segment_calls(task_indices, self.tool_calls, mode=mode)
         _record_supplied_denials(self.tool_manager, self.tool_calls, self.calls_to_run_results)
+        await self._ask_output_replay_patches(task_indices)
 
         try:
             for segment in segments:
@@ -2344,6 +2344,12 @@ class _ExhaustiveProcessor(_ToolCallProcessor[DepsT, NodeRunEndT]):
             deferred_validated_args=self.deferred_validated_args,
         )
         self.ctx.state.output_retries_used += self.output_retries_increment
+
+    async def _ask_output_replay_patches(self, task_indices: list[int]) -> None:
+        """Ask for the output calls, which are validated in their tasks alongside other calls' durable units."""
+        for i in task_indices:
+            if self.call_kinds[i] == 'output':
+                await self.tool_manager.ask_replay_patch(self.tool_calls[i])
 
     def _committed_output_results(self) -> dict[int, _OutputCallResult[NodeRunEndT]]:
         """The result of the output tool matching a streamed-in `final_result`: it's committed, so it isn't re-executed."""

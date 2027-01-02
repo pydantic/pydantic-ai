@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from .._run_context import RunContext
 
 __all__ = (
+    'ACCEPT_OMITTED_VAR_ARGS_PATCH',
     'WRAPPER_INSTRUCTIONS_IN_LOWERED_BLOCK_PATCH',
     'WRAPPER_RELAYS_LOWERED_INSTRUCTIONS_PATCH',
     'default_sleep_records_timer',
@@ -38,6 +39,15 @@ resolving them runs `get_instructions` again, in durable units a history recorde
 before goes without them for the rest of the run, not only while it replays, since the engine keeps answering that the
 patch wasn't taken, and the prefix leaves them out either way. Asked only for a capability below `'operator'` that has
 such a wrapper.
+"""
+
+
+ACCEPT_OMITTED_VAR_ARGS_PATCH = 'pydantic_ai:accept_omitted_var_args'
+"""Patch ID marking durable histories in which a call that leaves out `*args` runs the function.
+
+Such a call once got a `Field required` retry, so the durable units that follow differ: a history recorded before has
+another model request where the function's unit, or the end of the run, would now be. Asked when a complete call
+leaves out `*args`, and ahead of output calls validated concurrently unless their arguments clearly hold it.
 """
 
 

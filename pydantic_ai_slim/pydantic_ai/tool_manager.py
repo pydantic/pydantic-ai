@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from . import _run_user, _usage_attribution, _usage_reservations, _utils, messages as _messages
 from ._deferred import filter_deferred_results, jsonable_validated_args
 from ._deferred_capabilities import context_code_unloaded_capability_ids
+from ._function_schema import ask_var_positional_patch, validate_replaying_var_positional
 from ._instrumentation import record_denied_tool_call
 from ._output import (
     ObjectOutputProcessor,
@@ -885,14 +886,17 @@ class ToolManager(Generic[AgentDepsT]):
         raw_args = args_override if args_override is not None else call.args
         pyd_allow_partial = 'trailing-strings' if allow_partial else 'off'
         validator = tool.args_validator
-        if isinstance(raw_args, str):
-            args_dict = validator.validate_json(
-                raw_args or '{}', allow_partial=pyd_allow_partial, context=ctx.validation_context
-            )
-        else:
-            args_dict = validator.validate_python(
+
+        def validate() -> dict[str, Any]:
+            if isinstance(raw_args, str):
+                return validator.validate_json(
+                    raw_args or '{}', allow_partial=pyd_allow_partial, context=ctx.validation_context
+                )
+            return validator.validate_python(
                 _copy_args(raw_args or {}), allow_partial=pyd_allow_partial, context=ctx.validation_context
             )
+
+        args_dict = await validate_replaying_var_positional(ctx, validate)
 
         # An approval hook may defer a gate tool call before dispatch. Only ask about a valid gated call.
         from .toolsets._definition_gate import gate_group_of  # the gate builds tool managers
@@ -1567,7 +1571,12 @@ class ToolManager(Generic[AgentDepsT]):
         ctx = self._build_tool_context(call, tool, allow_partial=allow_partial)
         return name, tool, ctx, tool.toolset.processors[name]
 
-    def _output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
+    async def ask_replay_patch(self, call: ToolCallPart) -> None:
+        """Ask the replay patch validating `call` needs, ahead of calls that are validated concurrently."""
+        assert self.ctx is not None and self.tools is not None
+        await ask_var_positional_patch(self.ctx, self.tools[call.tool_name].args_validator, call.args_as_dict())
+
+    async def _output_tool_call_args_valid(self, call: ToolCallPart) -> bool:
         """Whether an output tool call's arguments pass the output processor's own validation.
 
         Only the processor's `hook_validate` runs. The capabilities' output validate hooks (`before_output_validate`,
@@ -1577,7 +1586,9 @@ class ToolManager(Generic[AgentDepsT]):
         """
         try:
             _name, _tool, ctx, processor = self._resolve_output_tool(call, allow_partial=False)
-            processor.hook_validate(call.args if call.args is not None else {}, run_context=ctx)
+            await validate_replaying_var_positional(
+                ctx, lambda: processor.hook_validate(call.args if call.args is not None else {}, run_context=ctx)
+            )
         except (ValidationError, ModelRetry):
             return False
         return True
@@ -1612,7 +1623,9 @@ class ToolManager(Generic[AgentDepsT]):
         # `processor.hook_validate` runs Pydantic validation and unwraps; output tools are
         # always `ObjectOutputProcessor` (never union), so the opaque state is always `None`.
         async def do_validate(args: str | dict[str, Any]) -> Any:
-            semantic, _state = processor.hook_validate(args, run_context=ctx, allow_partial=allow_partial)
+            semantic, _state = await validate_replaying_var_positional(
+                ctx, lambda: processor.hook_validate(args, run_context=ctx, allow_partial=allow_partial)
+            )
             return semantic
 
         cap = self.root_capability
