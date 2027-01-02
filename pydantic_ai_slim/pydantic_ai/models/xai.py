@@ -721,6 +721,8 @@ class XaiModel(Model[AsyncClient]):
         Attaching to the preceding assistant message keeps an encrypted reasoning trace grouped with
         the tool calls it produced, matching `xai_sdk`'s `Chat.append`. A replayed server-side tool
         result is a tool message, which a following call must not be attached to.
+
+        Returns the copy of `tool_call` stored in the message: change that one to change what is sent.
         """
         if messages and messages[-1].role == chat_types.chat_pb2.MessageRole.ROLE_ASSISTANT:
             messages[-1].tool_calls.append(tool_call)
