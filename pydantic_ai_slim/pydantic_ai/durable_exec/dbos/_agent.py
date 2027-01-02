@@ -173,7 +173,9 @@ class DBOSAgent(WrapperAgent[AgentDepsT, OutputDataT], DBOSConfiguredInstance):
             mcp_step_config: The base DBOS step config to use for MCP server steps. If no config is provided, use the default settings of DBOS.
             model_step_config: The DBOS step config to use for model request steps. If no config is provided, use the default settings of DBOS.
             parallel_execution_mode: The mode for executing tool calls:
-                - 'parallel_ordered_events' (default): Run tool calls in parallel, but events are emitted in order, after all calls complete.
+                - 'parallel_ordered_events' (default): Run tool calls in parallel, but emit function-tool result
+                  events in call order, after all calls complete. Events a tool emits with `ctx.emit` still stream
+                  as emitted.
                 - 'sequential': Run tool calls one at a time in order.
         """
         super().__init__(wrapped)
