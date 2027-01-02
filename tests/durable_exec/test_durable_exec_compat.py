@@ -1382,11 +1382,18 @@ def test_loaded_events_do_not_compare_the_values_a_part_holds() -> None:
     """Not a VCR test: only a value built in Python can refuse comparison."""
     timestamp = datetime(2026, 1, 1, tzinfo=UTC)
     metadata = _Incomparable([1])
-    for tool_kind, expected in ((None, ToolReturnPart), (_stock_kind.id, _StockReturnPart)):
+    plain: dict[str, object] = {'in_stock': True}
+    # Promotion reads `content`, so the value has to load from there too, not only from `metadata`.
+    holding: dict[str, object] = {'in_stock': True, 'handle': _Incomparable([1])}
+    for tool_kind, content, expected in (
+        (None, plain, ToolReturnPart),
+        (_stock_kind.id, plain, _StockReturnPart),
+        (_stock_kind.id, holding, _StockReturnPart),
+    ):
         part: dict[str, object] = {
             'part_kind': 'tool-return',
             'tool_name': 'check_stock',
-            'content': {'in_stock': True},
+            'content': content,
             'tool_call_id': 'c',
             'tool_kind': tool_kind,
             'metadata': metadata,
@@ -1397,7 +1404,7 @@ def test_loaded_events_do_not_compare_the_values_a_part_holds() -> None:
         built = FunctionToolResultEvent(
             part=ToolReturnPart(
                 'check_stock',
-                {'in_stock': True},
+                content,
                 tool_call_id='c',
                 tool_kind=tool_kind,
                 metadata=metadata,
