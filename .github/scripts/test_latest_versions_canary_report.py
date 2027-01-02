@@ -656,7 +656,8 @@ def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: 
             UNION: expected_pythons
         }
         assert observation.complete == (len(subset) == len(all_names))
-        assert report.read_moved(reports) == {python: ['anthropic  0.60.0 -> 0.70.0'] for python in expected_pythons}
+        with_lists = {python for python, name in subset if 'all-extras' in name}
+        assert report.read_moved(reports) == {python: ['anthropic  0.60.0 -> 0.70.0'] for python in with_lists}
 
 
 def test_unexpected_leg_cannot_stand_in_for_a_missing_shard(tmp_path: Path, root: Path):
@@ -898,10 +899,8 @@ def test_moved_dependencies_are_merged_across_the_all_extras_shards(tmp_path: Pa
     write_leg(reports, '3.11', suite='durable-exec', moved='sentence-transformers  5.2.0 -> (not installed)\n')
     write_leg(reports, '3.15', suite='durable-exec', moved='openai  2.0.0 -> 3.0.0\n')
 
-    assert report.read_moved(reports) == {
-        '3.11': ['anthropic  0.60.0 -> 0.70.0', 'openai  2.0.0 -> 3.0.0'],
-        '3.15': ['openai  2.0.0 -> 3.0.0'],
-    }
+    # Python 3.15 has no `all-extras` list, so it shows none.
+    assert report.read_moved(reports) == {'3.11': ['anthropic  0.60.0 -> 0.70.0', 'openai  2.0.0 -> 3.0.0']}
 
 
 def test_new_signature_files_one_labeled_issue_with_fenced_evidence(tmp_path: Path, root: Path):

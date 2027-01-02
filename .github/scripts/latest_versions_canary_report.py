@@ -492,30 +492,25 @@ def _fenced(lines: list[str]) -> str:
 
 
 def read_moved(reports: Path, resolution: Resolution = Resolution()) -> dict[str, list[str]]:
-    """The dependencies that moved past `uv.lock` on each Python version, merged across its `all-extras` shards.
-
-    A version with no `all-extras` report falls back to its other suites'.
-    """
-    # The other suites skip `sentence-transformers`, so their reports list it as not installed.
+    """The dependencies that moved past `uv.lock` on each Python version, merged across its `all-extras` shards."""
     if _resolve_failure(resolution) is not None:
         return {}
     # Each row is keyed by its words, as a report pads its columns to its own longest name.
     all_extras: dict[str, dict[str, str]] = {}
-    reduced: dict[str, dict[str, str]] = {}
     for python, suite, leg, outcome in _legs(reports, resolution.attempt):
-        if outcome is None and resolution.attempt is not None:
+        if not suite.startswith('all-extras') or (outcome is None and resolution.attempt is not None):
             continue
         try:
             lines = _read(leg / 'moved.txt').decode(errors='replace').splitlines()
         except OSError:
             continue
-        rows = (all_extras if suite.startswith('all-extras') else reduced).setdefault(python, {})
+        rows = all_extras.setdefault(python, {})
         for line in lines:
             if line.strip():
                 row = _first_line(line)
                 rows.setdefault(' '.join(row.split()), row)
     moved: dict[str, list[str]] = {}
-    for python, rows in sorted({**reduced, **all_extras}.items()):
+    for python, rows in sorted(all_extras.items()):
         lines = list(rows.values())
         moved[python] = lines[:_MOVED_LINE_LIMIT]
         if len(lines) > _MOVED_LINE_LIMIT:
