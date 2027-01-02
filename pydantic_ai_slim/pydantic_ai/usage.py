@@ -4,7 +4,7 @@ import dataclasses
 import warnings
 from copy import copy
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import cache
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -23,7 +23,7 @@ from ._warnings import (
     UsageExtractionFailedWarning,
     UsageLimitUnavailableWarning,
 )
-from .exceptions import UsageLimitExceeded
+from .exceptions import UsageLimitExceeded, UserError
 
 __all__ = 'RequestUsage', 'RunUsage', 'UsageLimits'
 
@@ -574,7 +574,7 @@ class UsageLimits:
     """
 
     cost_limit: Decimal | None = None
-    """The maximum cost allowed in USD."""
+    """The maximum cost allowed in USD. Must not be NaN."""
     request_limit: int | None = 50
     """The maximum number of model responses committed to the run's history, as counted by [`RunUsage.requests`][pydantic_ai.usage.RunUsage.requests].
 
@@ -630,6 +630,18 @@ class UsageLimits:
     - Bedrock Converse
     - OpenAI Responses
     """
+
+    def __post_init__(self) -> None:
+        # Only NaN differs from itself. Comparing rather than converting leaves every other number an untyped
+        # caller can pass (`int`, `float`, `Fraction`) as it is. A signaling NaN raises on comparison.
+        try:
+            is_nan = self.cost_limit != self.cost_limit
+        except InvalidOperation:
+            is_nan = True
+        if is_nan:
+            raise UserError(
+                f'`cost_limit` must not be NaN, got {self.cost_limit!r}. Pass a number, or `None` for no cost limit.'
+            )
 
     def has_token_limits(self) -> bool:
         """Returns `True` if this instance places any limits on token counts.
