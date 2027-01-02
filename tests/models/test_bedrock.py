@@ -9075,16 +9075,18 @@ def test_bedrock_minimax_recursive_output_schema_keeps_root_ref():
     )
     model = BedrockConverseModel('minimax.minimax-m2', provider=provider)
 
-    params = model.customize_request_parameters(
-        ModelRequestParameters(
-            output_mode='native',
-            output_object=OutputObjectDefinition(json_schema=_RecursiveNode.model_json_schema()),
+    try:
+        params = model.customize_request_parameters(
+            ModelRequestParameters(
+                output_mode='native',
+                output_object=OutputObjectDefinition(json_schema=_RecursiveNode.model_json_schema()),
+            )
         )
-    )
 
-    assert params.output_object is not None
-    assert params.output_object.json_schema.keys() == {'$defs', '$ref'}
-    provider.client.close()
+        assert params.output_object is not None
+        assert params.output_object.json_schema.keys() == {'$defs', '$ref'}
+    finally:
+        provider.client.close()
 
 
 @pytest.fixture
@@ -9094,6 +9096,7 @@ def single_attempt_bedrock_provider(env: TestEnv) -> Iterator[BedrockProvider]:
     The session-scoped `bedrock_provider` can't be used: an earlier test may already have built its client.
     """
     env.set('AWS_MAX_ATTEMPTS', '1')
+    env.remove('AWS_BEARER_TOKEN_BEDROCK')
     # The dummy keys are for playback; recording reads the real ones from the environment.
     provider = BedrockProvider(
         region_name='us-east-1',

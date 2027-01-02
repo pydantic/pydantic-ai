@@ -228,10 +228,7 @@ class _BedrockMiniMaxJsonSchemaTransformer(
             return schema
         defs: dict[str, JsonSchema] = schema['$defs']
         root_key = definition_key(schema['$ref'], defs)
-        root = defs.get(root_key)
-        if root is None or root.get('type') != 'object':
-            return schema
-        root = deepcopy(root)
+        root = deepcopy(defs[root_key])
         # The definition stays when a `$ref` points at it or into it: the third `/` segment of `#/$defs/<name>/...` is
         # the definition's name.
         if not any(
