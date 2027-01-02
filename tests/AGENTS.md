@@ -149,6 +149,12 @@ For detailed workflows see `.claude/skills/testing-skill/SKILL.md`.
 
 Every cassette must be recorded by its own test. A cassette at `tests/<dir>/cassettes/<file_stem>/<test>.yaml` comes from a `--record-mode=rewrite` run of `<test>` in `tests/<dir>/<file_stem>.py`. Never copy a cassette from another test, and never edit its requests or responses by hand: replay would then test the code against an exchange no provider produced. To replay one recording in several tests, name it with `@pytest.mark.vcr('<name>.yaml')` and say why in the docstring.
 
+When you record a Temporal history, pass an explicit neutral `identity` to the `Worker` and to the client
+that starts the run, as `tests/harness/skills/temporal_main_recorded_name_clash.py` does. When the run
+starts through `env.client`, pass it to `WorkflowEnvironment.start_time_skipping` or `start_local`. The
+default identity is `<pid>@<host>`, so the fixture would publish your machine's name. Check any other
+durable-execution recording for your host name before you commit it.
+
 ### Realtime WebSocket and LiveKit cassettes
 
 Realtime cassettes live in `tests/realtime/cassettes/<module>/<test>.yaml`. Record them with
@@ -317,6 +323,14 @@ When `PYTEST_COLLECT_BUDGET_SECONDS` is set (on the same CI leg and events), a t
 - A module-level `READINESS_WAIT_TIMEOUT`. Import the shared one from `tests/_timeouts.py`
 - A port read from a socket bound to port 0 and used after that socket closes. Take one from `reserve_loopback_port()` in `tests/_ports.py`, or hand the bound socket to the server
 - A wait on the real clock whose delay or timeout is a number written in the test module, or a loop that sleeps. When the real wait is what the test proves, mark the line with `# real-wait: <reason>`, at its end or on the line above
+
+### Rewriting `assert`s before the workers start
+
+In CI, `tests/assert_prewarm.py` writes pytest's rewritten `.pyc` files before the `pytest-xdist` workers start, so
+that the workers don't each rewrite the same modules. The `assert prewarm:` line in the job log gives its duration,
+which the `worker startup and collection` time includes. If it fails, the run is unchanged and the job gets an
+`assert prewarm failed` warning: a pytest upgrade that changes the private functions it uses shows up there, and in
+`tests/test_assert_prewarm.py`.
 
 ### Reading the session telemetry
 

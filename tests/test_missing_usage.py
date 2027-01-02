@@ -453,9 +453,7 @@ def huggingface_model(omit_usage: bool, monkeypatch: pytest.MonkeyPatch) -> Mode
             else ChatCompletionOutputUsage(completion_tokens=0, prompt_tokens=0, total_tokens=0),
         }
     )
-    return HuggingFaceModel(
-        'hf-model', provider=HuggingFaceProvider(hf_client=MockHuggingFace.create_mock(completion), api_key='x')
-    )
+    return HuggingFaceModel('hf-model', provider=HuggingFaceProvider(hf_client=MockHuggingFace.create_mock(completion)))
 
 
 def huggingface_stream_model(omit_usage: bool, monkeypatch: pytest.MonkeyPatch) -> Model:
@@ -474,7 +472,7 @@ def huggingface_stream_model(omit_usage: bool, monkeypatch: pytest.MonkeyPatch) 
         else ChatCompletionStreamOutputUsage(completion_tokens=0, prompt_tokens=0, total_tokens=0),
     )
     return HuggingFaceModel(
-        'hf-model', provider=HuggingFaceProvider(hf_client=MockHuggingFace.create_stream_mock([chunk]), api_key='x')
+        'hf-model', provider=HuggingFaceProvider(hf_client=MockHuggingFace.create_stream_mock([chunk]))
     )
 
 

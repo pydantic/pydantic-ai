@@ -783,6 +783,21 @@ async def attach_conversation_workspace(
             return
 
 
+def unavailable_workspace(
+    plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
+) -> WorkspaceRef | None:
+    """The workspace off this machine that `messages` works in and Pax can't open from `plugins`, so `!` is refused.
+
+    Capability functions are not called to find one.
+    """
+    ref = latest_workspace_ref(messages)
+    if ref is None or ref.provider == local_workspace_provider():
+        return None
+    if _conversation_supplies(plugins, messages) or unreachable_workspace(plugins, messages) is not None:
+        return None
+    return ref
+
+
 def unreachable_workspace(
     plugins: Sequence[AgentCapability[DepsT]], messages: Sequence[ModelMessage]
 ) -> AbstractCapability[DepsT] | None:
@@ -1393,7 +1408,9 @@ def _submodule_paths(working_dir: Path) -> list[str]:
             '--get-regexp',
             r'^submodule\..*\.path$',
         ]
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=without_api_keys(os.environ)
+        ) as process:
             timer = threading.Timer(10, process.kill)
             timer.start()
             try:

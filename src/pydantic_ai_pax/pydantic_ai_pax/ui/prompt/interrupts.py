@@ -22,6 +22,42 @@ InterruptStage: TypeAlias = CancelStage | Literal['']
 STILL_INTERRUPTING = 'Still interrupting'
 """How the notice for a repeat Esc during cleanup starts, so it can be told apart and cleared."""
 
+SHUTDOWN_LIMIT = 8.0
+"""Seconds from the first signal until the process exits, finished or not.
+
+More than the five seconds one stuck cleanup step may take, such as closing the model, and less than the ten
+that `docker stop` waits before it kills.
+
+With no signal, once a repaint finds the terminal gone, it is also how long `Interrupts.run` waits for a cancelled
+operation to clean up.
+"""
+
+
+async def _wait_out_cleanup(task: asyncio.Task[None], *, terminal_gone: asyncio.Event) -> None:
+    """Wait for the cleanup of the cancelled `task`, until `SHUTDOWN_LIMIT` seconds after `terminal_gone` is set.
+
+    It does not cancel `task` again, which would pierce a shield it holds. The shield here stops anyio re-cancelling
+    this wait on every await; a plain `Task.cancel` still lands and is absorbed.
+    """
+    loop = asyncio.get_running_loop()
+    deadline: float | None = None
+    with anyio.CancelScope(shield=True):
+        gone = asyncio.create_task(terminal_gone.wait())
+        while not task.done():
+            if deadline is None and terminal_gone.is_set():
+                deadline = loop.time() + SHUTDOWN_LIMIT
+            if deadline is not None and loop.time() >= deadline:
+                break
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait(
+                    {task, gone} if deadline is None else {task},
+                    timeout=None if deadline is None else deadline - loop.time(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+        gone.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await gone
+
 
 class Interrupts:
     """Cancel one operation, or request exit on a second press within two seconds."""
@@ -39,6 +75,8 @@ class Interrupts:
         """Called when the newest operation's interrupting state or cleanup stage changes."""
         self._last: float | None = None
         self.exit_requested = False
+        self.terminal_gone = asyncio.Event()
+        """Set once a repaint finds the terminal closed, so no key can cancel a stuck cleanup again."""
         self.last_hold = True
         """Whether the operation `run` last returned `False` for was cancelled to hold the session's wake-ups.
 
@@ -172,12 +210,7 @@ class Interrupts:
             except asyncio.CancelledError:
                 entry.external = True
                 cancel(False, True)
-                # Wait out its cleanup without cancelling it again, which would pierce a shield it holds. The shield
-                # stops anyio re-cancelling this wait on every await; a plain `Task.cancel` still lands and is absorbed.
-                with anyio.CancelScope(shield=True):
-                    while not task.done():
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await asyncio.wait({task})
+                await _wait_out_cleanup(task, terminal_gone=self.terminal_gone)
                 raise
             if entry.interrupted and task.cancelled():
                 self.last_hold = entry.hold
@@ -200,7 +233,7 @@ class Interrupts:
             # Taken before and replaced since: leave that place in the chain before taking the top.
             self._give(handler)
             if not _TAKEN:
-                _stop_waking = _wake(handler.loop)
+                _stop_waking = wake_on_signals(handler.loop)
             handler.previous = signal.getsignal(signal.SIGINT)
             signal.signal(signal.SIGINT, handler.handle)
             _TAKEN.append(handler)
@@ -247,7 +280,7 @@ class _Handler:
     """What Ctrl+C did before `handle` took it."""
 
 
-def _wake(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
+def wake_on_signals(loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
     """Make a signal wake `loop` until the returned function is called.
 
     Python runs a signal handler only between bytecodes, so Ctrl+C landing as the loop blocks in its
@@ -294,8 +327,8 @@ _TAKEN: list[_Handler] = []
 
 
 def _no_wakeup() -> None:
-    """Undo nothing: `_wake` set no wakeup fd of its own."""
+    """Undo nothing: `wake_on_signals` set no wakeup fd of its own."""
 
 
 _stop_waking: Callable[[], None] = _no_wakeup
-"""Undoes the `_wake` of the loop of the handlers in `_TAKEN`, which all run on the main thread's loop."""
+"""Undoes the `wake_on_signals` of the loop of the handlers in `_TAKEN`, which all run on the main thread's loop."""

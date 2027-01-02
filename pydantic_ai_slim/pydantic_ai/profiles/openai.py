@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from .._json_schema import (
+    DEFINITION_KEYS,
     InlineDefsJsonSchemaTransformer,
     JsonSchema,
     JsonSchemaTransformer,
@@ -1137,13 +1138,29 @@ class OpenAIJsonSchemaTransformer(JsonSchemaTransformer):
         # For recursive models, we need to tweak the schema to make it compatible with strict mode.
         # Because the following should never change the semantics of the schema we apply it unconditionally.
         if self.root_ref is not None:
-            result.pop('$ref', None)  # We replace references to the self.root_ref with just '#' in the transform method
-            root_key = _definition_key(self.root_ref, self.defs)
-            root_schema = self.defs.get(root_key)
-            assert not isinstance(root_schema, bool)
-            result.update(root_schema or {})
+            self._merge_root_definition(result, self.root_ref)
 
         return result
+
+    def _merge_root_definition(self, result: JsonSchema, root_ref: str) -> None:
+        """Replace the root `$ref` of the walked schema `result` with the content of the definition it names."""
+        result.pop('$ref', None)  # We replace references to the root_ref with just '#' in the transform method
+        # A transformer that inlines definitions has already written a `definitions` root out.
+        if not self.prefer_inlined_defs and root_ref.startswith('#/definitions/'):
+            definition = resolve_json_pointer(result, root_ref)
+            # The root keeps the document's `definitions` and `$defs` maps, which `$ref`s are resolved against.
+            if isinstance(definition, dict) and (
+                content := {k: v for k, v in definition.items() if k not in DEFINITION_KEYS}
+            ):
+                # `transform()` moves a `$ref` that has keys next to it, `definitions` included, into `anyOf`. Beside
+                # the root's own content, that `anyOf` would only require the root to match itself.
+                if result.get('anyOf') == [{'$ref': '#'}]:
+                    del result['anyOf']
+                result.update(content)
+        else:
+            root_schema = self.defs.get(_definition_key(root_ref, self.defs))
+            assert not isinstance(root_schema, bool)
+            result.update(root_schema or {})
 
     def transform(self, schema: JsonSchema) -> JsonSchema:
         # Remove unnecessary keys

@@ -125,7 +125,7 @@ A tool that joins the run after its first model request, however it got there, i
 !!! note "Sharing a `Tool` between toolsets and agents"
     A toolset currently writes its defaults onto each [`Tool`][pydantic_ai.tools.Tool] instance it adds, so every other toolset or agent holding the same `Tool` lists it with them too ([#12617](https://github.com/pydantic/pydantic-ai/issues/12617)):
 
-    - `strict`, `include_return_schema`, `max_retries` and `durable`, when the `Tool` leaves them unset.
+    - `strict`, `include_return_schema`, `max_retries`, `durable` and `ui_visibility`, when the `Tool` leaves them unset.
     - `sequential`, `defer_loading` and `requires_approval`, when the toolset sets them to `True`.
     - `metadata`, merged into the `Tool`'s own, whose keys take precedence.
 
@@ -418,6 +418,8 @@ _(This example is complete, it can be run "as is")_
 ### Renaming Tools
 
 [`RenamedToolset`][pydantic_ai.toolsets.RenamedToolset] wraps a toolset and lets you rename tools using a dictionary mapping new names to original names. This is useful when the names provided by a toolset are ambiguous or would conflict with tools defined by other toolsets, but [prefixing them](#prefixing-tool-names) creates a name that is unnecessarily long or could be confusing to the model.
+
+Each tool can have only one new name: if several point to the same original tool, only the last one is used and a `UserWarning` names the others when the tools are listed.
 
 To chain transformations, call [`renamed()`][pydantic_ai.toolsets.AbstractToolset.renamed] on any toolset.
 

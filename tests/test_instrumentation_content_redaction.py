@@ -25,17 +25,29 @@ import base64
 import inspect
 import json
 import os
+import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from types import SimpleNamespace
+from typing import Annotated, Any, Literal, cast
 
 import httpx
 import httpx2
 import pytest
 from inline_snapshot import snapshot
 from opentelemetry.context import Context
-from pydantic import BaseModel, TypeAdapter, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PlainSerializer,
+    TypeAdapter,
+    ValidationInfo,
+    computed_field,
+    field_validator,
+    model_serializer,
+)
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import (
     Agent,
@@ -45,10 +57,12 @@ from pydantic_ai import (
     DeferredToolResults,
     ExternalToolset,
     FunctionToolset,
+    ImageUrl,
     ModelMessage,
     ModelRequest,
     ModelResponse,
     RunContext,
+    TextOutput,
     TextPart,
     ToolApproved,
     ToolCallPart,
@@ -80,8 +94,12 @@ from pydantic_ai.capabilities import (
 from pydantic_ai.capabilities.instrumentation import Instrumentation
 from pydantic_ai.capabilities.mcp import MCP
 from pydantic_ai.direct import model_request
+from pydantic_ai.embeddings import EmbeddingSettings, InstrumentedEmbeddingModel, TestEmbeddingModel
 from pydantic_ai.exceptions import ModelHTTPError, ModelRetry, ToolFailed, UnexpectedModelBehavior
+from pydantic_ai.images import ImageGenerationSettings, InstrumentedImageGenerationModel, TestImageGenerationModel
 from pydantic_ai.messages import (
+    BinaryContent,
+    CompactionRecord,
     DataCapabilityPart,
     ImportedSource,
     InstructionCapabilityPart,
@@ -106,6 +124,7 @@ from pydantic_ai.output import PromptedOutput
 from pydantic_ai.realtime import RealtimeModelSettings
 from pydantic_ai.realtime.codec import InputTranscript, OutputTranscript, ResponseDone, ToolCall
 from pydantic_ai.tools import Tool, ToolDefinition
+from pydantic_ai.transcription import InstrumentedTranscriptionModel, TestTranscriptionModel, TranscriptionSettings
 from pydantic_ai.workspaces import (
     CommandResult,
     LocalWorkspaceBackend,
@@ -344,6 +363,369 @@ async def test_span_metadata_keys_copy_only_the_named_keys_without_content() -> 
     )
 
 
+class _HidesField(BaseModel):
+    data: object
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+class _PlainObject:
+    def __repr__(self) -> str:
+        return 'PlainObject()'
+
+
+class _DumpRaises(BaseModel):
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+    @model_serializer
+    def refuse(self) -> str:
+        raise ValueError('refused')
+
+
+@pydantic_dataclass
+class _HidesFieldDataclass:
+    data: object
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+class _HidesFromRepr(BaseModel):
+    data: object = int
+    token: str = Field(default='SENTINEL-token', repr=False)
+
+
+class _RefersToItself(BaseModel):
+    child: object = None
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+def _circular_model() -> _RefersToItself:
+    model = _RefersToItself()
+    model.child = model
+    return model
+
+
+class _StrRaises:
+    def __str__(self) -> str:
+        raise RuntimeError('no text')
+
+
+def _circular_dict() -> dict[str, object]:
+    value: dict[str, object] = {'data': int}
+    value['self'] = value
+    return value
+
+
+def _circular_list() -> list[object]:
+    value: list[object] = [_HidesField(data=int)]
+    value.append(value)
+    return value
+
+
+class _Holds(BaseModel, extra='allow'):
+    data: object
+    held: object = None
+
+
+class _HidesFieldInSet(BaseModel, frozen=True):
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+class _HidesFieldIf(BaseModel):
+    data: object = int
+    hidden: str = Field(default='SENTINEL-excluded', exclude_if=lambda _: True)
+
+
+@dataclass
+class _HidesFieldStandardDataclass:
+    data: object = int
+    hidden: Annotated[str, Field(exclude=True)] = 'SENTINEL-excluded'
+
+
+@dataclass
+class _HidesFieldByDefault:
+    data: object = int
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+@dataclass(slots=True)
+class _SlotsDataclass:
+    data: object
+
+
+@pydantic_dataclass
+class _UserImageUrl(ImageUrl):
+    pass
+
+
+@pydantic_dataclass
+class _HidesFieldImageUrl(ImageUrl):
+    hidden: str = Field(default='SENTINEL-excluded', exclude=True)
+
+
+@dataclass(slots=True)
+class _UnsetSlot:
+    data: int = 1
+    unset: int = field(init=False, repr=False)
+
+
+@dataclass
+class _ExcludedInMetadata:
+    hidden: str = field(default='SENTINEL-excluded', metadata={'exclude': True})
+
+
+class _ComputesModel(BaseModel):
+    data: object = int
+
+    @computed_field
+    @property
+    def inner(self) -> _HidesField:
+        return _HidesField(data=1)
+
+
+class _ReadsInSerializer(BaseModel):
+    data: object = int
+    items: Annotated[object, PlainSerializer(list)]
+
+
+def _recorded_attribute(exporter: InMemorySpanExporter, name: str) -> object:
+    """The decoded value of attribute `name` on the only root span."""
+    (recorded,) = [(span.attributes or {}).get(name) for span in exporter.get_finished_spans() if span.parent is None]
+    assert isinstance(recorded, str)
+    return json.loads(recorded)
+
+
+async def _recorded_run_metadata(value: object) -> object:
+    """What the agent run span records for run metadata holding `value`."""
+    settings, exporter = redacted_setup(include_content=True)
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings)])
+    await agent.run('go', metadata={'value': value})
+    return _recorded_attribute(exporter, 'metadata')
+
+
+async def _recorded_final_result(value: object) -> object:
+    """What the agent run span records for a run whose output function returns `value`."""
+    settings, exporter = redacted_setup(include_content=True)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('done')])
+
+    def produce(text: str) -> object:
+        return value
+
+    agent = Agent(FunctionModel(respond), output_type=TextOutput(produce), capabilities=[Instrumentation(settings)])
+    result = await agent.run('go')
+    assert result.output is value
+    return _recorded_attribute(exporter, 'final_result')
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        pytest.param(_HidesField(data=int), id='top-level'),
+        pytest.param([_HidesField(data=int)], id='list'),
+        pytest.param({'inner': ((_HidesField(data=int),),)}, id='dict-and-tuples'),
+        pytest.param({_HidesFieldInSet(), int}, id='set'),
+        pytest.param(frozenset({_HidesFieldInSet(), int}), id='frozenset'),
+        pytest.param({_HidesFieldInSet(): int}, id='dict-key'),
+        pytest.param(_Holds(data=int, held=[_HidesField(data=1)]), id='nested-in-model'),
+        pytest.param(_Holds.model_validate({'data': int, 'extra': _HidesField(data=1)}), id='model-extra'),
+        pytest.param(_HidesFieldIf(), id='exclude-if'),
+        pytest.param(_HidesFieldDataclass(data=int), id='pydantic-dataclass'),
+        pytest.param(_SlotsDataclass([_HidesField(data=int)]), id='held-by-dataclass'),
+        pytest.param([_UnsetSlot(), _HidesField(data=int)], id='beside-unset-slot'),
+        pytest.param(_HidesField(data=b'\xff'), id='non-utf8-bytes'),
+        pytest.param(_circular_model(), id='circular-model'),
+        pytest.param(_circular_list(), id='circular-list'),
+        pytest.param(_DumpRaises(), id='dump-raises'),
+        pytest.param([_HidesFieldImageUrl(url='https://example.com/a.png'), int], id='subclass-of-framework-type'),
+        pytest.param(
+            [ToolDefinition(name='lookup', metadata={'held': _HidesField(data=1)}), int], id='in-framework-type'
+        ),
+    ],
+)
+async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type(value: object) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    assert await _recorded_run_metadata(value) == 'Unable to serialize: dict'
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        pytest.param(_PlainObject(), id='plain-object'),
+        pytest.param([ValueError('boom')], id='exception-in-list'),
+        pytest.param(_Holds(data=int), id='model-holding-type'),
+        pytest.param(_Holds(data=b'\xff'), id='non-utf8-bytes-in-model'),
+        pytest.param(_HidesFromRepr(), id='repr-false-field'),
+        pytest.param([_Holds(data=int), _Holds(data=int)], id='same-class-twice'),
+        pytest.param(_circular_dict(), id='circular-dict'),
+        pytest.param([int, iter([1, 2])], id='iterator-after-type'),
+        pytest.param([_UnsetSlot(), int], id='unset-slot'),
+        pytest.param([ModelRequestParameters(function_tools=[ToolDefinition(name='lookup')]), int], id='parameters'),
+        pytest.param([BinaryContent(b'audio', media_type='audio/wav'), int], id='media-part'),
+        pytest.param([_UserImageUrl(url='https://example.com/a.png'), int], id='subclass-adding-no-field'),
+        pytest.param(
+            [
+                CompactionRecord(
+                    part=CompactionPart(content='summary'),
+                    handler='handler',
+                    reason='manual',
+                    model_name='model',
+                    provider_name='provider',
+                    part_message_index=0,
+                    part_index=0,
+                    messages_before=1,
+                    messages_after=1,
+                    kept_from=0,
+                    replaced=[],
+                ),
+                int,
+            ],
+            id='compaction-record',
+        ),
+    ],
+)
+async def test_unserializable_value_without_excluded_fields_is_recorded_as_its_str(value: object) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    recorded = await _recorded_run_metadata(value)
+
+    assert recorded == str({'value': value})
+    assert 'SENTINEL' not in str(recorded)
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        pytest.param([_HidesFieldStandardDataclass(), int], id='dataclass-annotated'),
+        pytest.param([_HidesFieldByDefault(), int], id='dataclass-default'),
+        pytest.param([_ExcludedInMetadata(), int], id='dataclass-metadata'),
+        pytest.param(_ComputesModel(), id='computed-field'),
+    ],
+)
+async def test_unserializable_value_keeps_exclusions_the_fallback_does_not_read(value: object) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    assert await _recorded_run_metadata(value) == str({'value': value})
+
+
+async def test_unserializable_value_with_a_conditionally_excluded_computed_field_is_recorded_as_its_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    # `computed_field` accepts `exclude_if` only from pydantic 2.13, so the field's info is stood in for.
+    monkeypatch.setitem(
+        _ComputesModel.__pydantic_computed_fields__,
+        'inner',
+        SimpleNamespace(exclude_if=bool),
+    )
+
+    assert await _recorded_run_metadata(_ComputesModel()) == 'Unable to serialize: dict'
+
+
+async def test_unserializable_value_that_cannot_be_checked_is_recorded_as_its_type() -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    # Built without validation, so it has no `__pydantic_extra__` to read.
+    unbuilt = _Holds.__new__(_Holds)
+
+    assert await _recorded_run_metadata([int, unbuilt]) == 'Unable to serialize: dict'
+
+
+async def test_unserializable_value_itself_is_recorded_as_its_str() -> None:
+    """Not a VCR test: the value is an output function's return, which no provider sees."""
+    assert await _recorded_final_result(ValueError('boom')) == snapshot('boom')
+    assert await _recorded_final_result([ValueError('boom')]) == snapshot("[ValueError('boom')]")
+    assert await _recorded_final_result(_StrRaises()) == snapshot('Unable to serialize: no text')
+
+
+async def test_recording_an_unserializable_value_does_not_run_its_serializers() -> None:
+    """Not a VCR test: the value is run metadata, which no provider sees."""
+    items = iter([1, 2])
+
+    await _recorded_run_metadata(_ReadsInSerializer(items=items))
+
+    assert list(items) == [1, 2]
+
+
+async def _run_image_generation(value: list[object]) -> None:
+    traced, _ = redacted_setup(include_content=True)
+    model = InstrumentedImageGenerationModel(TestImageGenerationModel(), options=traced)
+    settings: ImageGenerationSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
+    await model.generate('a kiwi', settings=settings)
+
+
+async def _run_transcription(value: list[object]) -> None:
+    traced, _ = redacted_setup(include_content=True)
+    model = InstrumentedTranscriptionModel(TestTranscriptionModel(), options=traced)
+    settings: TranscriptionSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
+    await model.transcribe(BinaryContent(b'audio', media_type='audio/wav'), settings=settings)
+
+
+async def _run_realtime_settings(value: list[object]) -> None:
+    traced, _ = redacted_setup(include_content=True)
+    agent = Agent(capabilities=[Instrumentation(traced)])
+    settings: RealtimeModelSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
+    model = FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))
+    async with agent.realtime(model, model_settings=settings).session() as session:
+        _ = [event async for event in session]
+
+
+async def _run_realtime_metadata(value: list[object]) -> None:
+    traced, _ = redacted_setup(include_content=True)
+    agent = Agent(capabilities=[Instrumentation(traced)], metadata={'value': value})
+    async with agent.realtime(FakeRealtimeModel(FakeRealtimeConnection([ResponseDone()]))).session() as session:
+        _ = [event async for event in session]
+
+
+async def _run_output_function(value: list[object]) -> None:
+    await _recorded_final_result(value)
+
+
+async def _run_with_metadata(value: list[object]) -> None:
+    await _recorded_run_metadata(value)
+
+
+@pytest.mark.parametrize(
+    'run',
+    [
+        _run_image_generation,
+        _run_transcription,
+        _run_realtime_settings,
+        _run_realtime_metadata,
+        _run_output_function,
+        _run_with_metadata,
+    ],
+)
+async def test_recording_an_unserializable_value_does_not_consume_its_iterator(
+    run: Callable[[list[object]], Awaitable[None]],
+) -> None:
+    """Not a VCR test: the claim is about what recording a value does locally, against test doubles."""
+    items = iter([1, 2])
+
+    await run([int, items])
+
+    assert list(items) == [1, 2]
+
+
+async def _recorded_embedding_settings(value: object) -> object:
+    traced, exporter = redacted_setup(include_content=True)
+    model = InstrumentedEmbeddingModel(TestEmbeddingModel(), traced)
+    settings: EmbeddingSettings = {'custom': value}  # pyright: ignore[reportAssignmentType]
+    await model.embed('hello', input_type='query', settings=settings)
+    return _recorded_attribute(exporter, 'embedding_settings')
+
+
+async def test_embedding_settings_are_recorded_without_excluded_fields() -> None:
+    """Not a VCR test: the claim is about the recorded span, against a test embedding model."""
+    assert await _recorded_embedding_settings(_HidesField(data=int)) == snapshot('Unable to serialize: dict')
+
+
+@pytest.mark.parametrize('first', [int, b'\xff'], ids=['type', 'non-utf8-bytes'])
+async def test_recording_embedding_settings_does_not_consume_their_iterator(first: object) -> None:
+    """Not a VCR test: the claim is about what recording settings does locally, against a test embedding model."""
+    items = iter([1, 2])
+
+    await _recorded_embedding_settings([first, items])
+
+    assert list(items) == [1, 2]
+
+
 def check(exporter: InMemorySpanExporter, include_content: bool, drives: set[str]) -> None:
     """Assert the run exported something, and that it leaked exactly what it should.
 
@@ -447,6 +829,96 @@ def test_request_telemetry_serializes_by_inference_beside_a_native_tool_type_wit
     serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
     assert isinstance(serialized, str)
     assert json.loads(serialized) == serialize_any(parameters)
+
+
+@pytest.mark.parametrize(
+    'siblings,recorded',
+    [pytest.param([], [], id='utf8'), pytest.param([b'\xff'], ['_w=='], id='beside-non-utf8-bytes')],
+)
+def test_serialize_any_emits_no_serializer_warning(siblings: list[bytes], recorded: list[str]) -> None:
+    """A value that doesn't match its schema is recorded without a warning that prints it to the process log.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    class SerializesAsCredentials:
+        __pydantic_serializer__ = Credentials.__pydantic_serializer__
+
+        def __init__(self) -> None:
+            self.token = b'b'
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        assert serialize_any([*siblings, SerializesAsCredentials()]) == [*recorded, {'token': 'b'}]
+
+    assert caught == []
+
+
+@pytest.mark.parametrize(
+    'native_tools',
+    [
+        pytest.param([], id='no-mcp'),
+        pytest.param([MCPServerTool(id='docs', url='https://mcp.example.test/mcp')], id='mcp'),
+    ],
+)
+def test_request_telemetry_emits_no_serializer_warning(native_tools: list[AbstractNativeTool]) -> None:
+    """Request parameters are recorded without a warning that prints a mismatched value to the process log.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    parameters = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='t', metadata={'c': Credentials.model_construct(token=b'b')})],
+        native_tools=native_tools,
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
+
+    assert isinstance(serialized, str)
+    assert json.loads(serialized)['function_tools'][0]['metadata'] == {'c': {'token': 'b'}}
+    assert caught == []
+
+
+def test_tool_span_result_emits_no_serializer_warning() -> None:
+    """Instrumenting a run adds no serializer warning for a tool result that doesn't match its schema.
+
+    Building the request to the model warns about such a value either way, so the uninstrumented run is the baseline.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    def get_credentials():
+        return Credentials.model_construct(token=b'b')
+
+    def run_warnings(capabilities: list[AbstractCapability[object]]) -> list[str]:
+        agent = Agent(TestModel(), tools=[get_credentials], capabilities=capabilities)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            agent.run_sync('go')
+        return [str(warning.message) for warning in caught]
+
+    settings, exporter = redacted_setup(include_content=True)
+    baseline = run_warnings([])
+    assert run_warnings([Instrumentation(settings)]) == baseline
+
+    (result,) = [
+        span.attributes['gen_ai.tool.call.result']
+        for span in exporter.get_finished_spans()
+        if span.attributes and 'gen_ai.tool.call.result' in span.attributes
+    ]
+    assert isinstance(result, str)
+    assert json.loads(result) == {'token': 'b'}
 
 
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:

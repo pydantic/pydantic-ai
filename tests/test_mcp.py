@@ -151,7 +151,7 @@ with try_import() as imports_successful:
     from pydantic import TypeAdapter
 
     from pydantic_ai import _mcp_compat
-    from pydantic_ai._mcp_compat import wire_name
+    from pydantic_ai._mcp_compat import mcp_validated_field, wire_name
 
     # A server that registers no `logging/setLevel` handler: the SDK's own high-level server, whose name differs per generation.
     if _mcp_compat.MCP_SDK_V2:
@@ -796,6 +796,31 @@ def run_context() -> RunContext:
     )
 
 
+class _ReturnItem(BaseModel):
+    name: str
+
+
+class _ReturnPair(BaseModel):
+    first: _ReturnItem
+    second: _ReturnItem
+
+
+class _ReturnDefaulted(BaseModel):
+    result: int = 0
+
+
+class _ReturnClosed(BaseModel, extra='forbid'):
+    result: int = 0
+
+
+class _ReturnExtra(BaseModel, extra='allow'):
+    result: int
+
+
+class _ReturnNode(BaseModel):
+    children: list[_ReturnNode] = []
+
+
 class TestMCPToolsetIntegration:
     """End-to-end coverage against an in-process FastMCP server."""
 
@@ -1357,6 +1382,355 @@ class TestMCPToolsetIntegration:
                     assert mcp_toolset.is_running
                     scope.cancel()
         assert not mcp_toolset.is_running
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
+    async def test_second_native_cancel_at_any_point_of_exit_closes_session(self):
+        """A second `Task.cancel()` while the first one's teardown runs still closes the session and stops the server."""
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            for ticks in itertools.count():  # pragma: no branch
+                entered = asyncio.Event()
+                stopped = asyncio.Event()
+
+                @asynccontextmanager
+                async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+                    try:
+                        yield {}
+                    finally:
+                        stopped.set()
+
+                toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+
+                async def run() -> None:
+                    async with toolset:
+                        entered.set()
+                        await asyncio.Event().wait()
+
+                task = asyncio.create_task(run())
+                await entered.wait()
+                task.cancel()
+                # real-wait: each iteration yields one scheduler tick, so the teardown is cancelled at every tick
+                for _ in range(ticks):
+                    await asyncio.sleep(0)
+                # Once the teardown outruns the ticks there's no second cancel left to send.
+                torn_down = task.done()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not toolset.is_running
+                await stopped.wait()
+                assert not toolset.client.is_connected()
+                async with toolset:
+                    assert toolset.client.is_connected()
+                if torn_down:
+                    break
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
+    async def test_exit_leaving_other_users_does_not_wait_for_their_connect(self):
+        """An exit that isn't the last one returns while another user's connect never finishes."""
+        connecting = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            connecting.set()
+            await asyncio.Event().wait()
+            yield {}  # pragma: no cover
+
+        toolset = MCPToolset(
+            FastMCP('server', lifespan=lifespan),
+            id='hung',
+            tools=[mcp_types.Tool.model_validate({'name': 'ping', 'inputSchema': {'type': 'object'}})],
+            init_timeout=None,
+        )
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await toolset.__aenter__()
+            user = asyncio.create_task(toolset.direct_call_tool('ping', {}))
+            await connecting.wait()
+        exiting = asyncio.create_task(toolset.__aexit__(None, None, None))
+        try:
+            done, _ = await asyncio.wait((exiting,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+        finally:
+            user.cancel()
+            await asyncio.wait((user, exiting))
+        assert not toolset.is_running
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
+    async def test_second_native_cancel_returns_when_shutdown_hangs(self):
+        """The second cancel reaches a shutdown that hangs, so the caller isn't stuck behind it."""
+        finish_shutdown = asyncio.Event()
+        shutdown_over = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            try:
+                await finish_shutdown.wait()
+            finally:
+                shutdown_over.set()
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        entered = asyncio.Event()
+
+        async def run() -> None:
+            async with toolset:
+                entered.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(run())
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await entered.wait()
+        try:
+            task.cancel()
+            # real-wait: one scheduler tick, so the second cancel lands as the exit starts
+            await asyncio.sleep(0)
+            task.cancel()
+            done, _ = await asyncio.wait((task,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+            assert task.cancelled()
+            assert not toolset.is_running
+            # FastMCP gives up on a hung shutdown after a few seconds; the caller must not have waited for that.
+            assert not shutdown_over.is_set()
+        finally:
+            finish_shutdown.set()
+            await shutdown_over.wait()
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
+    @pytest.mark.parametrize('enter_first', [True, False], ids=['enter-first', 'exit-first'])
+    async def test_last_exit_and_new_enter_in_the_same_tick(self, enter_first: bool):
+        """However a last exit and a new entry interleave, cancelled or not, one session is left and then closed."""
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            for gap, cancel_after in itertools.product(range(4), [None, 0, 1, 2]):
+                sessions: list[str] = []
+                all_closed = asyncio.Event()
+
+                @asynccontextmanager
+                async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+                    sessions.append('open')
+                    all_closed.clear()
+                    try:
+                        yield {}
+                    finally:
+                        sessions.remove('open')
+                        if not sessions:
+                            all_closed.set()
+
+                toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+                await toolset.__aenter__()
+                exit_started = asyncio.Event()
+
+                async def leave() -> None:
+                    exit_started.set()
+                    await toolset.__aexit__(None, None, None)
+
+                starts = [toolset.__aenter__, leave] if enter_first else [leave, toolset.__aenter__]
+                first = asyncio.create_task(starts[0]())
+                # real-wait: each iteration yields one scheduler tick, to try each interleaving
+                for _ in range(gap):
+                    await asyncio.sleep(0)
+                second = asyncio.create_task(starts[1]())
+                entering, leaving = (first, second) if enter_first else (second, first)
+                if cancel_after is not None:
+                    # real-wait: each iteration yields one scheduler tick, to cancel the exit at each one
+                    for _ in range(cancel_after):
+                        await asyncio.sleep(0)
+                    leaving.cancel()
+                await asyncio.wait((entering, leaving))
+                if not exit_started.is_set():
+                    # Cancelled before its first step, so the exit never ran.
+                    await toolset.__aexit__(None, None, None)
+
+                await entering
+                assert toolset.is_running
+                assert await toolset.list_tools() == []
+                await toolset.__aexit__(None, None, None)
+                assert not toolset.is_running
+                assert not toolset.client.is_connected()
+                # The server's side of the session ends a moment after the client's.
+                await all_closed.wait()
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
+    async def test_second_last_exit_returns_behind_a_hung_close(self):
+        """A cancelled exit queued behind another one's close that hangs returns instead of waiting for it.
+
+        Not a VCR test: the server is in-process and the subject is task cancellation.
+        """
+        shutting_down = asyncio.Event()
+        finish_shutdown = asyncio.Event()
+        shutdown_over = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            shutting_down.set()
+            try:
+                await finish_shutdown.wait()
+            finally:
+                shutdown_over.set()
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+        go = asyncio.Event()
+
+        async def first_exit() -> None:
+            await go.wait()
+            await toolset.__aexit__(None, None, None)
+
+        async def enter_and_exit() -> None:
+            async with toolset:
+                pass
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await toolset.__aenter__()
+        first = asyncio.create_task(first_exit())
+        # real-wait: one scheduler tick, so the first exit is waiting for `go`
+        await asyncio.sleep(0)
+        second = asyncio.create_task(enter_and_exit())
+        go.set()
+        try:
+            # The first exit found the lock held by the second entry, whose own exit is now closing the session.
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await shutting_down.wait()
+            first.cancel()
+            done, _ = await asyncio.wait((first,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+            assert first.cancelled()
+            assert not second.done()
+            second.cancel()
+            done, _ = await asyncio.wait((second,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+            assert not toolset.is_running
+            assert not toolset.client.is_connected()
+            # Neither exit waited for FastMCP to give up on the hung shutdown.
+            assert not shutdown_over.is_set()
+        finally:
+            finish_shutdown.set()
+            await asyncio.gather(first, second, return_exceptions=True)
+            await shutdown_over.wait()
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
+    async def test_cancelled_exit_does_not_hold_the_cancel_back_from_a_hung_shutdown(self):
+        """A last exit that finds `_enter_lock` taken by an entry that's then cancelled still returns promptly."""
+        finish_shutdown = asyncio.Event()
+        shutdown_over = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            yield {}
+            try:
+                await finish_shutdown.wait()
+            finally:
+                shutdown_over.set()
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan))
+
+        async def use() -> None:
+            async with toolset:
+                await asyncio.Event().wait()
+
+        async def leave() -> None:
+            await toolset.__aexit__(None, None, None)
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await toolset.__aenter__()
+        entering = asyncio.create_task(use())
+        leaving = asyncio.create_task(leave())
+        # real-wait: one scheduler tick, so the exit has started while the entry holds the lock
+        await asyncio.sleep(0)
+        leaving.cancel()
+        entering.cancel()
+        try:
+            done, _ = await asyncio.wait((leaving,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+            assert leaving.cancelled()
+            assert not toolset.is_running
+            assert not shutdown_over.is_set()
+        finally:
+            finish_shutdown.set()
+            await asyncio.gather(entering, leaving, return_exceptions=True)
+            await shutdown_over.wait()
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
+    async def test_cancelled_exit_does_not_wait_for_a_later_connect(self):
+        """A last exit cancelled around other tasks entering never ends up waiting for one of their connects.
+
+        Not a VCR test: the server is in-process and the subject is task cancellation.
+        """
+        sessions = 0
+        connecting = asyncio.Event()
+        finish_connect = asyncio.Event()
+
+        @asynccontextmanager
+        async def lifespan(server: FastMCP[dict[str, object]]) -> AsyncGenerator[dict[str, object]]:
+            nonlocal sessions
+            sessions += 1
+            if sessions > 1:
+                connecting.set()
+                await finish_connect.wait()
+            yield {}
+
+        toolset = MCPToolset(FastMCP('server', lifespan=lifespan), init_timeout=None)
+
+        async def use() -> None:
+            async with toolset:
+                pass
+
+        async def leave() -> None:
+            await toolset.__aexit__(None, None, None)
+
+        async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+            await toolset.__aenter__()
+        # Two users ahead of the exit: one can leave and close the session while another connects again.
+        users = [asyncio.create_task(use()), asyncio.create_task(use())]
+        leaving = asyncio.create_task(leave())
+        # real-wait: one scheduler tick, so the first users and the exit have started
+        await asyncio.sleep(0)
+        users.append(asyncio.create_task(use()))
+        # real-wait: one scheduler tick, so the third user has started
+        await asyncio.sleep(0)
+        leaving.cancel()
+        try:
+            done, _ = await asyncio.wait((leaving,), timeout=READINESS_WAIT_TIMEOUT)
+            assert done
+            assert leaving.cancelled()
+            assert not toolset.is_running
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                await connecting.wait()
+        finally:
+            finish_connect.set()
+            await asyncio.gather(*users, leaving, return_exceptions=True)
+
+    @pytest.mark.skipif(not MCP_SDK_V2, reason='FastMCP 3 keeps the whole exit under the lock')
+    @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
+    async def test_second_native_cancel_during_exit_stops_stdio_server(self):
+        toolset = MCPToolset(
+            StdioTransport(command='python', args=['-m', 'tests.mcp_server'], keep_alive=False),
+            init_timeout=READINESS_WAIT_TIMEOUT,
+        )
+        entered = asyncio.Event()
+        holders: list[asyncio.Task[object]] = []
+
+        async def run() -> None:
+            async with toolset:
+                holders.extend(t for t in asyncio.all_tasks() if t.get_name() == 'mcp-client-holder')
+                entered.set()
+                await asyncio.Event().wait()
+
+        # The connection tasks own the server process, and end once it has exited.
+        with no_leaked_tasks():
+            async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
+                task = asyncio.create_task(run())
+                await entered.wait()
+                task.cancel()
+                # real-wait: one scheduler tick, so the second cancel lands as the exit starts
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            # The cancelled exit returns while the holder is still closing the session.
+            [holder] = holders
+            await asyncio.wait((holder,), timeout=READINESS_WAIT_TIMEOUT)
+            assert holder.done()
+        assert not toolset.is_running
+        assert not toolset.client.is_connected()
 
     @pytest.mark.subprocess(reason='connects to `tests.mcp_server` over stdio')
     @pytest.mark.parametrize('entered', [True, False], ids=['entered', 'plain'])
@@ -2944,6 +3318,167 @@ A later <pyai:context> element with the same id replaces the earlier one and sta
             tools = await toolset.get_tools(run_context)
             result = await toolset.call_tool('add', {'a': 2, 'b': 3}, run_context, tools['add'])
         assert result == {'sum': 5}
+
+    @pytest.mark.parametrize('official_sdk', [False, True])
+    async def test_return_schema_describes_unwrapped_result(self, official_sdk: bool, run_context: RunContext):
+        """A `{"result": X}` output schema is unwrapped, as the result of a call is."""
+        # Typed as FastMCP, as the two share the decorator API these tests use.
+        server: FastMCP[None] = MCPServer('server') if official_sdk else FastMCP('server')  # pyright: ignore[reportAssignmentType, reportUnknownVariableType]
+
+        @server.tool()
+        def text() -> str:
+            return 'hello'
+
+        @server.tool()
+        def numbers() -> list[int]:
+            return [1]
+
+        @server.tool()
+        def pairs() -> list[_ReturnPair]:
+            return [_ReturnPair(first=_ReturnItem(name='a'), second=_ReturnItem(name='b'))]
+
+        @server.tool()
+        def defaulted() -> _ReturnDefaulted:
+            return _ReturnDefaulted()
+
+        @server.tool()
+        def closed() -> _ReturnClosed:
+            return _ReturnClosed()
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            listed = {
+                tool.name: mcp_validated_field(tool, 'output_schema', TypeAdapter(dict[str, Any]))
+                for tool in await toolset.list_tools()
+            }
+            tools = await toolset.get_tools(run_context)
+            results = {name: await toolset.direct_call_tool(name, {}) for name in tools}
+
+        assert results == snapshot(
+            {
+                'text': 'hello',
+                'numbers': [1],
+                'pairs': [{'first': {'name': 'a'}, 'second': {'name': 'b'}}],
+                'defaulted': 0,
+                'closed': 0,
+            }
+        )
+        for name, tool in tools.items():
+            output_schema = listed[name]
+            assert output_schema is not None
+            definitions = {key: value for key, value in output_schema.items() if key == '$defs'}
+            assert tool.tool_def.return_schema == {**output_schema['properties']['result'], **definitions}
+        text_schema = tools['text'].tool_def.return_schema
+        assert text_schema is not None
+        assert text_schema['type'] == 'string'
+
+    @pytest.mark.parametrize('official_sdk', [False, True])
+    async def test_return_schema_of_unwrapped_object_is_untouched(self, official_sdk: bool, run_context: RunContext):
+        """An output schema that isn't a plain wrapper is passed on as the server lists it."""
+        # Typed as FastMCP, as the two share the decorator API these tests use.
+        server: FastMCP[None] = MCPServer('server') if official_sdk else FastMCP('server')  # pyright: ignore[reportAssignmentType, reportUnknownVariableType]
+
+        @server.tool()
+        def fields() -> _ReturnExtra:
+            return _ReturnExtra(result=1)
+
+        @server.tool()
+        def recursive() -> _ReturnNode:
+            return _ReturnNode()
+
+        @server.tool()
+        def mapping() -> dict[str, int]:
+            return {'sum': 1}
+
+        @server.tool()
+        def unannotated():
+            return 'hello'
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            listed = {
+                tool.name: mcp_validated_field(tool, 'output_schema', TypeAdapter(dict[str, Any]))
+                for tool in await toolset.list_tools()
+            }
+            tools = await toolset.get_tools(run_context)
+            results = {name: await toolset.direct_call_tool(name, {}) for name in tools}
+
+        # A result with only the `result` key is unwrapped, even though this schema also allows other keys.
+        assert results['fields'] == 1
+
+        assert listed['unannotated'] is None
+        for name, tool in tools.items():
+            assert json.dumps(tool.tool_def.return_schema) == json.dumps(listed[name])
+
+    @pytest.mark.parametrize(
+        'result_schema',
+        [
+            {'$ref': '#'},
+            {'type': 'object', 'properties': {'other': {'$ref': '#/properties/result'}}},
+            True,
+        ],
+    )
+    async def test_return_schema_that_cannot_be_unwrapped_is_untouched(
+        self, result_schema: dict[str, Any] | bool, run_context: RunContext
+    ):
+        """A boolean schema is not a `return_schema`, and unwrapping would leave a `$ref` into the wrapper dangling."""
+        # Without this, FastMCP inlines the `$ref` before listing the tool.
+        server: FastMCP[None] = FastMCP('server', dereference_schemas=False)
+        output_schema: dict[str, Any] = {'type': 'object', 'properties': {'result': result_schema}}
+
+        @server.tool(output_schema=output_schema)
+        def lookup() -> None:
+            raise NotImplementedError
+
+        toolset = MCPToolset(server)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+
+        assert tools['lookup'].tool_def.return_schema == output_schema
+
+    async def test_return_schema_of_wrapped_untyped_result_is_empty(self, run_context: RunContext):
+        """An empty result schema is unwrapped too, and warns as a native tool that returns `Any` does."""
+        server: FastMCP[None] = FastMCP('server')
+
+        @server.tool
+        def anything() -> object:
+            return 1
+
+        toolset = MCPToolset(server, include_return_schema=True)
+        async with toolset:
+            tools = await toolset.get_tools(run_context)
+            # The call side drops this wrapper too, whatever it holds.
+            assert await toolset.direct_call_tool('anything', {}) == 1
+        assert tools['anything'].tool_def.return_schema == {}
+
+        model = TestModel()
+        with pytest.warns(UserWarning, match='no meaningful return schema'):
+            await Agent(model, toolsets=[toolset]).run('Run anything')
+        assert model.last_model_request_parameters is not None
+        assert model.last_model_request_parameters.function_tools[0].return_schema is None
+
+    async def test_include_return_schema_describes_unwrapped_result(self):
+        server: FastMCP[None] = FastMCP('server')
+
+        @server.tool
+        def wrapped() -> str:
+            """Say hello."""
+            return 'hello'
+
+        model = TestModel()
+        agent = Agent(model, toolsets=[MCPToolset(server, include_return_schema=True)])
+        await agent.run('Say hello')
+
+        assert model.last_model_request_parameters is not None
+        assert model.last_model_request_parameters.function_tools[0].description == snapshot("""\
+Say hello.
+
+Return schema:
+
+{
+  "type": "string"
+}\
+""")
 
     async def test_call_tool_returns_text(self, fastmcp_server: FastMCP[None], run_context: RunContext):
         toolset = MCPToolset(fastmcp_server)
@@ -5067,7 +5602,11 @@ class TestLoadMCPToolsets:
     async def test_load_mcp_toolsets_expands_env_vars(self, monkeypatch: pytest.MonkeyPatch):
         """`${VAR_NAME}` references in the config are resolved from `os.environ`; default-syntax
         (`${VAR_NAME:-fallback}`) returns the fallback when unset; missing required vars raise. A reference that's
-        never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding."""
+        never closed or is malformed stays as written, and doesn't stop a closed one after it from expanding.
+        When the variable is set, a default with braces of its own is dropped up to the `}` that balances its
+        reference.
+
+        Not a VCR test: expansion happens while the config file is loaded, and no request is made."""
         monkeypatch.setenv('MCP_TEST_TOKEN', 'secret-value')
         config = {
             'mcpServers': {
@@ -5081,6 +5620,12 @@ class TestLoadMCPToolsets:
                         'X-Empty-Default': '${MCP_TEST_HOST:-}',
                         'X-Malformed-Then-Closed': '${:-x} ${MCP_TEST_TOKEN:x} ${MCP_TEST_TOKEN}',
                         'X-Default-Then-Unclosed': '${MCP_TEST_UNSET:-$5} ${MCP_TEST_TOKEN',
+                        'X-Set-Braces': '${MCP_TEST_TOKEN:-http://localhost/{tenant}}',
+                        'X-Set-Nested': '${MCP_TEST_TOKEN:-${MCP_TEST_UNSET}}',
+                        'X-Set-Ref-After-Braces': '${MCP_TEST_TOKEN:-{x}${MCP_TEST_UNSET}}',
+                        'X-Set-Unbalanced-Brace': '${MCP_TEST_TOKEN:-{x}',
+                        # A known limit: the lone `{` of the default is balanced by the last `}` of the string.
+                        'X-Set-Lone-Brace-In-Json': '{"mode":"${MCP_TEST_TOKEN:-{}","port":"${MCP_TEST_TOKEN}"}',
                     },
                 },
                 # `args` is the list-valued field, so it covers expansion inside a list.
@@ -5103,6 +5648,11 @@ class TestLoadMCPToolsets:
             'X-Empty-Default': '',
             'X-Malformed-Then-Closed': '${:-x} ${MCP_TEST_TOKEN:x} secret-value',
             'X-Default-Then-Unclosed': '$5 ${MCP_TEST_TOKEN',
+            'X-Set-Braces': 'secret-value',
+            'X-Set-Nested': 'secret-value',
+            'X-Set-Ref-After-Braces': 'secret-value',
+            'X-Set-Unbalanced-Brace': 'secret-value',
+            'X-Set-Lone-Brace-In-Json': '{"mode":"secret-value',
         }
         assert str(wrapped.client.transport.url) == 'https://localhost:8000/mcp'
 
@@ -5110,6 +5660,52 @@ class TestLoadMCPToolsets:
         assert isinstance(stdio, MCPToolset)
         assert isinstance(stdio.client.transport, StdioTransport)
         assert stdio.client.transport.args == ['-m', 'secret-value']
+
+    @pytest.mark.parametrize(
+        'value,expected',
+        [
+            ('http://${PORT}/x', 'http://9/x'),
+            ('${U:-h}:${PORT:-80}', 'h:9'),
+            ('${U:-d}', 'd'),
+            ('${U', '${U'),
+            ('${U:-x', '${U:-x'),
+            ('${U:-}', ''),
+            ('${U:-a}b}', 'ab}'),
+            ('${U:-http://localhost/{tenant}}', 'http://localhost/{tenant}'),
+            ('${U:-{"a":{"b":1}}}', '{"a":{"b":1}}'),
+            ('${U:-${PORT}}', '${PORT}'),
+            ('${U:-${U2}}', '${U2}'),
+            ('${U:-${U2:-x}}', '${U2:-x}'),
+            ('${U:-pre ${PORT} post}', 'pre ${PORT post}'),
+            ('${U:-{a}', '{a'),
+            ('${U:-{}', '{'),
+            ('${U:-{} ${PORT}', '{ 9'),
+            ('${U:-{} text }', '{ text }'),
+            ('${U:-{} ${PORT} }', '{ 9 }'),
+            ('${U:-https://host/{tenant}/${PORT}}', 'https://host/{tenant/9}'),
+            ('{"mode":"${U:-{}","port":"${PORT}"}', '{"mode":"{","port":"9"}'),
+        ],
+    )
+    async def test_load_mcp_toolsets_unset_env_var_default_ends_at_first_brace(
+        self, monkeypatch: pytest.MonkeyPatch, value: str, expected: str
+    ):
+        """With the variable unset, a default ends at its first `}` and the rest of the string is expanded as usual,
+        whatever braces the default holds. Configs rely on these results, odd as some are.
+
+        Not a VCR test: expansion happens while the config file is loaded, and no request is made."""
+        monkeypatch.delenv('U', raising=False)
+        monkeypatch.delenv('U2', raising=False)
+        monkeypatch.setenv('PORT', '9')
+        config = {'mcpServers': {'alpha': {'command': 'python', 'args': [value]}}}
+        with TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / 'mcp.json'
+            config_path.write_text(json.dumps(config), encoding='utf-8')
+            toolsets = load_mcp_toolsets(config_path)
+
+        wrapped = toolsets[0].wrapped  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        assert isinstance(wrapped, MCPToolset)
+        assert isinstance(wrapped.client.transport, StdioTransport)
+        assert wrapped.client.transport.args == [expected]
 
     async def test_load_mcp_toolsets_undefined_env_var_raises(self):
         """A `${VAR}` reference without a default and not set in the environment raises a clear `ValueError`."""
