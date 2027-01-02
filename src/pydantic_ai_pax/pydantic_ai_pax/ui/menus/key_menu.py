@@ -32,6 +32,7 @@ from pydantic_ai_pax.ui.menus.field_menu import (
 from pydantic_ai_pax.ui.menus.menu_worker import full_terminal, menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import KeyHandler, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 _NOTE = (
     'Only names are displayed. Values are entered masked.\n'
@@ -229,11 +230,11 @@ def keys_menu(*, store: SettingsStore) -> SettingsMenu:
 
 def build_keys_menu(*, names: list[str], message: str = '') -> Menu:
     """Build a name-only menu without reading credentials or touching the terminal."""
-    items = [MenuItem(name, value=name) for name in sorted(names)]
+    items = [MenuItem(terminal_plain_text(name), value=name) for name in sorted(names)]
     if not names:
         items.append(MenuItem('No saved API keys', disabled=True))
     items.append(MenuItem('Add API key...', value=KeyAction(action='add')))
-    items.extend(MenuItem(line, disabled=True) for line in message.splitlines() if line)
+    items.extend(MenuItem(terminal_plain_text(line), disabled=True) for line in message.splitlines() if line)
     items.append(save_and_close_item())
 
     def action(kind: Literal['rename', 'delete'], item: MenuItem) -> MenuResult | None:
@@ -246,7 +247,11 @@ def build_keys_menu(*, names: list[str], message: str = '') -> Menu:
         .style(markdown_style())
         .items(items)
         .preview(
-            lambda item: SAVE_AND_CLOSE_DETAILS if is_save_and_close(item) else f'{item.label}\n\n{_NOTE}\n\n{message}'
+            lambda item: (
+                SAVE_AND_CLOSE_DETAILS
+                if is_save_and_close(item)
+                else f'{item.label}\n\n{_NOTE}\n\n{terminal_plain_text(message)}'
+            )
         )
     )
     hotkeys: dict[str, KeyHandler] = {

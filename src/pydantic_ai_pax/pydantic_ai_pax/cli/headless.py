@@ -132,7 +132,7 @@ async def run_headless(
                         unattended=True,
                     ) as notice:
                         if warning := _resume_warning(notice):
-                            print(warning, file=sys.stderr)
+                            print(terminal_plain_text(warning), file=sys.stderr)
                         with shell.loader.starting():
                             await _load_plugins(shell.loader)
                     start = TurnStart(text=text)
@@ -187,4 +187,4 @@ async def _load_plugins(loader: SessionPlugins[DepsT]) -> None:
         if current.included_in is None:
             await loader.load(entry.name, reason='startup')
         elif current.included_in == AGENT_OWNER:
-            print(agent_skip_notice(entry.name), file=sys.stderr)
+            print(terminal_plain_text(agent_skip_notice(entry.name)), file=sys.stderr)

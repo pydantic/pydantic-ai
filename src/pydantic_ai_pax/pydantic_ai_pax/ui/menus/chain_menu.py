@@ -17,6 +17,7 @@ from pydantic_ai_pax.ui.menus.field_menu import Runners
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key
 from pydantic_ai_pax.ui.menus.slash_search import KeyHandler, slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 _HINT = 'a add - d remove - [ ] reorder - Esc discard'
 
@@ -108,10 +109,10 @@ def rename_chain(context: CommandContext, name: str, runners: Runners) -> ChainC
 def _ask_name(context: CommandContext, runners: Runners, *, title: str, initial: str) -> str | None:
     taken = set(context.chains()) - {initial}
     typed = runners.run_text(
-        TextInputBuilder(title)
+        TextInputBuilder(terminal_plain_text(title))
         .style(markdown_style())
         .prompt('Name: ')
-        .initial(initial)
+        .initial(terminal_plain_text(initial))
         .validator(lambda text: _name_problem(text.strip(), taken))
         .footer_hint('Enter save name - Esc back')
         .key_source(menu_key)
@@ -149,7 +150,10 @@ def _editor_details(name: str, models: list[str], item: MenuItem) -> str:
 
 
 def _build_editor(name: str, models: list[str], *, cursor: int, notice: str) -> Menu:
-    rows = [MenuItem(f'{number}. {model}', value=_Member(number - 1)) for number, model in enumerate(models, start=1)]
+    rows = [
+        MenuItem(terminal_plain_text(f'{number}. {model}'), value=_Member(number - 1))
+        for number, model in enumerate(models, start=1)
+    ]
     rows += [MenuItem('+ Add a model...', value=_Row.ADD), MenuItem('Save chain', value=_Row.SAVE)]
     if notice:
         rows.append(MenuItem(notice, disabled=True))
@@ -178,11 +182,11 @@ def _build_editor(name: str, models: list[str], *, cursor: int, notice: str) -> 
         return None if index is None else MenuResult(item=MenuItem('remove', value=_Remove(index)))
 
     builder = (
-        MenuBuilder(f'chain:{name} - models in the order they are tried')
+        MenuBuilder(terminal_plain_text(f'chain:{name} - models in the order they are tried'))
         .style(markdown_style())
         .items(rows)
         .initial_index(cursor)
-        .preview(lambda item: _editor_details(name, models, item))
+        .preview(lambda item: terminal_plain_text(_editor_details(name, models, item)))
     )
 
     hotkeys = {'enter': choose, 'a': add, 'd': remove, '[': move(-1), ']': move(1)}
@@ -192,12 +196,18 @@ def _build_editor(name: str, models: list[str], *, cursor: int, notice: str) -> 
 def _pick_member(context: CommandContext, models: list[str], runners: Runners) -> str | None:
     # Only models a chain can run: provider-qualified, installed, not chains, and not in it already.
     saved = [model for model in context.store.models() if _member_problem(model, models) is None]
-    rows = [MenuItem(model, value=model) for model in saved]
+    rows = [MenuItem(terminal_plain_text(model), value=model) for model in saved]
     builder = (
         MenuBuilder('Add a model to the chain')
         .style(markdown_style())
         .items([*rows, MenuItem('Type a model name...', value=_Row.TYPE)])
-        .preview(lambda item: 'Saved models come from /model add.' if item.value is _Row.TYPE else str(item.value))
+        .preview(
+            lambda item: (
+                'Saved models come from /model add.'
+                if item.value is _Row.TYPE
+                else terminal_plain_text(str(item.value))
+            )
+        )
     )
     picked = runners.run_list(slash_search(builder, footer='Enter add - Esc back', key_source=menu_key))
     value = None if picked.cancelled or picked.item is None else picked.item.value

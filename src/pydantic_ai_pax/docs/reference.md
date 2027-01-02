@@ -2691,7 +2691,9 @@ combined output, exit status (or background state), and durable log paths. Outpu
 is capped by the capability and truncation is marked. The standalone `Shell`
 capability does not yet emit these Coder-specific shell events.
 
-Terminal control characters in model text and diffs are escaped before rendering.
+Terminal control characters in model text and diffs are escaped before rendering. Pax also escapes them in plugin
+warnings and notices, the failed-fork notice, other turn error lines, startup, worktree, login and update messages, and
+menu text.
 Shell output permits ANSI SGR color/style sequences, decoded into Rich text rather
 than passed directly to the terminal. Styles persist across chunks and lines per
 command; cursor movement, clipboard commands, and other controls remain escaped.
@@ -5886,7 +5888,7 @@ A string prints as text; any other output, such as an agent's
 with an `output` key for any output, string or not.
 Errors go to stderr with a nonzero exit status; Ctrl+C exits with status 130.
 On a terminal, Pax escapes control characters in answers and errors (for example, `\x1b` for Esc),
-except for newlines and tabs. Redirect either stream to a pipe or file to keep its original text.
+except for newlines and tabs. Redirect either stream to a pipe or file to keep the original text of the answer and of errors raised during the run; other messages on stderr may be escaped either way.
 The turn is saved and can be resumed. With a prompt, `--resume` requires an explicit
 session ID; the browser cannot open. When the resumed session was interrupted, or Pax resumed a fork of it,
 the warning goes to stderr; stdout still holds only the answer. `--continue`, `--session-id`, and `--fork-session` work as

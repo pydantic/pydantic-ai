@@ -24,6 +24,7 @@ from pydantic_ai_pax.plugins.process_plugins import handled_session
 from pydantic_ai_pax.ui.menus.dialogs import TerminalDialogs
 from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.rendering import theme
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 __all__ = (
     'SIGNING_IN',
@@ -123,7 +124,12 @@ async def warn_if_signed_out(method: SignInMethod, console: Console) -> bool:
     signed_in = await to_thread.run_sync(method.signed_in, abandon_on_cancel=True)
     if not signed_in:
         # From the answer already read off the loop: reading the keyring again here could block the loop.
-        console.print(_status(method, signed_in), style=theme.color(theme.WARNING), markup=False, highlight=False)
+        console.print(
+            terminal_plain_text(_status(method, signed_in)),
+            style=theme.color(theme.WARNING),
+            markup=False,
+            highlight=False,
+        )
     return bool(signed_in)
 
 

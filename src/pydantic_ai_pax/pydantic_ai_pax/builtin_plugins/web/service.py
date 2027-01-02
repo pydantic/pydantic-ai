@@ -95,6 +95,7 @@ from pydantic_ai_pax.runtime.sessions import Sessions
 from pydantic_ai_pax.runtime.task_prompts import is_task_prompt
 from pydantic_ai_pax.runtime.worktrees import new_worktree
 from pydantic_ai_pax.ui.menus.update_menu import VERSION
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 THEME = 'display.theme'
 PluginAction = Literal['enable', 'disable', 'reload']
@@ -649,7 +650,7 @@ class WebService:
                 # Every session's status: a `display.*` setting changes them all.
                 self.settings_changed()
         for message in messages:
-            self.host.console.print(message, markup=False, highlight=False)
+            self.host.console.print(terminal_plain_text(message), markup=False, highlight=False)
         # Built again: the edit may have changed what it lists, as adding or removing a model does.
         return MenuEdited(messages=messages, menu=await to_thread.run_sync(self._command_info, session, name, path))
 

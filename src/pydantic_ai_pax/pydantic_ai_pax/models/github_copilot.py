@@ -20,6 +20,7 @@ from pydantic_ai_pax.models import COPILOT_ENV_TOKENS, SignInCancelled
 from pydantic_ai_pax.models.profiles import parse_model
 from pydantic_ai_pax.plugins.menus import Dialogs
 from pydantic_ai_pax.ui.rendering.rendering import linkify_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 ACCOUNT = 'github-copilot'
 CANCELLED = SignInCancelled('GitHub Copilot sign-in cancelled.')
@@ -51,8 +52,9 @@ async def login(*, console: Console, account: str = ACCOUNT, dialogs: Dialogs | 
     flow = GitHubCopilotOAuthFlow(client_id=client_id, scope='read:user')
     if dialogs is None:
         authorization = await flow.start()
-        console.print(linkify_text(f'Open {authorization.verification_uri}'), highlight=False)
-        console.print(f'Enter code: {authorization.user_code}', markup=False, highlight=False)
+        console.print(linkify_text(f'Open {terminal_plain_text(authorization.verification_uri)}'), highlight=False)
+        code = terminal_plain_text(authorization.user_code)
+        console.print(f'Enter code: {code}', markup=False, highlight=False)
         console.print('Approve only the code shown here. Ctrl+C cancels. You can open the link on another device.')
         credentials = await flow.wait_for_authorization()
     else:
@@ -165,6 +167,6 @@ async def ensure_login(*, console: Console) -> bool:
     try:
         await to_thread.run_sync(token)
     except UserError:
-        console.print(await login(console=console), markup=False)
+        console.print(terminal_plain_text(await login(console=console)), markup=False)
         return True
     return False

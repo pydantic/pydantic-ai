@@ -16,6 +16,7 @@ from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
 from pydantic_ai_pax.ui.rendering.spinners import MIN_INTERVAL, Spinner, Spinners, clamp_interval
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 USAGE = 'Usage: /spinner [NAME [SECONDS]] | /spinner init'
 _TICK = 'spinner-tick'
@@ -30,10 +31,10 @@ def _step(interval: float, delta: float) -> float:
 def spinner_preview(spinner: Spinner, *, interval: float, now: float) -> str:
     """The spinner as the prompt's working title shows it, at the picker's speed."""
     muted, accent, reset = theme.sgr(theme.MUTED), theme.sgr(theme.ACCENT), '\x1b[0m'
-    frame = spinner.frames[int(now / interval) % len(spinner.frames)]
+    frame = terminal_plain_text(spinner.frames[int(now / interval) % len(spinner.frames)])
     lines = (
-        f'{accent}{spinner.name}{reset}{muted} ({spinner.source}){reset}',
-        spinner.description,
+        f'{accent}{terminal_plain_text(spinner.name)}{reset}{muted} ({terminal_plain_text(spinner.source)}){reset}',
+        terminal_plain_text(spinner.description),
         '',
         f'{muted}─ Working {reset}{accent}{frame}{reset}{muted} ─{reset}',
         '',
@@ -78,7 +79,12 @@ class SpinnerPicker:
         builder = (
             MenuBuilder('Select spinner')
             .style(markdown_style())
-            .items([MenuItem(f'{name}{" (current)" if name == self.current else ""}', value=name) for name in names])
+            .items(
+                [
+                    MenuItem(terminal_plain_text(f'{name}{" (current)" if name == self.current else ""}'), value=name)
+                    for name in names
+                ]
+            )
             .initial_index(names.index(self.current))
             .list_width(30)
             .preview(self.preview)

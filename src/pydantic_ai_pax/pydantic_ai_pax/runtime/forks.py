@@ -343,7 +343,10 @@ class Forks(Generic[DepsT, OutputT]):
                 raise
             except Exception as exc:  # noqa: BLE001 -- a failed fork reports and never reaches the shell.
                 record = self._finish(fork_id, 'failed', session)
-                self._notify(f'{record.tag} failed after {record.elapsed:.1f}s: {failure_line(exc)}', theme.ERROR)
+                self._notify(
+                    f'{record.tag} failed after {record.elapsed:.1f}s: {terminal_plain_text(failure_line(exc))}',
+                    theme.ERROR,
+                )
                 await self._fire(TurnEnd(text=prompt, outcome='failed', error=exc))
                 await self._fire(ForkEnd(fork=record.info(self._clock()), error=exc))
                 return
@@ -379,7 +382,7 @@ class Forks(Generic[DepsT, OutputT]):
             await renderer.finish()
         else:
             # Structured output prints as-is, like a foreground turn, rather than as Markdown.
-            text = str(output).replace('\r\n', '\n')
+            text = str(output)
             self.console.print(terminal_plain_text(text), markup=False)
             self.console.print()
         done = f'{record.tag} finished in {record.elapsed:.1f}s.'

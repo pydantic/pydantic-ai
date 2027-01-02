@@ -148,8 +148,11 @@ def one_line(text: str) -> str:
 
 
 def terminal_plain_text(text: str) -> str:
-    """Escape terminal controls without changing Unicode spacing or emoji in plain text."""
-    return re.sub(r'[\x00-\x1f\x7f-\x9f]+', lambda match: terminal_text(match[0]), text)
+    """Escape terminal controls without changing Unicode spacing or emoji in plain text.
+
+    Windows line breaks are folded to plain ones first.
+    """
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]+', lambda match: terminal_text(match[0]), text.replace('\r\n', '\n'))
 
 
 def tool_header(*, name: str, argument: str | Text = '') -> Group:

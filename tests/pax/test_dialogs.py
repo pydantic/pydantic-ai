@@ -383,7 +383,7 @@ async def test_wait_links_each_url_and_folds_one_too_long_for_the_pane(monkeypat
         'If no browser opened, enter the code ',
         make_link(short, short),
         huge,
-        escaped,
+        escaped.replace('\x1b', '\\x1b'),
     ]
 
 

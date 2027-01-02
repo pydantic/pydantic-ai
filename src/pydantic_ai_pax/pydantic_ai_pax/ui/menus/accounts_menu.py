@@ -53,6 +53,7 @@ from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.plugin_menu import Redrawable
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 _HINT = 'Enter sign in again - a add - r rename - d sign out - [ ] reorder - Esc close'
 _ADD = 'add'
@@ -96,12 +97,14 @@ class AccountsMenu:
         self._accounts = accounts(self._store, self._listed)
         rows: list[MenuItem] = []
         for provider, group in groupby(self._accounts, key=lambda item: item.provider):
-            rows.append(MenuItem(provider, disabled=True))
+            rows.append(MenuItem(terminal_plain_text(provider), disabled=True))
             for item in group:
                 mark = '●' if item.signed_in else '○'
                 usage = self.usage.summary(item.login)
                 label = f'  {mark} {item.name}' + (f'  {usage}' if usage else '')
-                rows.append(MenuItem(label, value=item, description=item.login))
+                rows.append(
+                    MenuItem(terminal_plain_text(label), value=item, description=terminal_plain_text(item.login))
+                )
         if not rows:
             rows.append(MenuItem('No accounts yet. Add one below.', disabled=True))
         return [*rows, MenuItem('+ Add an account...', value=_ADD), save_and_close_item()]
@@ -122,8 +125,8 @@ class AccountsMenu:
             lines = [SAVE_AND_CLOSE_DETAILS]
         if self.notice:
             width = pane_width(terminal_size()[0], _LIST_WIDTH)
-            lines += ['', *textwrap.wrap(self.notice, width)]
-        return '\n'.join(lines)
+            lines += ['', *textwrap.wrap(terminal_plain_text(self.notice), width)]
+        return '\n'.join(terminal_plain_text(line) for line in lines)
 
     def _account_details(self, item: Account) -> list[str]:
         lines = [
@@ -599,10 +602,10 @@ def choose_account(
     if not options:
         return model
     result = runners.run_choice(
-        MenuBuilder(f'Which {model.partition(":")[0]} account?')
+        MenuBuilder(terminal_plain_text(f'Which {model.partition(":")[0]} account?'))
         .style(markdown_style())
-        .items([MenuItem(option.label, value=option.value) for option in options])
-        .preview(lambda item: f'Runs as {item.value}')
+        .items([MenuItem(terminal_plain_text(option.label), value=option.value) for option in options])
+        .preview(lambda item: terminal_plain_text(f'Runs as {item.value}'))
         .footer_hint('Enter choose - Esc back')
         .key_source(menu_key)
         .build()

@@ -8,7 +8,7 @@ from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.runtime.worktrees import Worktree
 from pydantic_ai_pax.ui.rendering import theme
 from pydantic_ai_pax.ui.rendering.branding import print_banner
-from pydantic_ai_pax.ui.rendering.tool_output import terminal_text
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text, terminal_text
 
 
 def print_welcome(project: ProjectSettings, console: Console, *, worktree: Worktree | None = None) -> None:
@@ -21,7 +21,13 @@ def print_welcome(project: ProjectSettings, console: Console, *, worktree: Workt
         console.print(_version_check.ANNOUNCEMENT, style=theme.color(theme.MUTED), markup=False, highlight=False)
     if worktree is not None:
         # Soft wrap keeps the path copyable: hard wrapping would break it with newlines.
-        console.print(worktree.notice, style=theme.color(theme.MUTED), markup=False, highlight=False, soft_wrap=True)
+        console.print(
+            terminal_plain_text(worktree.notice),
+            style=theme.color(theme.MUTED),
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
     console.print(
         '/new starts a session; /resume restores one; /input sets up keys; /exit quits. Esc or Ctrl+C interrupts a turn.',
         style=theme.color(theme.MUTED),

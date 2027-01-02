@@ -700,6 +700,22 @@ async def test_restarted_shell_shows_the_resumed_history(env: Fixture, tmp_path:
         await shell.loader.close('exit')
 
 
+async def test_resume_failure_is_shown_escaped(env: Fixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.state.mkdir(parents=True)
+    (env.state / INSTANCE).write_text('never-saved')
+    session = make_session(tmp_path)
+
+    async def resume(*args: object, **kwargs: object) -> str:
+        raise LookupError('a\x1bc\x9b')
+
+    monkeypatch.setattr(session, 'resume', resume)
+    output = io.StringIO()
+    loaded = await load(session, output=output)
+    await env.status('idle')
+    assert 'a\\x1bc\\x9b' in output.getvalue()
+    await loaded.dispatch(SessionEnd(reason='exit'))
+
+
 @pytest.mark.parametrize(
     ('saved', 'shown'),
     [

@@ -11,13 +11,14 @@ from pydantic_ai_pax.ui.menus.field_menu import TERMINAL, Runners
 from pydantic_ai_pax.ui.menus.menu_worker import menu_key, run_worker
 from pydantic_ai_pax.ui.menus.slash_search import slash_search
 from pydantic_ai_pax.ui.rendering.rendering import markdown_style
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 
 BACKGROUND_ALL = '__background_all__'
 
 
 def build_background_menu(candidates: Sequence[BackgroundCandidate]) -> Menu:
     """List each eligible foreground task and tool call plus an option to background all of them."""
-    items = [MenuItem(candidate.label, value=candidate) for candidate in candidates]
+    items = [MenuItem(terminal_plain_text(candidate.label), value=candidate) for candidate in candidates]
     items.append(MenuItem(f'Background all ({len(candidates)})', value=BACKGROUND_ALL))
     all_preview = 'Move all eligible foreground items to the background:\n' + '\n'.join(
         f'- {candidate.label}' for candidate in candidates
@@ -25,8 +26,8 @@ def build_background_menu(candidates: Sequence[BackgroundCandidate]) -> Menu:
 
     def preview(item: MenuItem) -> str:
         if isinstance(item.value, BackgroundCandidate):
-            return item.value.detail
-        return all_preview
+            return terminal_plain_text(item.value.detail)
+        return terminal_plain_text(all_preview)
 
     builder = MenuBuilder('Move to background').style(markdown_style()).items(items).preview(preview)
     return slash_search(builder, footer='Enter background - Esc close', key_source=menu_key)

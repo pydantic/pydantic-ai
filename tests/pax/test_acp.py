@@ -122,7 +122,7 @@ async def test_a_session_works_in_the_folder_the_client_opens(
     async with open_acp_router(workspace=launch, model=model, store=store, usage_limits=UsageLimits()) as router:
         async with wire_router_v1(router, ApprovingClient()) as (conn, client):
             await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
-            server = schema.McpServerStdio(name='docs', command='docs-server', args=[], env=[])
+            server = schema.McpServerStdio(name='do\x1bcs', command='docs-server', args=[], env=[])
             session = await conn.new_session(cwd=str(opened), mcp_servers=[server])
             response = await conn.prompt(
                 session_id=session.session_id, prompt=[schema.TextContentBlock(type='text', text='Where are you?')]
@@ -138,7 +138,7 @@ async def test_a_session_works_in_the_folder_the_client_opens(
     assert (
         'is untrusted. Start Pax there and answer Yes, or enter /trust yes, to trust it.' in captured.err
     ) is not trusted
-    assert 'The MCP servers the client offered are not connected: docs.' in captured.err
+    assert 'The MCP servers the client offered are not connected: do\\x1bcs.' in captured.err
 
 
 REGISTRY_VALIDATOR_CAPABILITIES = {

@@ -15,6 +15,7 @@ from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.runtime.git_command import git_options, without_api_keys
 from pydantic_ai_pax.runtime.processes import git_executable
 from pydantic_ai_pax.ui.menus.worktree_cleanup import ask_removal
+from pydantic_ai_pax.ui.rendering.tool_output import terminal_plain_text
 from pydantic_ai_pax.ui.stderr_relay import terminal_stderr
 
 
@@ -304,7 +305,7 @@ def offer_worktree_cleanup(
         return
     kept = kept_checkout(worktree.path, store=store)
     if kept:
-        print(f'Worktree kept at {root}.')
+        print(terminal_plain_text(f'Worktree kept at {root}.'))
     elif removable and kept is False:
         _remove(worktree, keep_branch=True)
     elif not unchanged:
@@ -324,7 +325,9 @@ def _offer_changed_worktree_cleanup(
             read_remove_commands() if read_remove_commands is not None else {}
         )
     except (OSError, ValueError) as exc:
-        print(f'Cannot read removal commands for {root}; using Git cleanup: {exc}', file=sys.stderr)
+        print(
+            terminal_plain_text(f'Cannot read removal commands for {root}; using Git cleanup: {exc}'), file=sys.stderr
+        )
         remove_commands = {}
     custom: tuple[Path, list[str]] | None = None
     if remove_commands:
@@ -334,7 +337,9 @@ def _offer_changed_worktree_cleanup(
             if registered is not None:
                 custom = _prepare_removal_command(path=worktree.path, common=common, command=registered)
         except (OSError, subprocess.CalledProcessError, UnicodeDecodeError) as exc:
-            print(f'Worktree kept at {root}: cannot prepare removal command: {exc}', file=sys.stderr)
+            print(
+                terminal_plain_text(f'Worktree kept at {root}: cannot prepare removal command: {exc}'), file=sys.stderr
+            )
             return
     details = f'{root}\nThe branch will be kept. Git refuses to remove uncommitted files.'
     if custom is not None:
@@ -347,7 +352,7 @@ def _offer_changed_worktree_cleanup(
     if answer == 'never':
         _keep_checkout(worktree.path, store=store)
     if answer != 'remove':
-        print(f'Worktree kept at {root}.')
+        print(terminal_plain_text(f'Worktree kept at {root}.'))
         return
     if custom is not None:
         _remove_with_command(path=worktree.path, repo=custom[0], command=custom[1])
@@ -372,7 +377,7 @@ def kept_checkout(path: Path, *, store: SettingsStore | None) -> bool | None:
     try:
         return store.kept_worktree(path) == _checkout_identity(path)
     except (OSError, sqlite3.Error) as exc:
-        print(f'Cannot read worktree cleanup preference for {path}: {exc}', file=sys.stderr)
+        print(terminal_plain_text(f'Cannot read worktree cleanup preference for {path}: {exc}'), file=sys.stderr)
         return None
 
 
@@ -383,7 +388,7 @@ def _keep_checkout(path: Path, *, store: SettingsStore | None) -> None:
     try:
         store.keep_worktree(path, checkout=_checkout_identity(path))
     except (OSError, sqlite3.Error) as exc:
-        print(f'Cannot save worktree cleanup preference for {path}: {exc}', file=sys.stderr)
+        print(terminal_plain_text(f'Cannot save worktree cleanup preference for {path}: {exc}'), file=sys.stderr)
 
 
 def _remove_with_command(*, path: Path, repo: Path, command: list[str]) -> None:
@@ -394,15 +399,17 @@ def _remove_with_command(*, path: Path, repo: Path, command: list[str]) -> None:
         subprocess.run(command, check=True, stderr=terminal_stderr())
     except (OSError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
         detail = 'interrupted' if isinstance(exc, KeyboardInterrupt) else str(exc)
-        print(f'Worktree removal command {command!r} failed for {path}: {detail}', file=sys.stderr)
+        print(terminal_plain_text(f'Worktree removal command {command!r} failed for {path}: {detail}'), file=sys.stderr)
     else:
         if path.exists():
             print(
-                f'Worktree removal command {command!r} completed without removing the worktree at {path}.',
+                terminal_plain_text(
+                    f'Worktree removal command {command!r} completed without removing the worktree at {path}.'
+                ),
                 file=sys.stderr,
             )
         else:
-            print(f'Removed worktree {path}.')
+            print(terminal_plain_text(f'Removed worktree {path}.'))
     finally:
         if original.exists():
             os.chdir(original)
@@ -423,10 +430,10 @@ def _remove(worktree: Worktree, *, keep_branch: bool) -> None:
     except (OSError, subprocess.CalledProcessError) as exc:
         os.chdir(original)
         detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
-        print(f'Worktree kept at {root}: {detail}', file=sys.stderr)
+        print(terminal_plain_text(f'Worktree kept at {root}: {detail}'), file=sys.stderr)
         return
     if keep_branch:
-        print(f'Removed worktree {root}. Branch kept.')
+        print(terminal_plain_text(f'Removed worktree {root}. Branch kept.'))
     elif worktree.new_branch:
         try:
             # `-d`, not `-D`: Git keeps a branch that is not merged into the main checkout's `HEAD`.
