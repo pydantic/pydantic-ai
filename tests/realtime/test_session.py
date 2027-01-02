@@ -9203,7 +9203,8 @@ async def test_agent_realtime_session_delivers_enqueued_text(priority: Literal['
     async with agent.realtime(FakeRealtimeModel(conn)).session() as session:
         events = [event async for event in session]
 
-    assert [type(item).__name__ for item in conn.sent] == ['ToolResult', 'str']
+    # Enqueued text is marked as such for a connection that tells its model who wrote a turn (GPT-Live).
+    assert [type(item).__name__ for item in conn.sent] == ['ToolResult', 'EnqueuedText']
     call_response, tool_return, followup = session.new_messages()
     assert isinstance(call_response, ModelResponse) and isinstance(call_response.parts[0], ToolCallPart)
     assert isinstance(tool_return, ModelRequest) and isinstance(tool_return.parts[0], ToolReturnPart)

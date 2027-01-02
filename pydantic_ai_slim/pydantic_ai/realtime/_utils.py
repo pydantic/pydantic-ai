@@ -261,6 +261,14 @@ class SystemPromptText(str):
         return text
 
 
+class EnqueuedText(str):
+    """Text a session delivers from its queue (`enqueue()`), which the application or a capability added.
+
+    Not something the user typed now: a connection that tells its model who wrote a text turn says so, and one that
+    doesn't look for it delivers it as any other text. A capability's content in it carries its own frame and note.
+    """
+
+
 @dataclass
 class SystemPromptContext(TextContext):
     """A mid-session system prompt added as context, without asking for a response: `send(SystemPromptPart(...), respond=False)`.
