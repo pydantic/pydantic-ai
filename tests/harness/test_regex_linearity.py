@@ -11,7 +11,8 @@ comes from in `RUNTIME_PATTERNS`, and the built-in tables those calls compile ar
 Each pattern is then run by `tests/_regex_steps.py`, which counts the steps `re`'s backtracking takes rather than
 timing it. `linearity_failure` says what it asserts, on inputs built from each pattern's own literals and repeats: a
 pass shows those inputs scan in linear time, not that every input does. A failure names the repeated unit and the
-step counts. The usual fix keeps a failed attempt from restarting inside the run it already read, with a lookbehind
+step counts, or the string a repeat's body matches two ways when the ambiguity refusal fires. The usual fix keeps a
+failed attempt from restarting inside the run it already read, with a lookbehind
 such as `(?<![\\w-])` before the repeat, or bounds what the repeat can cross. `tests/test_regex_linearity.py` checks
 `pydantic_ai` the same way, and tests the scan itself.
 """

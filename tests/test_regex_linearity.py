@@ -279,10 +279,37 @@ def test_the_hidden_use_scan():
             id='adjacent-repeats-after-a-lookbehind',
         ),
         pytest.param(r'(a*)\1b', snapshot("'a' * 18: over 1140 steps"), id='a-backreference-compares-each-split'),
+        pytest.param(r'(?:(?:ab)?)+x', snapshot("'ab' * 40: over 6480 steps"), id='an-optional-repeat-body'),
+        # The git global-options patterns from before they were rewritten possessive: an option's argument can be
+        # read as a quoted string or as an unquoted one, so the options repeat's body matches one text two ways.
+        pytest.param(
+            r"""\bgit(\.(exe|cmd|bat))?["']?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*\s+push\b""",
+            snapshot(
+                'repeat body matches \' -a ""\' in more than one way; make the repeat possessive or its '
+                'alternatives disjoint'
+            ),
+            id='an-ambiguous-arguments-repeat-push',
+        ),
+        pytest.param(
+            r"""\bgit(\.(exe|cmd|bat))?["']?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*\s+(reset\s+--hard|clean)\b""",
+            snapshot(
+                'repeat body matches \' -a ""\' in more than one way; make the repeat possessive or its '
+                'alternatives disjoint'
+            ),
+            id='an-ambiguous-arguments-repeat-reset',
+        ),
+        pytest.param(
+            r'x(?=(?:a|a)+b)y',
+            snapshot(
+                "repeat body matches 'a' in more than one way; make the repeat possessive or its alternatives disjoint"
+            ),
+            id='an-ambiguous-repeat-inside-a-lookahead',
+        ),
     ],
 )
 def test_a_super_linear_pattern_fails(pattern: str, failure: str):
-    """The check catches each way a backtracking pattern goes super-linear, with step counts that show it."""
+    """The check catches each way a backtracking pattern goes super-linear: pumping rows show step counts, and the
+    refusal rows name the ambiguous string instead, because those patterns are refused before pumping runs."""
     assert linearity_failure(pattern, 0) == failure
 
 
@@ -297,6 +324,15 @@ def test_a_super_linear_pattern_fails(pattern: str, failure: str):
             id='one-attempt-backtracks-through-nested-repeats',
         ),
         pytest.param(r'(?:a|aa)*', 'scan', None, id='a-scan-takes-the-first-match'),
+        pytest.param(r'(?:(?:ab){400}c)+', 'scan', None, id='a-long-body-counted-within-the-raised-limit'),
+        # The git controls above with the options repeat made possessive: its body still matches one text two ways,
+        # but a possessive repeat commits to its first reading, so it is exempt from the refusal and scans linear.
+        pytest.param(
+            r"""\bgit(\.(exe|cmd|bat))?["']?(?:\s+-\S+(?:\s+(?:"[^"]*"|'[^']*'|[^\s-](?:\\.|[^\s])*))?)*+\s+push\b""",
+            'scan',
+            None,
+            id='a-possessive-repeat-commits-to-its-first-reading',
+        ),
         pytest.param(
             r'(?:a|aa)*',
             'fullmatch',
@@ -309,6 +345,16 @@ def test_the_call_decides_what_backtracks(pattern: str, method: Method, failure:
     """`match` and `fullmatch` make one attempt where a scan makes one at each position, but a full match backtracks
     through every way to match the start of the text, where a scan takes the first."""
     assert linearity_failure(pattern, 0, method) == failure
+
+
+def test_a_too_branching_body_is_refused_at_the_step_cap(monkeypatch: pytest.MonkeyPatch):
+    """Counting a sample's readings stops at `_AMBIGUOUS_STEPS` and refuses that sample, rather than counting on."""
+    monkeypatch.setattr('tests._regex_steps._AMBIGUOUS_STEPS', 1)
+
+    assert (
+        linearity_failure(r'(a|aa)+b', 0)
+        == "repeat body matches 'a' in more than one way; make the repeat possessive or its alternatives disjoint"
+    )
 
 
 @pytest.mark.parametrize(
