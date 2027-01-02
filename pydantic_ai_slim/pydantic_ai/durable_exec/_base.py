@@ -181,11 +181,13 @@ from ._toolset import (
     guard_run_context,
     has_usage,
     load_failed_unit_side_effects,
+    measure_added_usage,
     opts_out_of_durable_unit,
     record_tool_call_result,
     resolve_tool_durable_config,
     run_args_validator,
     tool_call_side_effects,
+    tool_call_unit_usage,
     tool_call_usage_delta,
     toolset_for_unit,
     unwrap_recorded_tool_call_result,
@@ -2369,7 +2371,17 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             if ctx.usage_limits is not None:  # pragma: no branch
                 ctx.usage_limits.check_tokens(ctx.usage)
                 ctx.usage_limits.check_cost(ctx.usage, warn_if_cost_unavailable=False)
+        elif (unit_usage := tool_call_unit_usage(payload)) is not None and not run_here and self._counts_unit_usage():
+            # Limits are checked before the next request, as after an in-process delegate.
+            ctx.usage.incr(unit_usage)  # usage-attribution: ok, as above
         return self._unwrap_tool_result(payload)
+
+    async def _tool_unit_result(self, ctx: RunContext[AgentDepsT], call: Awaitable[Any]) -> CallToolResult:
+        """Run a tool call's body in its unit, recording what the container applies when it gets the result."""
+        if not self._records_unit_usage:
+            return await record_tool_call_result(call)
+        result, unit_usage = await measure_added_usage(ctx, record_tool_call_result(call))
+        return result if unit_usage is None else replace(result, unit_usage=unit_usage)
 
     async def _patched(self, patch_id: str) -> bool:
         """Whether this run takes the code path a change identified by `patch_id` introduced.
@@ -2530,8 +2542,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             params = await backend.parameter_transports.prepare_function_call(toolset, params)
             assert params.tool is not None
             with self._tool_run_context_scope(params.ctx) as durable_ctx:
-                return await record_tool_call_result(
-                    toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
+                return await self._tool_unit_result(
+                    durable_ctx, toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
                 )
 
         backend = self.get_durable_operation_backend()
@@ -2617,7 +2629,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
 
         async def call_tool_handler(params: DynamicToolsetCallToolParams) -> CallToolResult:
             with self._tool_run_context_scope(params.ctx) as durable_ctx:
-                return await record_tool_call_result(
+                return await self._tool_unit_result(
+                    durable_ctx,
                     call_dynamic_tool(
                         toolset,
                         params.name,
@@ -2625,7 +2638,7 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
                         durable_ctx,
                         tool_def=params.tool_def,
                         discovered_fingerprint=params.discovered_fingerprint,
-                    )
+                    ),
                 )
 
         backend = self.get_durable_operation_backend()
@@ -2836,8 +2849,8 @@ class BaseDurabilityCapability(AbstractCapability[AgentDepsT]):
             assert params.tool is not None
             with self._durable_run_context_scope(params.ctx) as durable_ctx:
                 async with toolset_for_unit(toolset, durable_ctx) as unit_toolset:
-                    return await record_tool_call_result(
-                        unit_toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
+                    return await self._tool_unit_result(
+                        durable_ctx, unit_toolset.call_tool(params.name, params.tool_args, durable_ctx, params.tool)
                     )
 
         backend = self.get_durable_operation_backend()
