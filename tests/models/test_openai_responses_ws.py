@@ -4203,3 +4203,33 @@ async def test_filtered_http_resend_of_a_gone_response_raises_the_first_error(
 
     assert exc_info.value.provider_error_code == 'previous_response_not_found'
     assert len(http.requests) == 1
+
+
+def _image_history() -> list[ModelMessage]:
+    """A turn with an image generation call, whose response a request doesn't continue from."""
+    return [
+        ModelRequest.user_text_prompt('first'),
+        ModelResponse(
+            parts=[NativeToolCallPart(tool_name='image_generation', tool_call_id='ig_gone', provider_name='openai')],
+            provider_name='openai',
+            provider_url='https://api.openai.com/v1/',
+        ),
+    ]
+
+
+async def test_deleted_image_generation_call_is_left_out_on_the_socket(
+    allow_model_requests: None, sockets: SocketHarness
+):
+    """Not a VCR test: a scripted error stands in for OpenAI deleting a response."""
+    gone: Frame = {
+        'type': 'error',
+        'status': 404,
+        'error': {'type': 'invalid_request_error', 'message': "Item with id 'ig_gone' not found."},
+    }
+    socket = sockets.pending[0]
+    socket.responses = deque([[gone], text_events()])
+    result = await Agent(_gone_model()).run('second', message_history=_image_history())
+
+    assert result.output == 'ready'
+    assert ['ig_gone' in str(frame['input']) for frame in socket.sent] == [True, False]
+    assert [frame.get('stream_id') for frame in socket.sent] == [None, None]

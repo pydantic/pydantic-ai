@@ -24,7 +24,9 @@ from pydantic_ai import (
     FinishReason,
     ModelAPIError,
     ModelHTTPError,
+    ModelRequest,
     ModelResponse,
+    NativeToolCallPart,
     PartStartEvent,
     RunContext,
     TextPart,
@@ -38,6 +40,7 @@ from pydantic_ai.usage import UsageLimits
 
 from .._inline_snapshot import snapshot
 from ..conftest import IsStr, RequestCapture, message, try_import
+from .mock_openai import with_history_digests
 from .test_openai_responses import _failed_response_json, _sse  # pyright: ignore[reportPrivateUsage]
 
 with try_import() as imports_successful:
@@ -1730,3 +1733,174 @@ async def test_openai_previous_response_id_does_not_resend_the_history(allow_mod
             await agent.run('Second turn', message_history=history, model_settings=settings)
 
     assert len(transport.bodies) == 2
+
+
+def _image_gone(image_id: str = 'ig_gone') -> httpx2.Response:
+    error = {'message': f"Item with id '{image_id}' not found.", 'type': 'invalid_request_error', 'param': 'input'}
+    return httpx2.Response(404, json={'error': error})
+
+
+_REASONING_IMAGE_TURN_JSON: dict[str, object] = {
+    **_IMAGE_TURN_JSON,
+    'output': [
+        {'type': 'reasoning', 'id': 'rs_image', 'summary': [], 'encrypted_content': 'opaque'},
+        _IMAGE_CALL_ITEM,
+        *_FINAL_MESSAGE_JSON['output'],
+    ],
+}
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('stream', [False, True], ids=['run', 'stream'])
+async def test_openai_responses_resends_without_a_deleted_image_generation_call(
+    allow_model_requests: None, stream: bool
+):
+    """A request refused for an image generation call OpenAI no longer has is sent once more without image calls,
+    and every later request that holds the image is sent twice.
+
+    Not a VCR test: a scripted refusal stands in for OpenAI deleting a response.
+    """
+    transport = _ConversationTransport(
+        turns=[
+            httpx2.Response(200, json=_REASONING_IMAGE_TURN_JSON),
+            _image_gone(),
+            _turn(_FINAL_MESSAGE_JSON, stream=stream),
+            _image_gone(),
+            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
+        ],
+        conversation_items=[],
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model)
+        first = await agent.run('First turn')
+        if stream:
+            async with agent.run_stream('Second turn', message_history=first.all_messages()) as second:
+                assert await second.get_output() == 'done'
+        else:
+            second = await agent.run('Second turn', message_history=first.all_messages())
+        await agent.run('Third turn', message_history=second.all_messages())
+
+    sent_images = ['image_generation_call' in [item.get('type') for item in body['input']] for body in transport.bodies]
+    assert sent_images == [False, True, False, True, False]
+    assert [item.get('type', item.get('role')) for item in transport.bodies[2]['input']] == [
+        'user',
+        'reasoning',
+        'message',
+        'user',
+    ]
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+async def test_openai_responses_resend_without_image_calls_keeps_the_previous_response_id(allow_model_requests: None):
+    """Not a VCR test: a scripted refusal stands in for OpenAI deleting a response."""
+    transport = _ConversationTransport(
+        turns=[_image_gone(), httpx2.Response(200, json=_FINAL_MESSAGE_JSON)], conversation_items=[]
+    )
+    history = with_history_digests(
+        [
+            ModelRequest.user_text_prompt('First turn'),
+            ModelResponse(
+                parts=[
+                    NativeToolCallPart(tool_name='image_generation', tool_call_id='ig_gone', provider_name='openai')
+                ],
+                provider_name='openai',
+                provider_url='https://api.openai.com/v1/',
+            ),
+        ]
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='resp_seed'))
+        await agent.run('Second turn', message_history=history)
+
+    assert [body.get('previous_response_id') for body in transport.bodies] == ['resp_seed', 'resp_seed']
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize('case', ['id-not-sent', 'other-404', 'flag-off', 'input-in-extra-body', 'conversation'])
+async def test_openai_responses_does_not_resend_without_image_calls(allow_model_requests: None, case: str):
+    """Not a VCR test: a scripted refusal stands in for OpenAI deleting a response."""
+    refusals = {
+        'id-not-sent': _image_gone('ig_other'),
+        'other-404': httpx2.Response(404, json={'error': {'message': 'No such model.'}}),
+    }
+    transport = _ConversationTransport(
+        turns=[httpx2.Response(200, json=_IMAGE_TURN_JSON), refusals.get(case, _image_gone())],
+        conversation_items=[],
+    )
+    settings = OpenAIResponsesModelSettings()
+    if case == 'input-in-extra-body':
+        settings['extra_body'] = {'input': 'Second turn'}
+    elif case == 'conversation':
+        settings['openai_conversation_id'] = 'conv_1'
+    profile = (
+        OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False) if case == 'flag-off' else None
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client), profile=profile)
+        agent = Agent(model)
+        history = (await agent.run('First turn')).all_messages()
+        with pytest.raises(ModelHTTPError):
+            await agent.run('Second turn', message_history=history, model_settings=settings)
+
+    assert len(transport.bodies) == 2
+
+
+@pytest.mark.vcr(ignore_hosts=['api.openai.com'])
+@pytest.mark.parametrize(
+    'second_failure',
+    [
+        _refusal('more-calls'),
+        _refusal('not-stored'),
+        _image_gone(),
+        httpx2.Response(500, json={'error': {'message': 'Server error.'}}, headers={'x-should-retry': 'false'}),
+    ],
+    ids=['refused', 'response-not-found', 'image-not-found', 'server-error'],
+)
+async def test_openai_responses_raises_the_first_error_when_the_resend_without_image_calls_fails(
+    allow_model_requests: None, second_failure: httpx2.Response
+):
+    """Not a VCR test: a scripted refusal stands in for OpenAI deleting a response."""
+    transport = _ConversationTransport(
+        turns=[httpx2.Response(200, json=_IMAGE_TURN_JSON), _image_gone(), second_failure], conversation_items=[]
+    )
+    async with transport.openai_client() as openai_client:
+        model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client))
+        agent = Agent(model)
+        history = (await agent.run('First turn')).all_messages()
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('Second turn', message_history=history)
+
+    assert exc_info.value.status_code == 404
+    assert 'ig_gone' in str(exc_info.value.body)
+    assert len(transport.bodies) == 3
+
+
+@pytest.mark.vcr(ignore_hosts=['test.openai.azure.com'])
+async def test_openai_responses_raises_the_first_error_when_azure_filters_the_resend_without_image_calls(
+    allow_model_requests: None,
+):
+    """Not a VCR test: a scripted refusal stands in for OpenAI deleting a response."""
+    content_filter = httpx2.Response(400, json={'error': {'code': 'content_filter', 'message': 'Filtered.'}})
+    transport = _ConversationTransport(
+        turns=[httpx2.Response(200, json=_IMAGE_TURN_JSON), _image_gone(), content_filter], conversation_items=[]
+    )
+    async with AsyncAzureOpenAI(
+        api_key='test',
+        azure_endpoint='https://test.openai.azure.com',
+        api_version='v1',
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(transport.handle)),
+    ) as azure_client:
+        model = OpenAIResponsesModel(
+            'gpt-5',
+            provider=AzureProvider(openai_client=azure_client),
+            profile=OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=True),
+        )
+        agent = Agent(model)
+        history = (await agent.run('First turn')).all_messages()
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await agent.run('Second turn', message_history=history)
+
+    assert exc_info.value.status_code == 404
+    assert len(transport.bodies) == 3

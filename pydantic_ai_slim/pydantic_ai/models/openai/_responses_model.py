@@ -435,6 +435,11 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     That request names nothing OpenAI looks up by ID: no response, and no image generation call. It's held on the copy
     so that a WebSocket retry or HTTP fallback, which builds the request again, keeps leaving them out.
     """
+    _omits_image_calls: bool = field(default=False, repr=False, compare=False)
+    """Set on a copy of the model that sends one request again after OpenAI no longer had an image generation call in it.
+
+    Unlike `_replays_history`, it keeps the request's `previous_response_id`.
+    """
 
     async def __aenter__(self) -> Self:
         await super().__aenter__()
@@ -2127,6 +2132,10 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         try:
             return await self._create_over_http(create_params, stream, model_settings, model_request_parameters)
         except ModelHTTPError as error:
+            if self._image_call_is_gone(error, given_settings, create_params):
+                return await self._resend_without_image_calls(
+                    error, messages, stream, given_settings, model_request_parameters
+                )
             # A response the run was cut off from is left to the resend below, which can continue from an earlier one.
             if self._previous_response_is_gone(
                 error, given_settings, create_params
@@ -2170,7 +2179,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         # An ID in `extra_body` replaces the chain's, so a resend would name it all the same.
         extra_body = given_settings.get('extra_body')
         return (
-            error.provider_error_code == 'previous_response_not_found'
+            not self._omits_image_calls
+            and error.provider_error_code == 'previous_response_not_found'
             and self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
             and given_settings.get('openai_previous_response_id') == 'auto'
             and isinstance(create_params.get('previous_response_id'), str)
@@ -2191,6 +2201,57 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             resent = await model._responses_create(messages, stream, given_settings, model_request_parameters)
         except Exception:
             # As for the resend after a cut-off response, the caller gets the refusal of the request they made.
+            raise refusal
+        if isinstance(resent, ModelResponse):
+            raise refusal
+        return resent
+
+    def _image_call_is_gone(
+        self,
+        error: ModelHTTPError,
+        given_settings: OpenAIResponsesModelSettings,
+        create_params: _ResponsesCreateParams,
+    ) -> bool:
+        """Whether OpenAI no longer has an image generation call the request sent.
+
+        It looks those up by ID even when the item is sent inline, so the call goes with the response that made it,
+        see https://github.com/pydantic/pydantic-ai/pull/9388.
+        """
+        # An `input` in `extra_body` replaces the request's, so a resend would send the same items.
+        extra_body = given_settings.get('extra_body')
+        body = error.body
+        if (
+            error.status_code != 404
+            or not self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
+            or isinstance(create_params.get('conversation'), str)
+            or (_utils.is_body_mapping(extra_body) and 'input' in extra_body)
+            or not _is_str_dict(body)
+        ):
+            return False
+        # The error has no `code`, so the ID it names is read from the message.
+        message = str(body.get('message'))
+        return any(
+            item.get('type') == 'image_generation_call' and f"'{item.get('id')}'" in message
+            for item in create_params['input']
+        )
+
+    async def _resend_without_image_calls(
+        self,
+        refusal: ModelHTTPError,
+        messages: list[ModelRequest | ModelResponse],
+        stream: bool,
+        given_settings: OpenAIResponsesModelSettings,
+        model_request_parameters: ModelRequestParameters,
+    ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent]:
+        """Send the request once more without image generation calls, raising `refusal` if that fails too."""
+        model = _utils.replace_no_init(self, _omits_image_calls=True)
+        try:
+            # Not through `_responses_create`, which could send it a third time.
+            create_params, model_settings = await model._prepare_responses_create(
+                messages, given_settings, model_request_parameters
+            )
+            resent = await model._create_over_http(create_params, stream, model_settings, model_request_parameters)
+        except Exception:
             raise refusal
         if isinstance(resent, ModelResponse):
             raise refusal
@@ -2286,8 +2347,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                 websocket_stream.pending_event = await anext(websocket_stream)
                 return websocket_stream
         except ModelHTTPError as exc:
+            resending = None
             if self._previous_response_is_gone(exc, given_settings, create_params):
-                return await self._resend_history_on_websocket(
+                resending = _utils.replace_no_init(self, _replays_history=True)
+            elif self._image_call_is_gone(exc, given_settings, create_params):
+                resending = _utils.replace_no_init(self, _omits_image_calls=True)
+            if resending is not None:
+                return await resending._resend_on_websocket(
                     exc, websocket_stream, messages, stream, model_settings, given_settings, model_request_parameters
                 )
             max_retries = model_settings.get('max_retries', self.client.max_retries)
@@ -2306,7 +2372,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             websocket_stream, messages, stream, model_settings, given_settings, model_request_parameters
         )
 
-    async def _resend_history_on_websocket(
+    async def _resend_on_websocket(
         self,
         refusal: ModelHTTPError,
         websocket_stream: ResponsesWebSocketStream,
@@ -2316,14 +2382,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         given_settings: OpenAIResponsesModelSettings,
         model_request_parameters: ModelRequestParameters,
     ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent] | ResponsesWebSocketStream:
-        """Send the request once more with the whole history, on a lane reserved again or over HTTP.
+        """Send the request once more from this copy of the model, on a lane reserved again or over HTTP.
 
         Raises `refusal` if that fails too. The retry budget carries over.
         """
         from ._responses_websocket import ResponsesWebSocketStream
 
         await websocket_stream.close()
-        model = _utils.replace_no_init(self, _replays_history=True)
         try:
             lane = await self._reserve_websocket_lane(asyncio.get_running_loop(), messages, given_settings)
             if lane is None:
@@ -2332,13 +2397,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
                     **given_settings,
                     'max_retries': max(0, max_retries - websocket_stream.rejection_retries),
                 }
-                resent = await _utils.replace_no_init(model, _websocket_stream=None)._responses_create(
+                resent = await _utils.replace_no_init(self, _websocket_stream=None)._responses_create(
                     messages, stream, http_settings, model_request_parameters
                 )
             else:
                 lane.retried = websocket_stream.retried
                 lane.rejection_retries = websocket_stream.rejection_retries
-                resent = await model._create_on_websocket_lane(
+                resent = await self._create_on_websocket_lane(
                     lane, messages, stream, given_settings, model_request_parameters
                 )
         except Exception:
@@ -4067,7 +4132,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         elif item.tool_name == ImageGenerationTool.kind and item.tool_call_id:
             # The API always resolves an `image_generation_call` by its ID, even when
             # `result` is sent inline, so one from an unstored response can't be sent back.
-            if not context.store_disabled and not self._replays_history:
+            if not (context.store_disabled or self._replays_history or self._omits_image_calls):
                 # The cast is necessary because of https://github.com/openai/openai-python/issues/2648
                 image_generation_item = cast(
                     responses.response_input_item_param.ImageGenerationCall,

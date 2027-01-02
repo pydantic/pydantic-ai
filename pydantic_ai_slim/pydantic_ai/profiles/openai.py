@@ -768,7 +768,10 @@ class OpenAIModelProfile(ModelProfile, total=False):
     The flag also covers a response the API no longer has: when an `'auto'` request is answered with
     `previous_response_not_found`, over HTTP or a WebSocket, it is sent once more with the whole history, no
     `previous_response_id` and no image generation calls. Over HTTP, a cut-off response is handled as above instead,
-    so the error is raised if the earlier response is gone too."""
+    so the error is raised if the earlier response is gone too.
+
+    It also covers a deleted image generation call: a request answered with 404 naming one it sent is sent once more
+    without image generation calls, keeping any `previous_response_id`. Conversation requests raise the error."""
 
     openai_responses_background_items_expire: bool
     """Whether the API deletes a background response's stored items soon after it completes.
