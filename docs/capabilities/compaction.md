@@ -187,8 +187,10 @@ from pydantic_ai import (
     Agent,
     CompactionPart,
     ModelRequest,
+    ModelResponse,
     RunContext,
     SystemPromptPart,
+    ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
@@ -198,16 +200,34 @@ class KeepLatestTurn(AbstractCapability[Any]):
     async def compact_history(
         self, ctx: RunContext[Any], request: CompactionRequest
     ) -> CompactionResult | None:
+        messages = request.messages
+        prompts = [
+            index
+            for index, message in enumerate(messages)
+            if isinstance(message, ModelRequest)
+            and any(isinstance(part, UserPromptPart) for part in message.parts)
+        ]
         # A turn starts with a user prompt, so cutting there keeps each tool call with its result.
-        start = max(
-            (
-                index
-                for index, message in enumerate(request.messages)
-                if isinstance(message, ModelRequest)
-                and any(isinstance(part, UserPromptPart) for part in message.parts)
-            ),
-            default=0,
-        )
+        # A prompt sent with a tool result, or enqueued behind a request of the same run, is part
+        # of the turn before it.
+        turns = [
+            index
+            for index in prompts
+            if not any(isinstance(part, ToolReturnPart) for part in messages[index].parts)
+            and (
+                isinstance(messages[index - 1], ModelResponse)
+                or messages[index - 1].run_id != messages[index].run_id
+            )
+        ]
+        start = max(turns, default=0)
+        # Cut at the latest prompt instead after a context overflow, so the retried request gets
+        # smaller, and when the kept turn holds a `CompactionPart`, which would follow ours.
+        if request.reason == 'context_overflow' or any(
+            isinstance(part, CompactionPart)
+            for message in messages[start:]
+            for part in message.parts
+        ):
+            start = max(prompts, default=0)
         if start == 0:
             return None
         part = CompactionPart(

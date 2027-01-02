@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import KW_ONLY, dataclass, field
+from functools import partial
 
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.exceptions import UserError
@@ -25,6 +26,7 @@ from pydantic_ai_harness.compaction._shared import (
     estimate_context_tokens,
     estimate_token_count,
     iter_tool_pairs,
+    keep_active_turn,
     rebuild_with_cleared,
     user_turn_starts,
 )
@@ -147,7 +149,8 @@ class ClearToolResults(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
     current turn, the one the model is answering, is never cleared, so `0` clears the results of
     every earlier turn. Prompts added by harness capabilities, such as pinned messages and
     compaction receipts, don't start a turn, and neither does user content sent with tool results,
-    such as a `ToolReturn`'s `content`. Replaces the `keep_pairs` count when set."""
+    such as a `ToolReturn`'s `content`. A request enqueued behind the current turn doesn't start one
+    either, except after a context overflow. Replaces the `keep_pairs` count when set."""
 
     def __post_init__(self) -> None:
         if isinstance(self.tools, str):
@@ -177,11 +180,11 @@ class ClearToolResults(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
             ctx,
             strategy=self.strategy_id,
             request=request,
-            compact=lambda: self._compact(request),
+            compact=lambda: self._compact(ctx, request),
             tokenizer=self.tokenizer,
         )
 
-    async def _compact(self, request: CompactionRequest) -> CompactionResult | None:
+    async def _compact(self, ctx: RunContext[AgentDepsT], request: CompactionRequest) -> CompactionResult | None:
         messages = request.messages
         latest = latest_compaction(messages)
         if latest is not None and isinstance(messages[latest[0]], ModelResponse):
@@ -196,7 +199,8 @@ class ClearToolResults(MigratesLegacySummaries[AgentDepsT], AbstractCapability[A
         else:
             # Only pairs whose call and return both come before the kept turns are cleared, and only
             # those messages are rebuilt, so the kept turns go out unchanged.
-            boundary = self._kept_turns_start(messages, self.keep_turns)
+            turns_start = partial(self._kept_turns_start, keep_turns=self.keep_turns)
+            boundary = await keep_active_turn(ctx, request, messages, turns_start(messages), turns_start=turns_start)
             older, kept = messages[:boundary], messages[boundary:]
             clearable = iter_tool_pairs(older)
 

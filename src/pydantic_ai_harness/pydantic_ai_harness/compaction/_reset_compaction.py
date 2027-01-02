@@ -48,6 +48,7 @@ from pydantic_ai_harness.compaction._shared import (
     is_harness_data,
     is_user_part,
     iter_tool_pairs,
+    keep_active_turn,
     leaves_out_workspace,
     record_span_attributes,
     safe_cutoff_from,
@@ -309,7 +310,7 @@ class ResetCompaction(MigratesLegacySummaries[AgentDepsT], AbstractCapability[Ag
         after the standing system prompt, and the first request's user content follows them.
         """
         messages = request.messages
-        cutoff = find_safe_cutoff(messages, self.keep_messages)
+        cutoff = await keep_active_turn(ctx, request, messages, find_safe_cutoff(messages, self.keep_messages))
         if cutoff <= 0:
             return None
         if (latest := latest_compaction(messages)) is not None and latest[0] >= cutoff:
