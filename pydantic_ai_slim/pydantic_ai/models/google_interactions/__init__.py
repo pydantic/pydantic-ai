@@ -461,15 +461,18 @@ class GoogleInteractionsModel(Model[Client]):
 
     @contextmanager
     def _map_credential_errors(self) -> Generator[None]:
-        """Map a failed credential refresh while a request is sent.
+        """Map a failed credential refresh while a request is sent, including on a continuation of a long decode.
 
         This is separate from `_map_api_errors`, which also spans the `yield` of `request_stream`, where a caller's
-        own google-auth errors must pass through unchanged.
+        own errors must pass through unchanged. A stream maps a failed continuation where it's read.
         """
         try:
             yield
-        except (TransportError, RefreshError) as e:
-            raise _google_common.map_google_credential_error(self.model_name, e) from e
+        except (TransportError, RefreshError, ContinuationInterruptedError) as e:
+            error = e.__cause__ if isinstance(e, ContinuationInterruptedError) else e
+            if isinstance(error, TransportError | RefreshError):
+                raise _google_common.map_google_credential_error(self.model_name, error) from e
+            raise
 
     @contextmanager
     def _map_api_errors(self) -> Generator[None]:
@@ -498,10 +501,6 @@ class GoogleInteractionsModel(Model[Client]):
                 raise self._status_error(error.response.status_code, error.body, headers, str(error)) from exc
             elif isinstance(error, APIError):
                 raise _model_errors.stream_error(self.model_name, str(error), error.body) from exc
-            elif isinstance(error, TransportError | RefreshError):
-                # Only a `ContinuationInterruptedError` cause gets here. Catching google-auth's errors in this
-                # method's `except` would also map a caller's own, thrown into `request_stream`'s `yield`.
-                raise _google_common.map_google_credential_error(self.model_name, error) from exc
             raise
 
     def _status_error(

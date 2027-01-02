@@ -75,6 +75,7 @@ with try_import() as imports_successful:
         TransportError as GoogleAuthTransportError,
     )
     from google.genai import Client as GoogleClient
+    from google.genai.errors import ContinuationInterruptedError
     from google.genai.types import HttpOptions, HttpRetryOptions
     from google.oauth2.credentials import Credentials as GoogleCredentials
     from groq import AsyncGroq
@@ -3742,29 +3743,39 @@ async def test_google_credential_refresh_error_on_interactions_continuation(allo
     provider = GoogleCloudProvider(
         credentials=credentials, project='test-project', location='us-central1', http_client=http_client
     )
-    agent = Agent(GoogleInteractionsModel('gemini-2.5-flash', provider=provider))
+    model = GoogleInteractionsModel('gemini-2.5-flash', provider=provider)
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
 
-    with pytest.raises(ModelConnectionError) as exc_info:
-        if stream:
-            async with agent.run_stream('hello') as result:
-                await result.get_output()
-        else:
-            await agent.run('hello')
+    if stream:
+        async with model_request_stream(model, messages) as response:
+            # Caught inside the block: the code reading the stream sees the category, not only the code around it.
+            with pytest.raises(ModelConnectionError) as exc_info:
+                async for _ in response:
+                    pass
+    else:
+        with pytest.raises(ModelConnectionError) as exc_info:
+            await Agent(model).run('hello')
 
     assert exc_info.value.message == 'Failed to retrieve Google credentials (`TransportError`)'
     assert exc_info.value.__cause__ is not None
     assert exc_info.value.__cause__.__cause__ is error
 
 
-async def test_google_interactions_stream_leaves_callers_google_auth_error(allow_model_requests: None):
+@pytest.mark.parametrize('wrapped', [False, True], ids=['google-auth', 'continuation'])
+async def test_google_interactions_stream_leaves_callers_google_auth_error(allow_model_requests: None, wrapped: bool):
     """A google-auth error raised by the caller's own code while it reads a model stream is not the model's.
 
     Not a VCR test: the error is raised by the test, not by a provider.
     """
-    error = GoogleAuthTransportError("the caller's own request failed")
+    error: Exception = GoogleAuthTransportError("the caller's own request failed")
+    if wrapped:
+        # As the caller's own `google-genai` call raises it.
+        interrupted = ContinuationInterruptedError('interrupted')
+        interrupted.__cause__ = error
+        error = interrupted
     model = _google_interactions(lambda request: _continuing_interaction(True))
 
-    with pytest.raises(GoogleAuthTransportError) as exc_info:
+    with pytest.raises(type(error)) as exc_info:
         async with model_request_stream(model, [ModelRequest.user_text_prompt('hello')]):
             raise error
 

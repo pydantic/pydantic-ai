@@ -36,13 +36,13 @@ You can authenticate using [application default credentials](https://cloud.googl
 Whichever way you authenticate, you'll need to have the Vertex AI API (now branded as Google Cloud AI) enabled in your Google Cloud account.
 
 When `GoogleModel`, `GoogleInteractionsModel`, `GoogleEmbeddingModel`, `GoogleImageGenerationModel` or
-`GoogleDecisionsModel` refreshes expired Google credentials for a request and the refresh fails, the request raises a
-[`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] subclass instead of google-auth's own error, so a
-[fallback model](overview.md#fallback-model) configured around `GoogleModel` or `GoogleInteractionsModel` takes over by
-default. A transport failure reaching the token endpoint, a
+`GoogleDecisionsModel` refreshes expired Google credentials for a request and the refresh fails with google-auth's
+`TransportError` or `RefreshError`, the request raises a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError]
+subclass instead, so a [fallback model](overview.md#fallback-model) configured around `GoogleModel` or
+`GoogleInteractionsModel` takes over by default. A transport failure reaching the token endpoint, a
 refresh failure google-auth marks retryable, or a refresh failure caused by a transport failure — as Compute Engine
 credentials surface a metadata-server outage — raises [`ModelConnectionError`][pydantic_ai.exceptions.ModelConnectionError]:
-waiting may fix it, so transient-error retries apply. Any other refresh failure — a revoked or expired refresh token, a
+waiting may fix it, so transient-error retries apply. Any other `RefreshError` — a revoked or expired refresh token, a
 missing token file, a credential executable that exits non-zero — is permanent and raises
 [`ModelAuthenticationError`][pydantic_ai.exceptions.ModelAuthenticationError], which transient-error retries do not retry.
 Impersonated credentials raise unflagged refresh failures for every non-200 response from the IAM endpoint, including 429
