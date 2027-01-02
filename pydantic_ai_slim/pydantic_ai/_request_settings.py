@@ -6,10 +6,12 @@ See [`AbstractCapability.resolve_model_settings`][pydantic_ai.capabilities.Abstr
 from __future__ import annotations as _annotations
 
 import warnings
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, TypeGuard
 
+from ._utils import is_list, is_str_dict
 from ._warnings import PydanticAIDeprecationWarning
-from .settings import ModelSettings, merge_model_settings
+from .settings import ModelSettings, ToolOrOutput, merge_model_settings
 
 if TYPE_CHECKING:
     from ._run_context import RunContext
@@ -19,12 +21,41 @@ __all__ = (
     'credential_header_names',
     'merge_request_settings',
     'resolve_request_settings',
+    'restore_tool_choice',
     'sent_request_settings',
     'warn_recorded_credential_headers',
 )
 
 _CREDENTIAL_HEADER_NAMES = frozenset({'authorization', 'proxy-authorization', 'cookie'})
 _CREDENTIAL_HEADER_SUFFIXES = ('-key', '-token', '-secret')
+
+
+def _is_settings_dict(value: object) -> TypeGuard[ModelSettings]:
+    """Whether `value` is the `dict` that `ModelSettings` is at runtime."""
+    return is_str_dict(value)
+
+
+def restore_tool_choice(model_settings: Mapping[str, object] | None) -> ModelSettings | None:
+    """`model_settings` with a `tool_choice` mapping read back as the `ToolOrOutput` it stands for.
+
+    `ToolOrOutput` is the only dataclass among the settings, so JSON, such as a durable engine's payload or a spec,
+    holds it as a mapping. Only the exact form `{'function_tools': [<tool name>, ...]}` is read back: any other
+    mapping is left as it is. The settings are copied rather than changed, and returned as given when there's nothing
+    to read back.
+    """
+    if model_settings is None:
+        return None
+    settings: object = model_settings
+    tool_choice = model_settings.get('tool_choice')
+    if is_str_dict(tool_choice) and list(tool_choice) == ['function_tools']:
+        names = tool_choice['function_tools']
+        if is_list(names):
+            # Filtered rather than converted with `str()`, which would rename a `(str, Enum)` member.
+            str_names = [name for name in names if isinstance(name, str)]
+            if len(str_names) == len(names):
+                settings = {**model_settings, 'tool_choice': ToolOrOutput(function_tools=str_names)}
+    assert _is_settings_dict(settings)
+    return settings
 
 
 def merge_request_settings(base: ModelSettings | None, overrides: ModelSettings | None) -> ModelSettings | None:

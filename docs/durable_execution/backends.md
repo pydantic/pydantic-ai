@@ -150,6 +150,11 @@ writes JSON-compatible journal payloads itself. Both implement
 [`DurabilityCodec`][pydantic_ai.durable_exec.DurabilityCodec]. Arguments, results, tool control-flow
 signals, and decorated capability operations all cross the selected codec boundary.
 
+JSON holds a [`ToolOrOutput`][pydantic_ai.settings.ToolOrOutput] `tool_choice` as a mapping. The base class's model
+operations and durable model request hooks read it back, so the model and those hooks receive a `ToolOrOutput`. The
+settings a durable hook returns are applied to the request as recorded, so later code that runs in the durable
+container can see the mapping.
+
 JSON-journal engines should set `DurabilityEngineSpec.serialization_failure` to convert deterministic
 codec failures into the engine's terminal or non-retryable exception type. Such values cannot become
 serializable on retry.

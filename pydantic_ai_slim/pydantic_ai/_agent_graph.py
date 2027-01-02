@@ -182,7 +182,7 @@ from ._instructions import (
     update_loaded_instruction_history,
     update_lowered_instruction_history,
 )
-from ._request_settings import sent_request_settings, warn_recorded_credential_headers
+from ._request_settings import restore_tool_choice, sent_request_settings, warn_recorded_credential_headers
 from ._run_context import (
     AnchoredEvidence,
     ContextValues,
@@ -3338,9 +3338,11 @@ def _forces_tool_choice_itself(request_context: ModelRequestContext) -> bool:
         request_context.model_settings
     ):
         return False
+    # A durable hook returns its settings as JSON holds them, so a `ToolOrOutput` is a mapping here.
+    model_settings = restore_tool_choice(request_context.model_settings)
     with suppress_unsupported_setting_warnings():
         settings, params = request_context.model.prepare_request(
-            request_context.model_settings, request_context.model_request_parameters
+            model_settings, request_context.model_request_parameters
         )
     return not params._unforced_tool_choice and is_forcing(resolve_tool_choice(settings, params))  # pyright: ignore[reportPrivateUsage]
 
