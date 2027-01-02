@@ -2246,6 +2246,13 @@ class TestMCPToolsetIntegration:
                 RunUsage(requests=2, input_tokens=220, output_tokens=90, tool_calls=1),
                 id='later-model-raises',
             ),
+            pytest.param(
+                'raises',
+                100,
+                ['boom', 'The next request would exceed the total_tokens_limit of 100'],
+                RunUsage(requests=1, input_tokens=110, output_tokens=45, tool_calls=1),
+                id='later-model-raises-past-the-limit',
+            ),
         ],
     )
     async def test_in_process_sampling_counts_the_attempts_a_fallback_model_moved_on_from(
