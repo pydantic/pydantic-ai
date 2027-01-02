@@ -802,6 +802,20 @@ async def test_revalidate_function_call_reads_aliased_arguments_as_they_were_val
             await revalidate_function_call(toolset, params, engine_spec=SPEC)
 
 
+async def test_alias_choices_schema_shows_the_first_choice():
+    """The model sees the first of the `AliasChoices` names, as the documented workaround says.
+
+    Not a VCR test: the tool's schema is built locally.
+    """
+    toolset = FunctionToolset[None]([alias_choices_kwargs])
+    ctx = RunContext[None](deps=None, model=TestModel(), usage=RunUsage())
+    tool = (await toolset.get_tools(ctx))['alias_choices_kwargs']
+
+    assert tool.tool_def.parameters_json_schema['properties'] == snapshot(
+        {'maxItems': {'default': 10, 'type': 'integer'}}
+    )
+
+
 class Creds(BaseModel):
     token: SecretStr
     key: SecretBytes = Field(alias='apiKey')
