@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field
@@ -10,13 +11,21 @@ from decimal import Decimal
 from functools import partial
 
 import anyio
+import httpx2
 import pytest
 from pydantic import BaseModel
 
 from pydantic_ai import Agent, NativeOutput, PromptedOutput, RunContext, ToolReturn
-from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionRequest,
+    CompactionResult,
+    CompactionThreshold,
+    NativeTool,
+)
 from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
+    AgentStreamEvent,
     BinaryContent,
     CachePoint,
     CompactionPart,
@@ -30,12 +39,16 @@ from pydantic_ai.messages import (
     ModelResponse,
     ModelResponsePart,
     ModelSource,
+    NativeToolCallPart,
     OperatorSource,
+    PartDeltaEvent,
+    PartStartEvent,
     RetryFeedbackPart,
     RetryInfo,
     SystemPromptPart,
     TextContent,
     TextPart,
+    TextPartDelta,
     ToolCallPart,
     ToolResultSource,
     ToolReturnPart,
@@ -44,19 +57,31 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters, ModelResolutionContext
 from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai.models.instrumented import InstrumentationSettings
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import AgentDepsT
 from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
 from pydantic_ai_harness.background_tools import BackgroundToolResultPart
-from pydantic_ai_harness.compaction import InContextCompaction, pin
+from pydantic_ai_harness.compaction import InContextCompaction, drain_summary_events, pin
 from pydantic_ai_harness.memory import MemorySnapshotPart
 from tests._inline_snapshot import snapshot
 from tests._timeouts import READINESS_WAIT_TIMEOUT
-from tests.conftest import try_import
+from tests.conftest import RequestCapture, try_import
 from tests.function_model_prefix import COMPACTION_REWRITES_HISTORY
+
+with try_import() as anthropic_installed:
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+with try_import() as openai_installed:
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText, ResponseTextDeltaEvent
+
+    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.providers.openai import OpenAIProvider
+    from tests.models.mock_openai import response_message, response_stream
 
 with try_import() as logfire_installed:
     from logfire.testing import CaptureLogfire
@@ -242,6 +267,393 @@ def search(query: str) -> str:
 
 
 class TestInContextCompaction:
+    @pytest.mark.parametrize(
+        ('window', 'used', 'settings', 'expected_cap'),
+        [
+            (32_000, 19_000, ModelSettings(), None),
+            # Below 20k input tokens, but the record instruction takes some of the remaining space.
+            (32_000, 19_950, ModelSettings(), 12_000),
+            (32_000, 19_950, ModelSettings(max_tokens=3000), None),
+            (32_000, 27_199, ModelSettings(max_tokens=3000), None),
+            (32_000, 27_200, ModelSettings(max_tokens=3000), 3000),
+            (32_000, 29_000, None, None),
+            (None, 29_000, ModelSettings(), None),
+            (8000, 1000, ModelSettings(), None),
+        ],
+    )
+    async def test_reserves_space_for_the_record(
+        self, window: int | None, used: int, settings: ModelSettings | None, expected_cap: int | None
+    ):
+        recorder = Recorder(record='<summary>Booked</summary>')
+        original = settings.copy() if settings is not None else None
+        profile = ModelProfile(context_window=window) if window is not None else ModelProfile()
+        agent = Agent(
+            FunctionModel(recorder, profile=profile), capabilities=[InContextCompaction(model_settings=settings)]
+        )
+        messages = [
+            ModelRequest(parts=[UserPromptPart('book')]),
+            ModelResponse(parts=[TextPart('details ' * 100)], usage=RequestUsage(input_tokens=used)),
+        ]
+        result = await agent.run('next', message_history=messages)
+        if expected_cap is None:
+            assert recorder.compactions == []
+            assert not result.compactions
+        else:
+            [(_, info)] = recorder.compactions
+            assert info.model_settings and info.model_settings.get('max_tokens') == expected_cap
+            assert [record.reason for record in result.compactions] == ['threshold']
+        assert settings == original
+
+    @pytest.mark.parametrize('scoped', [False, True])
+    async def test_explicit_threshold_wins_over_the_record_reserve(self, scoped: bool):
+        recorder = Recorder(record='<summary>Booked</summary>')
+        strategy = InContextCompaction[None](model_settings=ModelSettings())
+        threshold = CompactionThreshold(tokens=30_000, capability=strategy if scoped else None)
+        agent = Agent(
+            FunctionModel(recorder, profile=ModelProfile(context_window=32_000)),
+            deps_type=type(None),
+            capabilities=[strategy, threshold],
+        )
+        messages = [
+            ModelRequest(parts=[UserPromptPart('book')]),
+            ModelResponse(parts=[TextPart('details ' * 100)], usage=RequestUsage(input_tokens=28_000)),
+        ]
+        await agent.run('next', message_history=messages)
+        assert not recorder.compactions
+        await agent.run('next', message_history=messages, compact=True)
+        [(_, info)] = recorder.compactions
+        assert info.model_settings and info.model_settings.get('max_tokens') == 12_000
+
+    async def test_threshold_for_another_strategy_leaves_the_record_trigger_active(self):
+        recorder = Recorder(record='invalid')
+        fallback = Summarize[None]()
+        agent = Agent(
+            FunctionModel(recorder, profile=ModelProfile(context_window=32_000)),
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=30_000, capability=fallback),
+                InContextCompaction[None](model_settings=ModelSettings()),
+                fallback,
+            ],
+        )
+        messages = [
+            ModelRequest(parts=[UserPromptPart('book')]),
+            ModelResponse(parts=[TextPart('details ' * 100)], usage=RequestUsage(input_tokens=21_000)),
+        ]
+        result = await agent.run('next', message_history=messages)
+        assert len(recorder.compactions) == 1
+        assert [record.handler for record in result.compactions] == ['summarize']
+
+    @pytest.mark.parametrize('override', [False, True])
+    async def test_streams_only_the_raw_record_to_the_preview(self, override: bool):
+        preview: list[str] = []
+        answer: list[str] = []
+        prefix = history()
+        record = '<compaction><summary>Booked</summary><quote source="user">Lisbon</quote></compaction>'
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            assert [tool.name for tool in info.function_tools] == ['search']
+            assert info.model_settings and info.model_settings.get('temperature') == 0.3
+            if messages[:-1] == prefix:
+                assert model.counted_settings == [info.model_settings]
+                assert info.model_settings.get('extra_headers') == {'Authorization': 'Bearer tenant-token'}
+                assert info.model_settings.get('max_tokens') == (3000 if override else 500)
+                yield record[:16]
+                assert preview == [record[:16]]
+                yield record[16:]
+            else:
+                assert info.model_settings.get('max_tokens') == 500
+                yield 'done'
+
+        async def collect(target: list[str], ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]):
+            async for event in events:
+                if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                    target.append(event.part.content)
+                elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                    target.append(event.delta.content_delta)
+
+        model = _RecordCounted(Recorder())
+        model.stream_function = respond
+        agent = Agent(
+            model,
+            deps_type=type(None),
+            tools=[search],
+            capabilities=[
+                _GatewayCredential(),
+                InContextCompaction(
+                    event_stream_handler=partial(collect, preview),
+                    model_settings=ModelSettings(max_tokens=3000) if override else None,
+                ),
+            ],
+        )
+        result = await agent.run(
+            'next',
+            message_history=prefix,
+            compact=True,
+            event_stream_handler=partial(collect, answer),
+            model_settings=ModelSettings(temperature=0.3, max_tokens=500),
+            usage_limits=UsageLimits(count_tokens_before_request=True),
+        )
+        assert ''.join(preview) == record
+        assert answer == ['done']
+        [part] = [p for p in sent_parts(result.all_messages()) if isinstance(p, CompactionPart)]
+        assert part.content and part.content.startswith('Booked\n') and '<compaction_quote' in part.content
+        assert result.usage.requests == 2
+        assert result.usage.output_tokens > result.response.usage.output_tokens
+
+    async def test_drains_after_preview_returns(self):
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield '<summary>'
+            yield 'Booked</summary>'
+
+        async def preview(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]):
+            await anext(aiter(events))
+
+        agent = Agent(
+            FunctionModel(Recorder(), stream_function=respond),
+            capabilities=[InContextCompaction(event_stream_handler=preview)],
+        )
+        result = await agent.run('next', message_history=history(), compact=True)
+        assert [p.content for p in sent_parts(result.all_messages()) if isinstance(p, CompactionPart)] == ['Booked']
+
+    @pytest.mark.parametrize('outcome', ['invalid', 'larger', 'failed', 'cancelled'])
+    async def test_discards_preview(self, outcome: str):
+        cleared = False
+        usage = RunUsage()
+        recorder = Recorder()
+
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield '<summary>' + 'verbose ' * 500 + '</summary>' if outcome == 'larger' else '<summary>unfinished'
+            if outcome == 'failed':
+                raise ModelAPIError('function', 'overloaded')
+
+        async def preview(ctx: RunContext[object], events: AsyncIterable[AgentStreamEvent]):
+            nonlocal cleared
+            try:
+                async for _ in events:
+                    if outcome == 'cancelled':
+                        scope.cancel()
+                        await anyio.lowlevel.checkpoint()
+            finally:
+                cleared = True
+
+        agent = Agent(
+            FunctionModel(recorder, stream_function=respond),
+            capabilities=[InContextCompaction(event_stream_handler=preview)],
+        )
+        with anyio.CancelScope() as scope:
+            result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'}, usage=usage)
+            assert not result.compactions
+            assert not any(isinstance(p, CompactionPart) for p in sent_parts(result.all_messages()))
+            if outcome in ('invalid', 'larger'):
+                assert usage.requests == 2
+                assert usage.output_tokens > result.response.usage.output_tokens
+        assert cleared
+        assert scope.cancelled_caught == (outcome == 'cancelled')
+        assert len(recorder.requests) == (0 if outcome == 'cancelled' else 1)
+        await assert_nothing_reserved(usage)
+
+    async def test_rejected_stream_checks_usage_before_fallback(self):
+        async def respond(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield 'no record ' * 50
+
+        summarize = Summarize()
+        agent = Agent(
+            FunctionModel(stream_function=respond),
+            capabilities=[InContextCompaction(event_stream_handler=drain_summary_events), summarize],
+        )
+        with pytest.raises(UsageLimitExceeded, match='output_tokens_limit of 10'):
+            await agent.run(
+                'next',
+                message_history=history(),
+                compact={'reason': 'threshold'},
+                usage_limits=UsageLimits(output_tokens_limit=10),
+            )
+        assert summarize.calls == 0
+
+    @pytest.mark.skipif(not anthropic_installed(), reason='anthropic not installed')
+    async def test_local_denial_keeps_anthropics_cached_tools_and_choice(
+        self, allow_model_requests: None, request_capture: RequestCapture
+    ):
+        def lookup(city: str) -> str:
+            """Look up flights to a city."""
+            raise AssertionError('The record request must never dispatch a tool.')  # pragma: no cover
+
+        replies = iter(['Earlier reply ' * 50, '<summary>Booked</summary>', 'done'])
+
+        def reply(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(
+                200,
+                json={
+                    'id': 'msg_1',
+                    'type': 'message',
+                    'role': 'assistant',
+                    'model': 'claude-sonnet-4-5',
+                    'content': [{'type': 'text', 'text': next(replies)}],
+                    'stop_reason': 'end_turn',
+                    'usage': {'input_tokens': 10, 'output_tokens': 5},
+                },
+            )
+
+        async with request_capture.http_client(transport=httpx2.MockTransport(reply)) as client:
+            model = AnthropicModel('claude-sonnet-4-5', provider=AnthropicProvider(api_key='test', http_client=client))
+            agent = Agent(
+                model,
+                tools=[lookup],
+                model_settings={'max_tokens': 1000},
+                capabilities=[InContextCompaction(model_settings={'tool_choice': 'none', 'max_tokens': 500})],
+            )
+            first = await agent.run('Find a flight')
+            result = await agent.run('next', message_history=first.all_messages(), compact=True)
+        assert result.output == 'done'
+        original, record, answer = request_capture.bodies('/messages')
+        assert (original['max_tokens'], record['max_tokens'], answer['max_tokens']) == (1000, 500, 1000)
+        assert original['tools'] == record['tools'] == answer['tools']
+        assert 'Look up flights to a city.' in str(record['tools'])
+        assert original['tool_choice'] == record['tool_choice'] == answer['tool_choice'] == {'type': 'auto'}
+        assert isinstance(record['messages'], list) and record['messages'][:1] == original['messages']
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    async def test_ignores_a_local_call_and_uses_the_summary_without_another_request(self, streaming: bool):
+        calls: list[str] = []
+
+        def lookup(city: str) -> str:
+            calls.append(city)  # pragma: no cover
+            return 'found'  # pragma: no cover
+
+        recorder = Recorder(
+            record=ModelResponse(
+                parts=[TextPart('<summary>Booked</summary>'), ToolCallPart('lookup', {'city': 'Lisbon'})],
+                usage=RECORD_USAGE,
+            )
+        )
+
+        async def stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+            yield '<summary>Booked</summary>'
+            yield {0: DeltaToolCall(name='lookup', json_args='{"city":"Lisbon"}')}
+
+        fallback = Summarize()
+        agent = Agent(
+            FunctionModel(recorder, stream_function=stream),
+            tools=[lookup],
+            capabilities=[
+                InContextCompaction(
+                    model_settings={'tool_choice': 'none'},
+                    event_stream_handler=drain_summary_events if streaming else None,
+                ),
+                fallback,
+            ],
+        )
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+        assert calls == []
+        assert fallback.calls == 0
+        assert [record.handler for record in result.compactions] == ['in_context']
+        assert result.usage.requests == 2
+        assert result.usage.output_tokens > result.response.usage.output_tokens
+        parts = sent_parts(result.all_messages())
+        assert [part.content for part in parts if isinstance(part, CompactionPart)] == ['Booked']
+        assert not any(isinstance(part, (ToolCallPart, ToolReturnPart)) for part in parts)
+
+    async def test_declines_a_record_when_the_provider_used_a_disabled_tool(self):
+        recorder = Recorder(
+            record=ModelResponse(
+                parts=[NativeToolCallPart('web_search', {}), TextPart('<summary>Booked</summary>')], usage=RECORD_USAGE
+            )
+        )
+        agent = Agent(
+            FunctionModel(recorder),
+            capabilities=[InContextCompaction(model_settings={'tool_choice': 'none'}), Summarize()],
+        )
+        result = await agent.run('next', message_history=history(), compact={'reason': 'threshold'})
+        assert [record.handler for record in result.compactions] == ['summarize']
+        assert result.usage.output_tokens == 61
+
+    @pytest.mark.skipif(not openai_installed(), reason='openai not installed')
+    @pytest.mark.parametrize('streaming', [False, True])
+    @pytest.mark.parametrize('source', ['native', 'mixed', 'run', 'model', 'fallback', 'extra_body', 'record'])
+    async def test_settings_only_on_the_record(
+        self, allow_model_requests: None, request_capture: RequestCapture, source: str, streaming: bool
+    ):
+        replies = iter(['<summary>Booked</summary>', 'done'])
+
+        def reply(request: httpx2.Request) -> httpx2.Response:
+            text = next(replies)
+            if json.loads(request.content).get('stream'):
+                delta = ResponseTextDeltaEvent(
+                    type='response.output_text.delta',
+                    delta=text,
+                    item_id='msg_1',
+                    output_index=0,
+                    content_index=0,
+                    logprobs=[],
+                    sequence_number=1,
+                )
+                content = ''.join(f'data: {event.model_dump_json()}\n\n' for event in response_stream([delta]))
+                return httpx2.Response(200, content=content, headers={'content-type': 'text/event-stream'})
+            message = ResponseOutputMessage(
+                id='msg_1',
+                role='assistant',
+                status='completed',
+                type='message',
+                content=[ResponseOutputText(text=text, type='output_text', annotations=[])],
+            )
+            return httpx2.Response(
+                200, content=response_message([message]).model_dump_json(), headers={'content-type': 'application/json'}
+            )
+
+        async with request_capture.http_client(transport=httpx2.MockTransport(reply)) as client:
+            # Provider settings can add hosted tools after the harness sees the request parameters.
+            settings = OpenAIResponsesModelSettings(openai_native_tools=[{'type': 'web_search'}])
+            run_settings = OpenAIResponsesModelSettings(timeout=30, max_tokens=500, tool_choice='auto')
+            record_settings = OpenAIResponsesModelSettings(tool_choice='none', timeout=120, max_tokens=3000)
+            if source == 'run':
+                run_settings.update(settings)
+            elif source == 'record':
+                record_settings.update(settings)
+            elif source == 'extra_body':
+                run_settings['extra_body'] = {'tools': [{'type': 'web_search'}]}
+            model = OpenAIResponsesModel(
+                'gpt-5.2',
+                provider=OpenAIProvider(api_key='test', http_client=client),
+                settings=settings if source in ('model', 'fallback') else None,
+            )
+            agent = Agent(
+                FallbackModel(model) if source == 'fallback' else model,
+                tools=[] if source == 'native' else [search],
+                capabilities=[
+                    *([NativeTool(WebSearchTool())] if source in ('native', 'mixed') else []),
+                    InContextCompaction(
+                        model_settings=record_settings,
+                        event_stream_handler=drain_summary_events if streaming else None,
+                    ),
+                ],
+            )
+            result = await agent.run(
+                'next',
+                message_history=[
+                    ModelRequest(parts=[UserPromptPart('Book')]),
+                    ModelResponse(parts=[TextPart('Booked')]),
+                ],
+                compact=True,
+                model_settings=run_settings,
+            )
+        assert result.output == 'done'
+        record, answer = (request_capture.body('/responses', index) for index in range(2))
+        assert (record['stream'], answer['stream']) == (streaming, False)
+        tools = record['tools']
+        assert isinstance(tools, list)
+        if source == 'record':
+            assert tools[1:] == answer['tools']
+        else:
+            assert tools == answer['tools']
+        assert any(isinstance(tool, dict) and tool.get('type') == 'web_search' for tool in tools)
+        assert len(tools) == (1 if source in ('native', 'extra_body') else 2)
+        assert (record['tool_choice'], answer['tool_choice']) == ('none', 'auto')
+        assert (record['max_output_tokens'], answer['max_output_tokens']) == (3000, 500)
+        assert [ext['timeout'] for ext in request_capture.extensions] == [
+            dict.fromkeys(('connect', 'read', 'write', 'pool'), seconds) for seconds in (120, 30)
+        ]
+
     async def test_compacts_from_the_cached_prefix(self):
         recorder = Recorder()
         agent = Agent(
@@ -1376,6 +1788,8 @@ Excerpts quoted when the conversation was compacted. Their sources are as the su
         )
 
     def test_validates_caps(self):
+        with pytest.raises(ValueError, match='max_tokens'):
+            InContextCompaction(model_settings={'max_tokens': 0})
         with pytest.raises(ValueError, match='`max_quotes` must be non-negative'):
             InContextCompaction(max_quotes=-1)
         with pytest.raises(ValueError, match='`max_quote_chars` must be more than 6'):
