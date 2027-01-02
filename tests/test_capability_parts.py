@@ -1218,7 +1218,10 @@ def test_an_unknown_kind_dumps_the_bytes_it_was_stored_as() -> None:
 
 
 def test_an_unknown_kind_without_payload_dumps_the_bytes_it_was_stored_as() -> None:
-    """A payload-less part loaded as unknown dumps the bytes it was stored as, with no synthetic `data` key."""
+    """A payload-less part loaded as unknown dumps the bytes it was stored as, with no synthetic `data` key.
+
+    Not a VCR test: it checks message serialization, which makes no provider request.
+    """
     stored = ModelMessagesTypeAdapter.dump_json(
         [ModelRequest(parts=[BareMarkerPart(content='Hi.', source=OperatorSource(), timestamp=TIMESTAMP)])]
     )
@@ -1231,7 +1234,10 @@ def test_an_unknown_kind_without_payload_dumps_the_bytes_it_was_stored_as() -> N
 
 
 def test_an_unknown_kind_without_payload_reloads_with_data_none() -> None:
-    """Re-dumping a payload-less unknown part leaves no `data` key, so a second load keeps `data` as None."""
+    """Re-dumping a payload-less unknown part leaves no `data` key, so a second load keeps `data` as None.
+
+    Not a VCR test: it checks message serialization, which makes no provider request.
+    """
     stored = ModelMessagesTypeAdapter.dump_json(
         [ModelRequest(parts=[BareMarkerPart(content='Hi.', source=OperatorSource(), timestamp=TIMESTAMP)])]
     )
@@ -1246,7 +1252,10 @@ def test_an_unknown_kind_without_payload_reloads_with_data_none() -> None:
 
 
 def test_an_agent_emitted_part_without_payload_roundtrips_when_the_kind_is_unimported() -> None:
-    """A payload-less part a capability enqueues keeps its bytes and its absent payload when read as unknown."""
+    """A payload-less part a capability enqueues keeps its bytes and its absent payload when read as unknown.
+
+    Not a VCR test: `FunctionModel` stands in for the model, as only the stored history is checked.
+    """
     agent = Agent(
         FunctionModel(lambda m, i: ModelResponse(parts=[TextPart('Done.')])),
         capabilities=[Reporter([BareMarkerPart(content='Hi.', source=OperatorSource(), timestamp=TIMESTAMP)])],

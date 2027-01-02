@@ -283,6 +283,8 @@ def event_family_schema(
     With `late_registration`, a class registered after this schema was built still validates to, and serializes
     as, itself rather than the unknown envelope, through an adapter of its own built with that config. Without it,
     such a class degrades to the unknown envelope in a schema built before it, as described on [`EventRegistry`][].
+
+    With `omit_absent_payload`, an unknown envelope without a payload dumps no `data` key instead of `data: null`.
     """
     # Snapshot the registry: the union's choices are fixed once this schema is built, so a class
     # registered later must degrade to the unknown envelope rather than produce a dangling tag.

@@ -6355,6 +6355,7 @@ class CapabilityPart:
             late_registration=pydantic.ConfigDict(ser_json_bytes='base64', val_json_bytes='base64'),
             # A part whose class can't be built could only be saved without its fields, so it fails the schema instead.
             skip_unbuildable=False,
+            # A kind with no typed fields writes no `data` key, so its unknown envelope must not add one.
             omit_absent_payload=True,
         )
 
