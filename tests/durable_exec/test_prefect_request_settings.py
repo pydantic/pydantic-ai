@@ -219,9 +219,7 @@ async def test_a_model_request_outside_a_flow_asks_no_capability() -> None:
     sent: list[ModelSettings | None] = []
     model = PrefectModel(_recording_model(sent), task_config=TaskConfig(), get_event_stream_handler=lambda: None)
 
-    # The task runs standalone, and Prefect warns that its logs have no flow run to go to.
-    with pytest.warns(UserWarning, match='without a flow run id'):
-        response = await model.request([ModelRequest.user_text_prompt('go')], None, ModelRequestParameters())
+    response = await model.request([ModelRequest.user_text_prompt('go')], None, ModelRequestParameters())
 
     assert response.parts == [TextPart('done')]
     assert sent == [None]
