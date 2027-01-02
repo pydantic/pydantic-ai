@@ -1472,6 +1472,36 @@ When using Temporal, it's recommended to not use [transport retries](../retries.
 
 You can customize Temporal's retry policy using [activity configuration](#activity-configuration).
 
+An activity whose result can't be serialized, such as a tool that returns a database connection, is retried like any other failure. The tool, model request or [durable operation](../capabilities/custom.md#durable-capability-operations) runs again on every attempt, without end under the default retry policy. Return something serializable, and set `maximum_attempts` to limit how often any failing activity is attempted:
+
+```python {title="temporal_maximum_attempts.py"}
+from datetime import timedelta
+
+from temporalio.common import RetryPolicy
+from temporalio.workflow import ActivityConfig
+
+from pydantic_ai import Agent
+from pydantic_ai_harness.temporal import TemporalDurability
+
+agent = Agent(
+    '{{ openai:medium }}',
+    name='assistant',
+    capabilities=[
+        TemporalDurability(
+            activity_config=ActivityConfig(
+                start_to_close_timeout=timedelta(seconds=60),  # (1)!
+                retry_policy=RetryPolicy(maximum_attempts=3),  # (2)!
+            ),
+        ),
+    ],
+)
+```
+
+1. Your own `activity_config` replaces the default one, so set its timeout again.
+2. Each activity is attempted up to 3 times, whatever makes it fail. The workflow then gets the error.
+
+`schedule_to_close_timeout` limits the total time over all attempts. A `retry_policy` in a more specific [activity configuration](#activity-configuration) (model, toolset or tool) replaces the one from `activity_config`; the two aren't merged, and Pydantic AI still adds its own non-retryable error types.
+
 An exception a tool raises, other than a control-flow exception like `ModelRetry` or `ToolFailed`, reaches workflow code as Temporal's `ActivityError`, or as a `ChildWorkflowError` for a tool that runs as a [child workflow](#child-workflows), with the original exception's class name in `cause.type`.
 
 A model error is different: with [`TemporalDurability`][pydantic_ai.durable_exec.temporal.TemporalDurability], a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] a model request raises, such as a [`ModelHTTPError`][pydantic_ai.exceptions.ModelHTTPError], reaches workflow code as itself, with its fields, rather than as an `ActivityError`. A field value that isn't JSON-serializable, like an unusual response body, crosses as its string form. This applies to Pydantic AI's own error classes: a subclass you define still arrives as an `ActivityError`. That's what lets `on_model_request_error` hooks and other workflow-side code that handles model errors work the same with and without Temporal. Temporal still retries the failed activity according to its retry policy before the error reaches the workflow, and the original `ActivityError` is the rebuilt error's `__cause__`.
