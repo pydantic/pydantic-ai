@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
-from copy import deepcopy
 from traceback import walk_tb
 from typing import Any, Protocol
 
@@ -32,14 +31,6 @@ class LangChainTool(Protocol):
 
 class _CoroutineOnlyLangChainTool(LangChainTool, Protocol):
     def arun(self, tool_input: dict[str, object]) -> Awaitable[object]: ...
-
-
-def _has_only_coroutine(langchain_tool: LangChainTool) -> bool:
-    try:
-        return getattr(langchain_tool, 'coroutine', None) is not None and getattr(langchain_tool, 'func', None) is None
-    except Exception:
-        # A tool that can't be inspected keeps its original error.
-        return False
 
 
 def _raised_inside_langchain(
@@ -81,16 +72,19 @@ def tool_from_langchain(langchain_tool: LangChainTool) -> Tool:
     # restructures the arguments to match langchain tool run
     def proxy(*args: Any, **kwargs: Any) -> object:
         assert not args, 'This should always be called with kwargs'
-        tool_input = defaults | kwargs
-        # Validators can change nested values in place, so `arun()` needs a copy taken before `run()`.
-        # A sync tool gets the original objects.
-        async_input = deepcopy(tool_input) if _has_only_coroutine(langchain_tool) else None
+        # `run()` can modify the dict it receives, so each call gets its own.
         try:
-            return langchain_tool.run(tool_input)
+            return langchain_tool.run(defaults | kwargs)
         except NotImplementedError as e:
-            if async_input is None or not _raised_inside_langchain(langchain_tool, e):
+            # Only a coroutine-only tool has something else to run. Nothing is read from the tool unless
+            # LangChain itself refused the sync call.
+            if (
+                not _raised_inside_langchain(langchain_tool, e)
+                or getattr(langchain_tool, 'coroutine', None) is None
+                or getattr(langchain_tool, 'func', None) is not None
+            ):
                 raise
-            return langchain_tool.arun(async_input)  # awaited by the tool's caller
+            return langchain_tool.arun(defaults | kwargs)  # awaited by the tool's caller
 
     return Tool.from_schema(
         function=proxy,

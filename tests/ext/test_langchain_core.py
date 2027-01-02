@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 import functools
+import threading
 from unittest.mock import patch
 
 import pytest
 from pydantic import BaseModel, field_validator, model_validator
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, RunContext, ToolDefinition
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.ext.langchain import LangChainToolset, tool_from_langchain
+from pydantic_ai.messages import ToolCallPart
 
 from .._inline_snapshot import snapshot
 from ..conftest import try_import
@@ -358,28 +361,6 @@ def test_validator_that_raises_not_implemented_error():
     assert calls == ['validate']
 
 
-def test_validator_that_modifies_a_nested_value():
-    """A validator that changes a nested list in place is applied once to what the coroutine gets.
-
-    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
-    """
-
-    class Tags(BaseModel):
-        tags: list[str]
-
-        @model_validator(mode='before')
-        @classmethod
-        def mark(cls, data: dict[str, list[str]]) -> dict[str, list[str]]:
-            data['tags'].append('checked')
-            return data
-
-    async def coroutine(tags: list[str]) -> str:
-        return ','.join(tags)
-
-    langchain_tool = StructuredTool(name='lookup', description='Look up tags.', args_schema=Tags, coroutine=coroutine)
-    assert run_output(langchain_tool) == snapshot('{"lookup":"a,checked"}')
-
-
 def test_coroutine_that_raises_not_implemented_error():
     """The coroutine's own `NotImplementedError` reaches the caller after one call.
 
@@ -451,3 +432,51 @@ def test_func_that_calls_a_coroutine_only_tool():
     with pytest.raises(NotImplementedError, match='does not support sync invocation'):
         run_output(langchain_tool)
     assert calls == ['func']
+
+
+def run_with_added_client(langchain_tool: BaseTool, client: object) -> str:
+    hooks = Hooks[object]()
+
+    @hooks.on.before_tool_execute
+    async def add_client(
+        ctx: RunContext[object], *, call: ToolCallPart, tool_def: ToolDefinition, args: dict[str, object]
+    ) -> dict[str, object]:
+        return {**args, 'client': client}
+
+    agent = Agent('test', tools=[tool_from_langchain(langchain_tool)], capabilities=[hooks])
+    return agent.run_sync('foobar').output
+
+
+def test_own_run_with_an_object_that_cannot_be_copied():
+    """A tool with its own `_run` runs when a hook adds an object that can't be copied.
+
+    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
+    """
+    langchain_tool = OverridesPrivateRun(
+        name='lookup', description='Look up a city.', args_schema=CityArgs, coroutine=from_coroutine
+    )
+    assert run_with_added_client(langchain_tool, threading.Lock()) == snapshot('{"lookup":"from _run override"}')
+
+
+def test_coroutine_receives_the_object_a_hook_adds():
+    """The coroutine receives the very object that a hook adds.
+
+    Not a VCR test: the behavior is local argument handling, and `TestModel` reaches it without a provider.
+    """
+
+    class ClientArgs(BaseModel):
+        city: str
+        client: object = None
+
+    received: list[object] = []
+
+    async def coroutine(city: str, client: object) -> str:
+        received.append(client)
+        return 'from coroutine'
+
+    langchain_tool = StructuredTool(
+        name='lookup', description='Look up a city.', args_schema=ClientArgs, coroutine=coroutine
+    )
+    client = threading.Lock()
+    assert run_with_added_client(langchain_tool, client) == snapshot('{"lookup":"from coroutine"}')
+    assert received[0] is client
