@@ -17,6 +17,7 @@ from __future__ import annotations as _annotations
 
 import os
 from collections.abc import Callable
+from functools import partial
 from typing import Any, cast
 
 import pytest
@@ -838,8 +839,8 @@ def test_known_xai_clear_before_a_deferred_request_failing_loses_it() -> None:
     )
 
 
-def test_barge_in_keeps_a_request_vad_will_not_answer() -> None:
-    """SIM-32, fixed by the session core."""
+def test_barge_in_on_a_held_create_response_raises_no_violation() -> None:
+    """A `create_response()` held behind a barge-in: the checker can't see it dropped, a gap #17392 names."""
 
     def scenario(sim: OpenAISimulation) -> None:
         sim.create_response()
@@ -849,6 +850,19 @@ def test_barge_in_keeps_a_request_vad_will_not_answer() -> None:
         sim.settle()
 
     run_clean(OpenAISimulation(openai=OpenAIOptions(vad_responds=False, transcription=False)), scenario)
+
+
+@known('SIM-32')
+@pytest.mark.parametrize('turn', ['text', 'image'])
+def test_known_barge_in_drops_a_held_turn_vad_will_not_answer(turn: str) -> None:
+    def scenario(sim: OpenAISimulation) -> None:
+        send = sim.send_text if turn == 'text' else partial(sim.send_image, respond=True)
+        send()
+        send()
+        sim.send_audio()
+        sim.speech_start()
+
+    reproduce('SIM-32', OpenAISimulation(openai=OpenAIOptions(vad_responds=False, transcription=False)), scenario)
 
 
 def test_turn_spoken_while_a_cancelled_reply_ends_is_filed_after_it() -> None:
@@ -2764,7 +2778,7 @@ def test_scenario_gemini_async_speech_in_flight_at_the_result_is_accepted() -> N
 
 
 def test_tool_result_awaiting_its_reply_when_barged_in_on_without_a_vad_reply() -> None:
-    """SIM-32, fixed by the session core: the reply a cancelled response's tool results wait for is still owed."""
+    """The reply a cancelled response's tool results wait for is still owed."""
 
     def scenario(sim: OpenAISimulation) -> None:
         sim.send_image(respond=True)

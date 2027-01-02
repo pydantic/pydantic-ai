@@ -71,6 +71,8 @@ class TruthResponse:
     user_turn: str | None = None
     seq_end: int | None = None
     status: ResponseStatus = 'in_progress'
+    cut_off_by_speech: bool = False
+    """Whether server VAD cancelled it on hearing speech, with no cancel of the client's under way."""
     words: list[str] = field(default_factory=list[str])
     audio_bytes: int = 0
     tool_calls: list[str] = field(default_factory=list[str])
