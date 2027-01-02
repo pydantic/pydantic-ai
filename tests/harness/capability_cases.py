@@ -1341,7 +1341,8 @@ CASES: dict[str, CapabilityCase] = {
         # Not a measure of #14492 (capability instruction ids under Temporal): the calls only read files. The run
         # asks about each path once as it loads `AGENTS.md`, reads the working directory's `.gitmodules` once, and the
         # nested file costs a `realpath` of itself, the authority of the file it resolves to, and a `stat` of
-        # `src/.git` to tell a submodule or clone apart.
+        # `src/.git` to tell a submodule or clone apart. The case's own `.git` ends the search for the repo root at
+        # the working directory.
         durable_steps=DurableSteps(
             streams=True,
             dbos=(

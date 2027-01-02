@@ -129,7 +129,8 @@ def _coder_repo(directory: Path) -> list[AbstractCapability[None]]:
 def _repo_context(directory: Path) -> list[AbstractCapability[None]]:
     """`RepoContext` over a repo with an `AGENTS.md`, with a file system to read it through.
 
-    Its `.git` ends the walk up for the repo root, as for `_coder_repo`.
+    Its `.git` ends the walk up for the repo root, which would otherwise make a workspace call per parent directory,
+    so the units its calls record would depend on how deep the directory is.
     """
     (directory / '.git').mkdir()
     (directory / 'AGENTS.md').write_text('Keep answers short.\n')
