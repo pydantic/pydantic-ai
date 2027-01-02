@@ -2176,16 +2176,13 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         It keeps a stored response for a limited time, and the response can be deleted earlier
         (https://developers.openai.com/api/docs/guides/conversation-state).
         """
-        # An ID in `extra_body` replaces the chain's, so a resend would name it all the same. An `input` there replaces
-        # the request's, so a resend without the previous response would lose the history.
-        extra_body = given_settings.get('extra_body')
         return (
             not self._omits_image_calls
             and error.provider_error_code == 'previous_response_not_found'
             and self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
             and given_settings.get('openai_previous_response_id') == 'auto'
             and isinstance(create_params.get('previous_response_id'), str)
-            and not (_utils.is_body_mapping(extra_body) and {'previous_response_id', 'input'} & extra_body.keys())
+            and not _extra_body_replaces_chain(given_settings)
         )
 
     async def _resend_history(
@@ -2318,9 +2315,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             or not isinstance(previous_response_id, str)
         ):
             return False
-        # An ID in `extra_body` replaces the chain's, so a resend would continue from it all the same.
-        extra_body = given_settings.get('extra_body')
-        if _utils.is_body_mapping(extra_body) and 'previous_response_id' in extra_body:
+        if _extra_body_replaces_chain(given_settings):
             return False
         # An `'auto'` request only names a response that's in the history.
         response = next(
@@ -4748,3 +4743,13 @@ def binary_content_to_response_content(
         )
     else:  # pragma: no cover
         raise RuntimeError(f'Unsupported binary content type: {item.media_type}')
+
+
+def _extra_body_replaces_chain(given_settings: OpenAIResponsesModelSettings) -> bool:
+    """Whether `extra_body` overrides what a resend changes, so sending the request again can't help.
+
+    A `previous_response_id` there replaces the chain's, so a resend would name it all the same. An `input` there
+    replaces the request's, so a resend that changes the previous response would lose the history.
+    """
+    extra_body = given_settings.get('extra_body')
+    return _utils.is_body_mapping(extra_body) and bool({'previous_response_id', 'input'} & extra_body.keys())

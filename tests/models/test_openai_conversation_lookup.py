@@ -1299,20 +1299,30 @@ async def test_openai_previous_response_id_auto_resends_without_any_cut_off_resp
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-async def test_openai_previous_response_id_auto_does_not_resend_an_id_from_extra_body(allow_model_requests: None):
-    """An ID in `extra_body` replaces the chain's, so the refusal is raised after one request.
+@pytest.mark.parametrize(
+    ('extra_body', 'named_id'),
+    [({'previous_response_id': 'resp_seed'}, 'resp_seed'), ({'input': 'Continue'}, 'resp_cut')],
+    ids=['previous-response-id', 'input'],
+)
+async def test_openai_previous_response_id_auto_does_not_resend_over_extra_body(
+    allow_model_requests: None, extra_body: dict[str, str], named_id: str
+):
+    """An ID in `extra_body` replaces the chain's, and an `input` there replaces the request's, so a resend would name
+    the ID all the same or lose the history. The refusal is raised after one request.
 
     A mock transport stands in for a cassette: no real provider drops a stream on demand.
     """
-    transport = _ConversationTransport(turns=[_cut_off_turn('text'), _refusal('not-stored')], conversation_items=[])
+    transport = _ConversationTransport(
+        turns=[_cut_off_turn('text'), _refusal('not-stored'), httpx2.Response(200, json=_FINAL_MESSAGE_JSON)],
+        conversation_items=[],
+    )
 
     with pytest.raises(ModelHTTPError):
         await _continue_after_cut_off(
-            transport,
-            continuation_settings=OpenAIResponsesModelSettings(extra_body={'previous_response_id': 'resp_seed'}),
+            transport, continuation_settings=OpenAIResponsesModelSettings(extra_body=extra_body)
         )
 
-    assert [body.get('previous_response_id') for body in transport.bodies] == [None, 'resp_seed']
+    assert [body.get('previous_response_id') for body in transport.bodies] == [None, named_id]
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
