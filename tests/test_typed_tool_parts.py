@@ -312,36 +312,6 @@ def test_streaming_arguments_are_promoted_and_read_once_complete() -> None:
     assert call.sku == 'A-1'
 
 
-async def test_the_events_of_a_run_keep_typed_tool_parts_when_loaded() -> None:
-    """Not a VCR test: the typed parts and their round trip are local, whatever model makes the call."""
-
-    async def stream_model(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
-        if len(messages) == 1:
-            yield {0: DeltaToolCall(name='check_stock', json_args='{"sku": "A-1"}', tool_call_id='c1')}
-        else:
-            yield 'done'
-
-    events: list[AgentStreamEvent] = []
-
-    async def collect(ctx: RunContext[object], stream: AsyncIterable[AgentStreamEvent]) -> None:
-        async for event in stream:
-            events.append(event)
-
-    agent = Agent(FunctionModel(stream_function=stream_model))
-
-    @agent.tool_plain(tool_kind=lookup_kind)
-    def check_stock(sku: str) -> LookupResult:
-        return {'in_stock': True}
-
-    await agent.run('Is A-1 in stock?', event_stream_handler=collect)
-
-    adapter = TypeAdapter[AgentStreamEvent](AgentStreamEvent)
-    loaded = [adapter.validate_json(adapter.dump_json(event)) for event in events]
-    assert loaded == events
-    assert [type(event.part) for event in loaded if isinstance(event, FunctionToolCallEvent)] == [LookupCallPart]
-    assert [type(event.part) for event in loaded if isinstance(event, FunctionToolResultEvent)] == [LookupReturnPart]
-
-
 def test_a_speech_part_still_needs_the_right_speaker() -> None:
     with pytest.raises(ValueError, match=r"`SpeechPart` in `ModelResponse\.parts` must have `speaker='assistant'`"):
         ModelResponse(
@@ -856,6 +826,12 @@ async def _assert_typed_lookup_parts(agent: Agent[Any, str]) -> None:
     assert isinstance(tool_return, LookupReturnPart) and tool_return.typed_content == {'in_stock': True}
     assert [type(event.part) for event in events if isinstance(event, FunctionToolCallEvent)] == [LookupCallPart]
     assert [type(event.part) for event in events if isinstance(event, FunctionToolResultEvent)] == [LookupReturnPart]
+
+    adapter = TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+    loaded = [adapter.validate_json(adapter.dump_json(event)) for event in events]
+    assert loaded == events
+    assert [type(event.part) for event in loaded if isinstance(event, FunctionToolCallEvent)] == [LookupCallPart]
+    assert [type(event.part) for event in loaded if isinstance(event, FunctionToolResultEvent)] == [LookupReturnPart]
 
 
 async def _tool_kinds_sent(agent: Agent[Any, str]) -> dict[str, str | None]:
