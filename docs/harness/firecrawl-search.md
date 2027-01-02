@@ -62,7 +62,7 @@ The capability adds two tools:
 
 Both return a [`ToolReturn`][pydantic_ai.messages.ToolReturn] whose `metadata['sources']` lists the URLs and titles behind
 the result, so an application can render citations from [`ToolReturnPart.metadata`][pydantic_ai.messages.ToolReturnPart] without parsing
-the text.
+the text. Your own tools can return sources in this same shape: [Sources from Your Own Tools](tool-sources.md).
 
 ## Configuration
 

@@ -173,6 +173,8 @@ for message in result.all_messages():
                     print(source['url'], source['title'])
 ```
 
+Your own tools can return sources in this same shape: [Sources from Your Own Tools](tool-sources.md).
+
 `exa_agent` results additionally carry the Exa run ID in metadata under
 `RUN_ID_METADATA_KEY`.
 

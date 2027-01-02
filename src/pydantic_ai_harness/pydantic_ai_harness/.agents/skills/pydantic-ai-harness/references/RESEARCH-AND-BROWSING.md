@@ -42,6 +42,15 @@ native search, or whose native search can't apply the `include_domains`/`exclude
 `WebSearch`'s native options, and `WebFetch(local=ExaSearch().web_fetch_tool())` for core `WebFetch`. Each of the four has both
 methods; `KeenableSearch().web_search_tool()` is the keyless fallback. `KeenableSearch` has no `native` flag.
 
+Sources from your own tools: the four search capabilities return sources as `ToolReturn.metadata['sources']`,
+a list of `{'url': ..., 'title': ...}` records (absolute `http`/`https` URLs, with `title` being `None` when the
+source has none) read from `ToolReturnPart.metadata` (never sent to the model, so put source text the model
+should cite in `return_value`). A user-defined tool can return sources in the same shape, and one loop over
+`ToolReturnPart.metadata['sources']` (for tools the model calls directly; under Code Mode and IPython Code Mode
+they nest under `metadata['tool_returns']`) renders both.
+`TextPart.citations` holds only what the provider returned, so these sources do not appear there or reach a
+Vercel AI frontend by themselves.
+
 ## Researcher
 
 A combined capability: default research instructions, `WebSearch(local=True)`, `WebFetch(local=True)`,

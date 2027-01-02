@@ -95,10 +95,12 @@ _DOCS_DIR = _ROOT / '../../docs/harness'
 # `gh-aw.md` walks through the gh-aw engine definition under `gh-aw/`, `glossary.md` defines terms, and
 # `integrations.md` is the overview of the integration capabilities, so the capability-page checks do not apply
 # to them. `AGENTS.md` (and its `CLAUDE.md` link) holds the directory's agent instructions.
+# `tool-sources.md` documents a convention for user-defined tools, not a capability.
 _NON_CAPABILITY_PAGES = {
     'AGENTS.md',
     'CLAUDE.md',
     'conversation-store.md',
+    'tool-sources.md',
     'pax.md',
     'examples.md',
     'gh-aw.md',

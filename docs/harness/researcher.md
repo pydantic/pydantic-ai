@@ -75,6 +75,10 @@ Pass `sub_agents=[]` to disable delegation, or supply your own `SubAgent` entrie
 
 Oversized tool results are stored in the run's [workspace](https://pydantic.dev/docs/ai/core-concepts/workspace/), under `.pydantic-ai-harness/tool-output/` (git-ignored), so a run without one fails at its start. `LocalWorkspace('.')` keeps them in the current directory and a sandbox capability keeps them in the sandbox. To run without a workspace, pass `Researcher(store=LocalFileOverflowStore())`; spills then stay on the machine running the agent, including for its default delegate. A custom delegate needs its own store configured.
 
+Search results from the harness search capabilities carry their sources in
+`metadata['sources']` for citation rendering. Your own tools can return sources
+in this same shape: [Sources from Your Own Tools](tool-sources.md).
+
 ### Instructions
 
 `Researcher` comes with short default research instructions (`DEFAULT_RESEARCHER_INSTRUCTIONS`, written out in full in the [blown-out equivalent](#blown-out-equivalent) below). Pass `instructions='...'` to append your own, as on `Coder`. To drop the defaults, compose the capabilities yourself, as in the [blown-out equivalent](#blown-out-equivalent).
