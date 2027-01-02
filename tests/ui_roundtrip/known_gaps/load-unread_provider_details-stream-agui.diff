@@ -1,0 +1,17 @@
+--- expected
++++ actual
+@@ -21,14 +20,0 @@
+-    },
+-    {
+-     "kind": "file",
+-     "content": {
+-      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg-M8AAAMBAQAY3Y2wAAAAAElFTkSuQmCC",
+-      "media_type": "image/png",
+-      "vendor_metadata": null,
+-      "kind": "binary",
+-      "identifier": "cd560a"
+-     },
+-     "provider_name": "anthropic",
+-     "provider_details": {
+-      "thought_signature": "c2ln"
+-     }
