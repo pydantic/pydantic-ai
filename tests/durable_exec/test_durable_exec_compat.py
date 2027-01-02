@@ -64,11 +64,14 @@ from pydantic_ai.durable_exec._toolset import (
     ToolConfig,
     _ApprovalRequired,  # pyright: ignore[reportPrivateUsage]
     _CallDeferred,  # pyright: ignore[reportPrivateUsage]
+    _ContentItem,  # pyright: ignore[reportPrivateUsage]
     _ModelRetry,  # pyright: ignore[reportPrivateUsage]
     _RunCancelled,  # pyright: ignore[reportPrivateUsage]
     _ToolContentResult,  # pyright: ignore[reportPrivateUsage]
     _ToolFailed,  # pyright: ignore[reportPrivateUsage]
     _ToolReturn,  # pyright: ignore[reportPrivateUsage]
+    _ToolReturnWithRawContent,  # pyright: ignore[reportPrivateUsage]
+    _ToolReturnWithRawContentResult,  # pyright: ignore[reportPrivateUsage]
     _ValidationError,  # pyright: ignore[reportPrivateUsage]
     _ValidationErrorDetail,  # pyright: ignore[reportPrivateUsage]
     run_args_validator,
@@ -1695,6 +1698,106 @@ async def test_durable_run_rejects_non_user_content_tool_return_content_like_pla
     assert durability.recorded_names[-1] == 'compat__function_toolset__functions.call_tool:tool'
 
 
+@pytest.mark.parametrize(
+    ('content', 'type_name'),
+    [
+        pytest.param({'x': 1}, 'dict', id='dict'),
+        pytest.param(b'ab', 'bytes', id='bytes'),
+        pytest.param(bytearray(b'ab'), 'bytearray', id='bytearray'),
+        pytest.param(ImageUrl('https://example.com/a.png'), 'ImageUrl', id='single-image-url'),
+        pytest.param(5, 'int', id='int'),
+    ],
+)
+async def test_tool_return_non_list_content_plain_matches_durable(content: Any, type_name: str) -> None:
+    """A journal round trip preserves a whole non-list `content` so the plain-path `ValueError` remains unchanged.
+
+    Not a VCR test: `TestModel` and an in-process journal pin journal and validation behavior no provider
+    request carries.
+    """
+
+    def tool() -> ToolReturn:
+        return ToolReturn('ok', content=content)
+
+    async def run(*capabilities: AbstractCapability[Any]) -> ValueError:
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([tool], id='functions')],
+            capabilities=list(capabilities),
+        )
+        with pytest.raises(ValueError) as exc_info:
+            await agent.run('go')
+        return exc_info.value
+
+    plain = await run()
+    durable = await run(JournalDurability())
+
+    assert type(durable) is type(plain) is ValueError
+    assert str(durable) == str(plain)
+    assert str(plain).startswith(
+        f'`UserPromptPart.content` must be a `str` or a sequence of `UserContent` items, got `{type_name}`.'
+    )
+
+
+_FALSY_ACCEPTED_CONTENT = [
+    pytest.param(0, id='int-0'),
+    pytest.param(False, id='false'),
+    pytest.param(0.0, id='float-0.0'),
+    pytest.param({}, id='empty-dict'),
+    pytest.param(b'', id='empty-bytes'),
+    pytest.param(bytearray(), id='empty-bytearray'),
+    pytest.param(set[int](), id='empty-set'),
+    pytest.param(frozenset[int](), id='empty-frozenset'),
+    pytest.param([], id='empty-list'),
+    pytest.param((), id='empty-tuple'),
+    pytest.param('', id='empty-str'),
+    pytest.param(None, id='none'),
+]
+
+
+@pytest.mark.parametrize('content', _FALSY_ACCEPTED_CONTENT)
+async def test_tool_return_falsy_content_plain_matches_durable(content: Any) -> None:
+    """Falsy `ToolReturn.content` is dropped by a plain run, so a durable run also accepts it and matches it.
+
+    Not a VCR test: `TestModel` and an in-process journal pin journal and validation behavior no provider
+    request carries.
+    """
+
+    def tool() -> ToolReturn:
+        return ToolReturn('ok', content=content)
+
+    async def run(*capabilities: AbstractCapability[Any]) -> tuple[str, list[Any], list[Any]]:
+        agent = Agent(
+            TestModel(),
+            name='compat',
+            toolsets=[FunctionToolset([tool], id='functions')],
+            capabilities=list(capabilities),
+        )
+        result = await agent.run('go')
+        tool_return_contents = [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+        ]
+        # The falsy `ToolReturn.content` reaches the model only as a dropped `UserPromptPart` content, so compare
+        # those too: a durable run restoring it as truthy content would append different prompt content.
+        user_prompt_contents = [
+            part.content
+            for message in result.all_messages()
+            if isinstance(message, ModelRequest)
+            for part in message.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        return result.output, tool_return_contents, user_prompt_contents
+
+    plain = await run()
+    durable = await run(JournalDurability())
+
+    assert durable == plain
+
+
 async def test_valid_tool_return_content_payload_is_unchanged() -> None:
     """A `ToolReturn` whose `content` is all `UserContent` records the payload it did before raw items were kept.
 
@@ -1880,6 +1983,16 @@ async def test_on_tool_execute_error_is_not_called_for_tool_return_content_in_du
     assert plain_message.startswith('`UserPromptPart.content[1]` must be a `UserContent` item, got `dict`.')
 
 
+@dataclass
+class _BeforeWholeContentResult(_ToolReturnWithRawContentResult):
+    content: list[_ContentItem]  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+@dataclass
+class _ToolReturnWithRawContentBeforeWholeContent(_ToolReturnWithRawContent):
+    result: _BeforeWholeContentResult  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
 async def test_tool_return_with_non_user_content_payload_golden() -> None:
     """A `ToolReturn` whose `content` holds an item that isn't `UserContent` records it as returned.
 
@@ -1917,6 +2030,102 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
         assert unwrap_tool_call_result(recorded) == _mixed_content_tool()
         assert unwrap_recorded_tool_call_result(recorded) == _mixed_content_tool()
 
+    # The whole-content forms record under the same variant, with the value kept as returned.
+    whole_content_cases: list[tuple[ToolReturn[str], dict[str, Any]]] = [
+        (
+            ToolReturn('ok', content=cast(Any, {'x': 1})),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {
+                        'value': {'value': {'x': 1}, 'kind': 'raw_content_item'},
+                        'bytes_kind': None,
+                        'kind': 'raw_content',
+                    },
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': [],
+            },
+        ),
+        (
+            ToolReturn('ok', content=cast(Any, b'ab')),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {'value': [97, 98], 'bytes_kind': 'bytes', 'kind': 'raw_content'},
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': [],
+            },
+        ),
+        (
+            ToolReturn('ok', content=cast(Any, bytearray(b'ab'))),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {'value': [97, 98], 'bytes_kind': 'bytearray', 'kind': 'raw_content'},
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': [],
+            },
+        ),
+        (
+            ToolReturn('ok', content=cast(Any, 5)),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {
+                        'value': {'value': 5, 'kind': 'raw_content_item'},
+                        'bytes_kind': None,
+                        'kind': 'raw_content',
+                    },
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': [],
+            },
+        ),
+        (
+            ToolReturn('ok', content=cast(Any, ImageUrl('https://example.com/a.png'))),
+            {
+                'result': {
+                    'return_value': 'ok',
+                    'content': {
+                        'value': {
+                            'url': 'https://example.com/a.png',
+                            'force_download': False,
+                            'vendor_metadata': None,
+                            'kind': 'image-url',
+                            'media_type': 'image/png',
+                            'identifier': 'b86daf',
+                        },
+                        'bytes_kind': None,
+                        'kind': 'raw_content',
+                    },
+                    'metadata': None,
+                    'tools': None,
+                },
+                'kind': 'tool_return_with_raw_content',
+                'content_file_digests': ['9d06360376ec28c85e5a8882d04213f911b35e8b99a610855366bab6e62be5cd'],
+            },
+        ),
+    ]
+    for returned, expected_payload in whole_content_cases:
+        assert JSON_CODEC.dump(CallToolResult, await wrap_tool_call_result(_async_value(returned))) == expected_payload
+        for codec in (JSON_CODEC, IDENTITY_CODEC):
+            recorded = codec.load(
+                CallToolResult, codec.dump(CallToolResult, await wrap_tool_call_result(_async_value(returned)))
+            )
+            assert unwrap_tool_call_result(recorded) == returned
+            assert unwrap_recorded_tool_call_result(recorded) == returned
+
     # A worker predating this variant fails to decode it rather than reading it as something else.
     earlier_call_tool_result = Annotated[
         _ApprovalRequired
@@ -1931,6 +2140,82 @@ async def test_tool_return_with_non_user_content_payload_golden() -> None:
     ]
     with pytest.raises(ValidationError):
         JSON_CODEC.load(earlier_call_tool_result, payload)
+
+    # Falsy whole content that the legacy shape never decoded (`0`, `False`, `0.0`, `{}`) takes the raw shape, so
+    # it restores as returned and a plain run's drop of it (`content or None`) applies the same way. `bool` is an
+    # `int`, so `False` is pinned by type as well as value: `0`, `False` and `0.0` compare equal.
+    falsy_raw_contents: list[Any] = [0, False, 0.0, {}]
+    for falsy_content in falsy_raw_contents:
+        falsy_payload = JSON_CODEC.dump(
+            CallToolResult,
+            await wrap_tool_call_result(_async_value(ToolReturn('ok', content=falsy_content))),
+        )
+        assert falsy_payload == {
+            'result': {
+                'return_value': 'ok',
+                'content': {
+                    'value': {'value': falsy_content, 'kind': 'raw_content_item'},
+                    'bytes_kind': None,
+                    'kind': 'raw_content',
+                },
+                'metadata': None,
+                'tools': None,
+            },
+            'kind': 'tool_return_with_raw_content',
+            'content_file_digests': [],
+        }
+        restored_content = unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, falsy_payload)).content
+        assert type(restored_content) is type(falsy_content)
+        assert restored_content == falsy_content
+
+    # Falsy whole content the legacy shape does decode keeps it: a plain run drops it (`content or None`).
+    for falsy_content, expected_result_content in ((b'', ''),):
+        falsy_payload = JSON_CODEC.dump(
+            CallToolResult,
+            await wrap_tool_call_result(_async_value(ToolReturn('ok', content=cast(Any, falsy_content)))),
+        )
+        assert falsy_payload == {
+            'result': {
+                'return_value': 'ok',
+                'content': expected_result_content,
+                'kind': 'tool-return',
+                'metadata': None,
+                'tools': None,
+            },
+            'kind': 'tool_return',
+            'content_file_digests': [],
+        }
+
+    # A set is one documented exception: JSON turns it into a list, so it restores as a list, not a set. Any value
+    # JSON can't represent as itself (a datetime, a Decimal, ...) restores in JSON's form instead.
+    set_payload = JSON_CODEC.dump(
+        CallToolResult, await wrap_tool_call_result(_async_value(ToolReturn('ok', content=cast(Any, {'a'}))))
+    )
+    assert set_payload['result']['content'] == {
+        'value': {'value': ['a'], 'kind': 'raw_content_item'},
+        'bytes_kind': None,
+        'kind': 'raw_content',
+    }
+    assert unwrap_tool_call_result(JSON_CODEC.load(CallToolResult, set_payload)).content == ['a']
+
+    # A worker with this variant but not the whole-content payload fails to decode a whole-content
+    # payload, rather than reading the `_RawContent` mapping as a content item.
+    before_whole_call_tool_result = Annotated[
+        _ApprovalRequired
+        | _CallDeferred
+        | _ModelRetry
+        | _ValidationError
+        | _ToolReturn
+        | _ToolContentResult
+        | _ToolReturnWithRawContentBeforeWholeContent
+        | _ToolFailed
+        | _RunCancelled,
+        Discriminator('kind'),
+    ]
+    assert unwrap_tool_call_result(JSON_CODEC.load(before_whole_call_tool_result, payload)) == _mixed_content_tool()
+    for _, expected_payload in whole_content_cases:
+        with pytest.raises(ValidationError, match='valid list'):
+            JSON_CODEC.load(before_whole_call_tool_result, expected_payload)
 
 
 async def test_tool_return_with_raw_content_rebuilds_only_files_its_return_value_held() -> None:

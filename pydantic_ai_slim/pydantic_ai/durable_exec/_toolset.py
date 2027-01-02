@@ -604,8 +604,18 @@ _ContentItem = Annotated[
 
 
 @dataclass
+class _RawContent:
+    """A whole `ToolReturn.content` value kept as returned when it isn't a valid content sequence."""
+
+    value: _ContentItem | list[int]
+    _: KW_ONLY
+    bytes_kind: Literal['bytes', 'bytearray'] | None = None
+    kind: Literal['raw_content'] = 'raw_content'
+
+
+@dataclass
 class _ToolReturnWithRawContentResult(_RecordsContentFiles):
-    """The fields of a `ToolReturn` whose `content` holds items that aren't `UserContent`."""
+    """The fields of a `ToolReturn` whose `content` needs raw representation across a journal round trip."""
 
     # As on `ToolReturn`: only files in `return_value` may rebuild a file-shaped mapping there, not ones in
     # `content` or `metadata`.
@@ -613,7 +623,7 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
 
     return_value: ToolReturnContent
     _: KW_ONLY
-    content: list[_ContentItem]
+    content: list[_ContentItem] | _RawContent
     metadata: Any = None
     tools: list[str] | None = None
     _private_tools: Annotated[list[str], Field(exclude_if=lambda private: not private)] = field(
@@ -623,12 +633,14 @@ class _ToolReturnWithRawContentResult(_RecordsContentFiles):
 
 @dataclass
 class _ToolReturnWithRawContent(_RecordsContentFiles, _CarriesSideEffects):
-    # Emitted only for a `ToolReturn` whose `content` holds an item that isn't `UserContent`. Loading
-    # `ToolReturn.content` validates each item as `UserContent`, which would turn a dict shaped like a file
-    # part into that part; this keeps such items as the tool returned them, so the run sees the same
-    # `content` as a plain run: rejected, unless a tool-execution hook repairs it. Workers predating this
-    # variant can't decode it, so they can't replay or resume a run that recorded it; every other result
-    # keeps its existing shape.
+    # Emitted for a `ToolReturn` whose `content` can't be decoded as returned by the tool. Loading
+    # `ToolReturn.content` validates each sequence item as `UserContent`, which would turn a dict shaped like a file
+    # part into that part; this keeps invalid items and whole non-sequence values (a mapping, `bytes` or `bytearray`,
+    # a single item) in the shape the plain run sees: rejected, unless a tool-execution hook repairs it. A value
+    # JSON can't represent as itself (a `set`, a `datetime`, a `Decimal`, ...) comes back in the form JSON gives
+    # it, so the durable run may accept what the plain run rejects. Workers predating this variant — and workers
+    # with the variant but without the whole-content payload — can't decode it, so they can't replay or resume a
+    # run that recorded it; every other result keeps its existing shape.
     _content_field: ClassVar[str] = 'result'
 
     result: _ToolReturnWithRawContentResult
@@ -640,14 +652,36 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
     content = result.content
     if (
         isinstance(content, str)
-        or not isinstance(content, Sequence)
-        or all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
+        or content is None
+        # A plain run drops falsy content (`content or None`); keep the legacy shape where it round-trips.
+        or (not content and not isinstance(content, Mapping | int | float))
+        or (
+            isinstance(content, Sequence)
+            and not isinstance(content, bytes | bytearray)
+            and all(isinstance(item, _USER_CONTENT_TYPES) for item in content)
+        )
     ):
         return _ToolReturn(result=result)
+
+    if isinstance(content, bytes | bytearray):
+        # Record the integer sequence and restore it below: `JSON_CODEC` writes `bytes` as text and the class's own
+        # serializer (`_OwnSerializer`) as base64, while a list of integers is the same under both.
+        recorded_content: list[_ContentItem] | _RawContent = _RawContent(
+            value=list(bytes(content)), bytes_kind='bytes' if isinstance(content, bytes) else 'bytearray'
+        )
+    elif isinstance(content, Sequence):
+        recorded_content = [
+            item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content
+        ]
+    else:
+        recorded_content = _RawContent(
+            value=content if isinstance(content, _USER_CONTENT_TYPES) else _RawContentItem(content)
+        )
+
     return _ToolReturnWithRawContent(
         result=_ToolReturnWithRawContentResult(
             return_value=result.return_value,
-            content=[item if isinstance(item, _USER_CONTENT_TYPES) else _RawContentItem(item) for item in content],
+            content=recorded_content,
             metadata=result.metadata,
             tools=result.tools,
             _private_tools=result._private_tools,  # pyright: ignore[reportPrivateUsage]
@@ -656,9 +690,20 @@ def _record_tool_return(result: ToolReturn[Any]) -> _ToolReturn | _ToolReturnWit
 
 
 def _tool_return_with_raw_content(result: _ToolReturnWithRawContentResult) -> ToolReturn[Any]:
+    content: Any
+    if isinstance(result.content, _RawContent):
+        raw = result.content
+        if raw.bytes_kind is not None and isinstance(raw.value, list):
+            content = bytes(raw.value) if raw.bytes_kind == 'bytes' else bytearray(raw.value)
+        elif isinstance(raw.value, _RawContentItem):
+            content = raw.value.value
+        else:
+            content = raw.value
+    else:
+        content = [item.value if isinstance(item, _RawContentItem) else item for item in result.content]
     return ToolReturn(
         result.return_value,
-        content=[item.value if isinstance(item, _RawContentItem) else item for item in result.content],
+        content=content,
         metadata=result.metadata,
         tools=result.tools,
         _private_tools=result._private_tools,  # pyright: ignore[reportPrivateUsage]
