@@ -370,7 +370,10 @@ async def test_settling_a_run_whose_tool_call_failed_after_the_output_is_refused
         with pytest.raises(RuntimeError, match='Storage is down'):
             await streamed.get_output()
 
-    assert streamed.is_complete
+        assert streamed.is_complete
+        with pytest.raises(UserError, match='stopped before it finished'):
+            streamed.result
+
     with pytest.raises(UserError, match='stopped before it finished'):
         streamed.result
 
@@ -381,6 +384,11 @@ async def test_settling_a_run_whose_tool_call_failed_after_the_output_is_refused
     ids=['at-eof', 'at-context-exit', 'at-context-exit-with-no-retry-budget'],
 )
 async def test_settling_a_run_after_model_request_rejection_is_refused(late: bool, retries: int) -> None:
+    """A run whose streamed response a model request hook rejected has no settled result, with or without a retry left.
+
+    Not a VCR test: a hook raising `ModelRetry` is local behavior that no provider response can trigger.
+    """
+
     class RejectAtEOF(AbstractCapability[None]):
         async def after_model_request(
             self, ctx: RunContext[None], *, request_context: ModelRequestContext, response: ModelResponse
