@@ -593,17 +593,7 @@ def _warnings_the_probe_sets_off() -> Generator[None]:
         yield
 
 
-_RETURNED_CONTENT_IS_THE_USERS = (
-    "#20030: `ToolReturn.content` a lowered capability's tool hook returns is held to the tool owner's authority, "
-    "not the hook's, so it's stored and sent as the user's words"
-)
-
-KNOWN: dict[str, str] = {
-    **{
-        f'{point}-return_content-none': _RETURNED_CONTENT_IS_THE_USERS
-        for point in ('after_tool_execute', 'wrap_tool_execute')
-    },
-}
+KNOWN: dict[str, str] = {}
 """Cells that fail on `main`, each a strict `xfail` with the issue that tracks it."""
 
 

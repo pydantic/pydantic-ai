@@ -941,9 +941,6 @@ def _tracked(issue: int, why: str) -> str:
 
 
 _TOOL_HOOK_WRITES = _tracked(18837, 'nothing holds what a tool or output hook writes to the history')
-_TOOL_HOOK_CONTENT = _tracked(
-    20030, "a tool hook's `ToolReturn.content` is held to the tool owner's authority, not the hook's"
-)
 _EDITS_AFTER_THE_FIRST_NODE = _tracked(
     20045, 'nothing holds an edit in place to the messages the stored history shares with `ctx.messages`'
 )
@@ -958,10 +955,6 @@ KNOWN: dict[str, str] = {
         for point in HOOK_DRIVERS[hook].points
         for action in _WRITES_TO_THE_HISTORY
         for ceiling in _BELOW_OPERATOR
-    },
-    **{
-        f'{point}-return_content-none': _TOOL_HOOK_CONTENT
-        for point in ('after_tool_execute', 'wrap_tool_execute_after_its_handler', 'on_tool_execute_error')
     },
     **{
         f'on_run_error_after_the_first_node-edit_in_place-{ceiling}': _EDITS_AFTER_THE_FIRST_NODE
