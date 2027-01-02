@@ -536,6 +536,32 @@ class _MasksFieldDataclass:
         return '***'
 
 
+class _InheritsMaskDataclass(_MasksFieldDataclass):
+    pass
+
+
+class _InheritsHiddenDataclass(_HidesFieldDataclass):
+    pass
+
+
+@pydantic_dataclass
+class _MasksByFrameworkFieldName(BinaryContent):
+    token: str = 'SENTINEL-masked'
+
+    @field_serializer('token')
+    def vendor_metadata(self, value: str) -> str:  # pyright: ignore[reportIncompatibleVariableOverride]
+        return '***'
+
+
+@dataclass
+class _StdlibSubclassOfMaskDataclass(_MasksFieldDataclass):
+    pass
+
+
+class _PlainSubclassOfImageUrl(ImageUrl):
+    pass
+
+
 class _MasksInList(BaseModel):
     data: object = int
     tokens: list[Annotated[str, PlainSerializer(lambda value: '***')]] = ['SENTINEL-nested']
@@ -585,6 +611,7 @@ async def _recorded_final_result(value: object) -> object:
         pytest.param(_Holds.model_validate({'data': int, 'extra': _HidesField(data=1)}), id='model-extra'),
         pytest.param(_HidesFieldIf(), id='exclude-if'),
         pytest.param(_HidesFieldDataclass(data=int), id='pydantic-dataclass'),
+        pytest.param(_InheritsHiddenDataclass(data=int), id='plain-subclass-of-pydantic-dataclass'),
         pytest.param(_SlotsDataclass([_HidesField(data=int)]), id='held-by-dataclass'),
         pytest.param([_UnsetSlot(), _HidesField(data=int)], id='beside-unset-slot'),
         pytest.param(_HidesField(data=b'\xff'), id='non-utf8-bytes'),
@@ -617,6 +644,9 @@ async def test_unserializable_value_with_excluded_fields_is_recorded_as_its_type
         pytest.param([ModelRequestParameters(function_tools=[ToolDefinition(name='lookup')]), int], id='parameters'),
         pytest.param([BinaryContent(b'audio', media_type='audio/wav'), int], id='media-part'),
         pytest.param([_UserImageUrl(url='https://example.com/a.png'), int], id='subclass-adding-no-field'),
+        pytest.param(
+            [_PlainSubclassOfImageUrl(url='https://example.com/a.png'), int], id='plain-subclass-of-framework'
+        ),
         pytest.param(
             [
                 CompactionRecord(
@@ -692,6 +722,11 @@ async def test_unserializable_value_that_cannot_be_checked_is_recorded_as_its_ty
         pytest.param(_MasksByWrapSerializer(), id='wrap-serializer'),
         pytest.param(_MasksFieldDataclass(), id='pydantic-dataclass'),
         pytest.param([_MasksField(data=1), object()], id='beside-an-undumpable-value'),
+        pytest.param(_InheritsMaskDataclass(), id='plain-subclass-of-pydantic-dataclass'),
+        pytest.param(_StdlibSubclassOfMaskDataclass(), id='stdlib-subclass-of-pydantic-dataclass'),
+        pytest.param(
+            [_MasksByFrameworkFieldName(data=b'x', media_type='audio/wav'), int], id='method-named-like-framework-field'
+        ),
     ],
 )
 async def test_unserializable_value_with_a_custom_serializer_is_recorded_as_its_type(value: object) -> None:

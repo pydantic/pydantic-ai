@@ -575,11 +575,17 @@ def serialize_unserializable(value: object) -> str:
     dumped again: a dump can drain iterators and run serializers.
 
     Serializers are found on `@field_serializer` and `@model_serializer` methods, and on `PlainSerializer` or
-    `WrapSerializer` in a field's own `Annotated` metadata. One nested deeper in an annotation, such as
-    `list[Annotated[str, PlainSerializer(...)]]`, or set by a custom core schema or `json_encoders`, isn't found.
-    Standard library dataclasses declare neither. Dicts, lists, tuples, sets, models and dataclasses of both kinds are
+    `WrapSerializer` in a field's own `Annotated` metadata. Dicts, lists, tuples, sets, models and dataclasses are
     looked into. What an object of any other class holds, or what a computed field returns, is still recorded as its
-    `str()`.
+    `str()`. Also not found:
+
+    - a serializer nested deeper in an annotation, such as `Annotated[...] | None`
+    - a serializer inside a `type` alias, or on a `TypedDict` or `NamedTuple` member
+    - a serializer set by a custom core schema or `json_encoders`
+    - exclusions and serializers of a standard library dataclass used as a field
+    - a child model whose field annotation is a forward reference that only its parent resolves
+
+    This list isn't complete.
     """
     try:
         if _holds_custom_dump(value):
@@ -663,35 +669,35 @@ def _declares_custom_dump(cls: type[object]) -> bool:
         model_fields = cls.__pydantic_fields__
         computed_fields = cls.__pydantic_computed_fields__
         decorators = cls.__pydantic_decorators__
-    elif is_pydantic_dataclass(cls):
-        model_fields = cls.__pydantic_fields__
+    # A plain subclass of a Pydantic dataclass isn't one itself, but inherits its dump.
+    elif dataclass_base := next((base for base in cls.__mro__ if is_pydantic_dataclass(base)), None):
+        model_fields = dataclass_base.__pydantic_fields__
         computed_fields = {}
-        decorators = cls.__pydantic_decorators__
+        decorators = dataclass_base.__pydantic_decorators__
     else:
         return False
-    names = [
-        name
-        for name, info in (*model_fields.items(), *computed_fields.items())
-        if getattr(info, 'exclude', None) is True or getattr(info, 'exclude_if', None) is not None
-    ]
-    names += [
+    field_names = [
         name
         for name, info in model_fields.items()
-        if any(isinstance(item, PlainSerializer | WrapSerializer) for item in info.metadata)
+        if _is_excluded(info) or any(isinstance(item, PlainSerializer | WrapSerializer) for item in info.metadata)
     ]
-    names += [
+    # Computed fields and serializers are methods. A method can share its name with a field a base class annotates.
+    method_names = [name for name, info in computed_fields.items() if _is_excluded(info)]
+    method_names += [
         decorator.cls_var_name
         for decorator in (*decorators.field_serializers.values(), *decorators.model_serializers.values())
     ]
-    return any(_declaring_class(cls, name).__module__.split('.', 1)[0] != 'pydantic_ai' for name in names)
+    declaring_classes = [_declaring_class(cls, name) for name in field_names]
+    declaring_classes += [next((base for base in cls.__mro__ if name in base.__dict__), cls) for name in method_names]
+    return any(declaring.__module__.split('.', 1)[0] != 'pydantic_ai' for declaring in declaring_classes)
+
+
+def _is_excluded(info: object) -> bool:
+    return getattr(info, 'exclude', None) is True or getattr(info, 'exclude_if', None) is not None
 
 
 def _declaring_class(cls: type, name: str) -> type:
-    return next(
-        (base for base in cls.__mro__ if name in own_annotations(base)),
-        # A computed field or a serializer is a method, which no class annotates.
-        next((base for base in cls.__mro__ if name in base.__dict__), cls),
-    )
+    return next((base for base in cls.__mro__ if name in own_annotations(base)), cls)
 
 
 def serialize_tool_args(args: Mapping[str, object]) -> dict[str, JsonValue]:
