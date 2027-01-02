@@ -9,9 +9,9 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
-import anyio
 from rich.console import Console
 
 from pydantic_ai import Agent, RunContext
@@ -36,7 +36,7 @@ from pydantic_ai_pax.config import Settings
 from pydantic_ai_pax.config.project_settings import ProjectSettings
 from pydantic_ai_pax.config.settings_store import SettingsStore
 from pydantic_ai_pax.plugins import TurnStart
-from pydantic_ai_pax.runtime import repl_state
+from pydantic_ai_pax.runtime import session as session_module
 from pydantic_ai_pax.runtime.monty_cells import NOTE_CHARS, MontyCell, MontyCellPart
 from pydantic_ai_pax.runtime.repl_state import ReplStates
 from pydantic_ai_pax.runtime.session import Session
@@ -186,6 +186,7 @@ async def test_busy_session_resumes_as_a_fork_with_a_copy(workspace: Path) -> No
     assert source is not None
     source.parent.mkdir()
     source.write_bytes(b'state')
+    source.chmod(0o600)  # As the store's own saves leave it, whatever this machine's umask.
     # This process is alive, so a head it is recorded as running is busy.
     await store.save(
         summary=replace(session.summary, outcome='running', owner_pid=os.getpid()), messages=session.messages
@@ -261,7 +262,7 @@ async def test_oversized_state_is_not_saved(
 ) -> None:
     script = Script()
     await turn(workspace, script, 'set', session_id=SESSION_ID)
-    monkeypatch.setattr(repl_state, 'MAX_STATE_BYTES', 10)
+    monkeypatch.setattr(session_module, 'ReplStates', partial(ReplStates, max_bytes=10))
     with caplog.at_level(logging.WARNING):
         await turn(workspace, script, 'bump', resume=SESSION_ID)
 
@@ -289,8 +290,8 @@ class TestReplStates:
         for unsafe_id in ('../escape', SESSION_ID.upper()):
             unsafe = ReplStates(directory=tmp_path, session_id=lambda unsafe_id=unsafe_id: unsafe_id)
             assert not unsafe.keeps(run_context(unsafe_id))
-            unsafe.copy(source=unsafe_id, target=SESSION_ID)
-            unsafe.delete(unsafe_id)
+            await unsafe.copy(source=unsafe_id, target=SESSION_ID)
+            await unsafe.delete(unsafe_id)
         assert list(tmp_path.iterdir()) == []
 
     async def test_a_new_conversation_never_inherits_a_stale_state(self, tmp_path: Path) -> None:
@@ -306,69 +307,6 @@ class TestReplStates:
         stale.write_bytes(b'state')
         await session.clear(SESSION_ID)
         assert not stale.exists()
-
-    async def test_file_errors_are_logged_not_raised(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        own = run_context(SESSION_ID)
-        blocked = ReplStates(directory=tmp_path / 'file', session_id=lambda: SESSION_ID)
-        (tmp_path / 'file').write_text('not a directory')
-        unreadable = ReplStates(directory=tmp_path / 'dir', session_id=lambda: SESSION_ID)
-        path = unreadable.path(SESSION_ID)
-        assert path is not None
-        path.mkdir(parents=True)
-
-        def no_links(source: Path, target: Path) -> None:
-            raise OSError('hard links are not supported')
-
-        monkeypatch.setattr(os, 'link', no_links)
-        states = ReplStates(directory=tmp_path / 'states', session_id=lambda: SESSION_ID)
-        await states.save(own, b'state')
-        with caplog.at_level(logging.WARNING):
-            await blocked.save(own, b'state')
-            assert await unreadable.load(own) is None
-            await anyio.to_thread.run_sync(unreadable.delete, SESSION_ID)
-            await anyio.to_thread.run_sync(lambda: states.copy(source=SESSION_ID, target=FORK_ID))
-
-        assert 'Could not save the REPL state' in caplog.text
-        assert 'Could not read the saved REPL state' in caplog.text
-        assert 'Could not delete the REPL state' in caplog.text
-        assert 'hard links are not supported' in caplog.text
-        assert states.path(FORK_ID) is not None and not (tmp_path / 'states' / f'{FORK_ID}.bin').exists()
-
-    async def test_a_failed_write_keeps_the_saved_state(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        states = ReplStates(directory=tmp_path, session_id=lambda: SESSION_ID)
-        own = run_context(SESSION_ID)
-        await states.save(own, b'saved')
-
-        def interrupted(source: str, target: Path) -> None:
-            raise OSError('interrupted')
-
-        monkeypatch.setattr(os, 'replace', interrupted)
-        with caplog.at_level(logging.WARNING):
-            await states.save(own, b'newer')
-
-        assert 'Could not save the REPL state' in caplog.text
-        assert [path.name for path in tmp_path.iterdir()] == [f'{SESSION_ID}.bin']
-        assert await states.load(own) == b'saved'
-
-    async def test_a_write_in_flight_does_not_outlive_a_delete(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A save abandoned to its thread may land after the session is deleted; the delete still wins."""
-        states = ReplStates(directory=tmp_path, session_id=lambda: SESSION_ID)
-        replace_file = os.replace
-
-        def deleted_meanwhile(source: str, target: Path) -> None:
-            states.delete(SESSION_ID)
-            replace_file(source, target)
-
-        monkeypatch.setattr(os, 'replace', deleted_meanwhile)
-        await states.save(run_context(SESSION_ID), b'state')
-
-        assert list(tmp_path.iterdir()) == []
 
 
 class Asker:
