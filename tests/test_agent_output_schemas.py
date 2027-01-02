@@ -1,7 +1,7 @@
 import dataclasses
 import functools
 import json
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 
 import pytest
 from pydantic import AfterValidator, BaseModel, Field, create_model
@@ -264,6 +264,50 @@ def test_output_json_schema_transitive_collision_preserves_branches(
     schema = Agent(TestModel(), output_type=[first, second]).output_json_schema()
 
     assert schema == expected
+
+
+def test_output_json_schema_discriminator_mapping_follows_renamed_defs():
+    """A discriminated union's `mapping` names the same definitions as its `oneOf`, also once they're renamed."""
+
+    class Job(BaseModel):
+        class Cat(BaseModel):
+            kind: Literal['cat']
+            lives: int
+
+        class Dog(BaseModel):
+            kind: Literal['dog']
+
+        pet: Annotated[Cat | Dog, Field(discriminator='kind')]
+
+    class Ticket(BaseModel):
+        class Cat(BaseModel):
+            kind: Literal['cat']
+            owner: str
+
+        class Dog(BaseModel):
+            kind: Literal['dog']
+
+        pet: Annotated[Cat | Dog, Field(discriminator='kind')]
+
+    schema = Agent(TestModel(), output_type=[Job, Ticket]).output_json_schema()
+
+    assert [branch['properties']['pet'] for branch in schema['anyOf']] == snapshot(
+        [
+            {
+                'discriminator': {'mapping': {'cat': '#/$defs/Cat', 'dog': '#/$defs/Dog'}, 'propertyName': 'kind'},
+                'oneOf': [{'$ref': '#/$defs/Cat'}, {'$ref': '#/$defs/Dog'}],
+                'title': 'Pet',
+            },
+            {
+                'discriminator': {
+                    'mapping': {'cat': '#/$defs/Ticket_Cat_1', 'dog': '#/$defs/Dog'},
+                    'propertyName': 'kind',
+                },
+                'oneOf': [{'$ref': '#/$defs/Ticket_Cat_1'}, {'$ref': '#/$defs/Dog'}],
+                'title': 'Pet',
+            },
+        ]
+    )
 
 
 def test_output_json_schema_contains_refs_preserve_branch_types():
