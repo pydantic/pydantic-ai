@@ -7,6 +7,7 @@ import json_repair
 import pytest
 from inline_snapshot import snapshot
 from logfire.testing import CaptureLogfire
+from pydantic import BaseModel
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import AbstractCapability
@@ -22,6 +23,10 @@ from pydantic_ai_harness.coder import Coder
 from pydantic_ai_harness.file_system import FileSystem
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from tests.conftest import IsStr
+
+
+class Group(BaseModel):
+    name: str
 
 
 def model_for(respond: Callable[[list[ModelMessage], AgentInfo], ModelResponse]) -> FunctionModel:
@@ -246,6 +251,28 @@ class TestRepairToolArguments:
         result = await agent.run('Echo')
         calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
         assert calls == [ToolCallPart('echo', arguments, tool_call_id='call-1', id='fc_1', provider_name='openai')]
+
+    async def test_malformed_json_holding_a_json_string_object_is_repaired_then_decoded(self) -> None:
+        """The capability repairs the trailing comma, and the tool manager decodes the string the repaired JSON holds."""
+
+        received: list[Group | None] = []
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if len(messages) == 1:
+                return ModelResponse(parts=[ToolCallPart('take', '{"group": "{\\"name\\": \\"x\\"}",}')])
+            return ModelResponse(parts=[TextPart('done')])
+
+        agent = Agent(model_for(respond), capabilities=[RepairToolArguments()])
+
+        @agent.tool_plain
+        def take(group: Group | None) -> str:
+            received.append(group)
+            return 'ok'
+
+        result = await agent.run('Go')
+        assert received == [Group(name='x')]
+        calls = [part for message in result.all_messages() for part in message.parts if isinstance(part, ToolCallPart)]
+        assert [call.args for call in calls] == ['{"group": {"name": "x"}}']
 
     async def test_written_back_call_replays_to_openai_responses_without_its_item_id(self) -> None:
         """OpenAI Responses replays its stored copy of a call sent with its item ID, so the repaired one is sent without.
