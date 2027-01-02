@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import AsyncIterable, AsyncIterator
+import sys
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
 from dataclasses import dataclass, field
+from types import AsyncGeneratorType
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -14,6 +16,7 @@ from pydantic import JsonValue, TypeAdapter
 from pydantic_ai import Agent, AgentStreamEvent, RunContext
 from pydantic_ai._context_size import context_input_tokens
 from pydantic_ai._http import DEFAULT_HTTP_TIMEOUT
+from pydantic_ai._utils import aclose_if_supported
 from pydantic_ai.direct import model_request, model_request_stream
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
@@ -934,6 +937,39 @@ async def test_stream_continued_long_decode():
     assert ''.join(part.content for part in result.parts if isinstance(part, TextPart)) == '1\n2\n3\n4\n'
     assert (result.finish_reason, result.usage.input_tokens, result.usage.output_tokens) == ('stop', 325, 150)
     assert context_input_tokens(result) == 110
+
+
+async def test_stream_left_early_closes_the_generators_it_started():
+    """A stream closed before its end leaves no generator for the garbage collector to close.
+
+    Not a VCR test: what it checks is whether an in-process generator still has a frame.
+    """
+    values: list[dict[str, JsonValue]] = [
+        {'event_type': 'step.start', 'index': 0, 'step': {'type': 'model_output'}},
+        {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'text', 'text': 'hello'}},
+    ]
+    response = GoogleInteractionsStreamedResponse(
+        ModelRequestParameters(), iter_events(values), 'gemini-test', 'google', 'https://example.com'
+    )
+    started: list[AsyncGeneratorType[object, None]] = []
+    firstiter, finalizer = sys.get_asyncgen_hooks()
+
+    def track(agen: AsyncGenerator[object]) -> None:
+        # Held, so the garbage collector can't close one its consumer left suspended.
+        if isinstance(agen, AsyncGeneratorType) and agen.ag_code.co_filename.endswith('_streaming.py'):
+            started.append(agen)
+        if firstiter is not None:  # pragma: no branch
+            firstiter(agen)
+
+    sys.set_asyncgen_hooks(track, finalizer)
+    try:
+        events = aiter(response)
+        await anext(events)
+        await aclose_if_supported(events)
+    finally:
+        sys.set_asyncgen_hooks(firstiter, finalizer)
+    assert started
+    assert [agen.ag_code.co_name for agen in started if agen.ag_frame is not None] == []
 
 
 async def test_stream_resumed_from_checkpoint():

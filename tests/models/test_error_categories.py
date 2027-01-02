@@ -43,6 +43,7 @@ from pydantic_ai import (
 )
 from pydantic_ai._model_errors import aws_credential_retrieval_errors, invalid_tool_name_hint
 from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.direct import model_request_stream
 from pydantic_ai.exceptions import UnsupportedSettingWarning
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
@@ -74,6 +75,7 @@ with try_import() as imports_successful:
         TransportError as GoogleAuthTransportError,
     )
     from google.genai import Client as GoogleClient
+    from google.genai.errors import ContinuationInterruptedError
     from google.genai.types import HttpOptions, HttpRetryOptions
     from google.oauth2.credentials import Credentials as GoogleCredentials
     from groq import AsyncGroq
@@ -3638,11 +3640,21 @@ def _google_refresh_from_transport() -> GoogleAuthRefreshError:
         ),
     ],
 )
-@pytest.mark.parametrize('mode', ['request', 'stream', 'count_tokens'])
+@pytest.mark.parametrize(
+    ('model_name', 'mode'),
+    [
+        ('google', 'request'),
+        ('google', 'stream'),
+        ('google', 'count_tokens'),
+        ('google-interactions', 'request'),
+        ('google-interactions', 'stream'),
+    ],
+)
 async def test_google_credential_refresh_error_category(
     allow_model_requests: None,
     make_error: Callable[[], GoogleAuthTransportError | GoogleAuthRefreshError],
     categories: set[type[ModelAPIError]],
+    model_name: str,
     mode: str,
 ):
     """A failed Google credential refresh raises its `ModelAPIError` category, not google-auth's own error (#17379).
@@ -3664,7 +3676,8 @@ async def test_google_credential_refresh_error_category(
         client_secret='client-secret',
     )
     provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
-    model = GoogleModel('gemini-2.5-flash', provider=provider)
+    model_class = GoogleInteractionsModel if model_name == 'google-interactions' else GoogleModel
+    model = model_class('gemini-2.5-flash', provider=provider)
 
     with pytest.raises(ModelAPIError) as exc_info:
         if mode == 'stream':
@@ -3681,6 +3694,92 @@ async def test_google_credential_refresh_error_category(
     assert {cls for cls in _CATEGORIES if isinstance(exc, cls)} == categories
     assert exc.message == f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
     assert exc.__cause__ is error
+
+
+def _continuing_interaction(stream: bool) -> httpx2.Response:
+    """A first hop that `google.genai` continues in a second request."""
+    interaction: dict[str, object] = {
+        'id': 'interaction-1',
+        'object': 'interaction',
+        'model': 'gemini-2.5-flash',
+        'status': 'requires_continuation',
+        'continuation_token': 'token',
+        'steps': [],
+        'created': '2027-01-01T00:00:00Z',
+        'updated': '2027-01-01T00:00:00Z',
+    }
+    if not stream:
+        return httpx2.Response(200, json=interaction)
+    events: list[dict[str, object]] = [
+        {'event_type': 'interaction.created', 'interaction': {**interaction, 'status': 'in_progress'}},
+        {'event_type': 'step.start', 'index': 0, 'step': {'type': 'model_output'}},
+        {'event_type': 'step.delta', 'index': 0, 'delta': {'type': 'text', 'text': 'hello'}},
+        {'event_type': 'step.stop', 'index': 0},
+        {'event_type': 'interaction.completed', 'interaction': interaction},
+    ]
+    content = ''.join(f'data: {json.dumps(event)}\n\n' for event in events)
+    return httpx2.Response(200, content=content.encode(), headers={'content-type': 'text/event-stream'})
+
+
+@pytest.mark.parametrize('stream', [False, True], ids=['request', 'stream'])
+async def test_google_credential_refresh_error_on_interactions_continuation(allow_model_requests: None, stream: bool):
+    """A refresh that fails on a later hop, which `google.genai` wraps, raises the same category.
+
+    Not a VCR test: a token can't be made to expire between two hops of a recorded request.
+    """
+    error = GoogleAuthTransportError('token endpoint unreachable')
+
+    class ExpiringCredentials(GoogleCredentials):
+        def refresh(self, request: object) -> None:
+            raise error
+
+    credentials = ExpiringCredentials(token='token')
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        credentials.token = None
+        return _continuing_interaction(stream)
+
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    provider = GoogleCloudProvider(
+        credentials=credentials, project='test-project', location='us-central1', http_client=http_client
+    )
+    model = GoogleInteractionsModel('gemini-2.5-flash', provider=provider)
+    messages: list[ModelMessage] = [ModelRequest.user_text_prompt('hello')]
+
+    if stream:
+        async with model_request_stream(model, messages) as response:
+            # Caught inside the block: the code reading the stream sees the category, not only the code around it.
+            with pytest.raises(ModelConnectionError) as exc_info:
+                async for _ in response:
+                    pass
+    else:
+        with pytest.raises(ModelConnectionError) as exc_info:
+            await Agent(model).run('hello')
+
+    assert exc_info.value.message == 'Failed to retrieve Google credentials (`TransportError`)'
+    assert exc_info.value.__cause__ is not None
+    assert exc_info.value.__cause__.__cause__ is error
+
+
+@pytest.mark.parametrize('wrapped', [False, True], ids=['google-auth', 'continuation'])
+async def test_google_interactions_stream_leaves_callers_google_auth_error(allow_model_requests: None, wrapped: bool):
+    """A google-auth error, bare or wrapped by `google.genai`, that the caller raises inside `request_stream` is theirs.
+
+    Not a VCR test: the error is raised by the test, not by a provider.
+    """
+    error: Exception = GoogleAuthTransportError("the caller's own request failed")
+    if wrapped:
+        # As the caller's own `google-genai` call raises it.
+        interrupted = ContinuationInterruptedError('interrupted')
+        interrupted.__cause__ = error
+        error = interrupted
+    model = _google_interactions(lambda request: _continuing_interaction(True))
+
+    with pytest.raises(type(error)) as exc_info:
+        async with model_request_stream(model, [ModelRequest.user_text_prompt('hello')]):
+            raise error
+
+    assert exc_info.value is error
 
 
 def _rpc_error(status: str, details: str) -> grpc.RpcError:
