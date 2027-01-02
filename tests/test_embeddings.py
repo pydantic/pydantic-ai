@@ -6,6 +6,7 @@ import json
 import os
 import re
 import threading
+import warnings
 from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ import httpx2
 import pytest
 from opentelemetry.trace import StatusCode
 from packaging.version import Version
+from pydantic import BaseModel
 from pytest_mock import MockerFixture
 
 from pydantic_ai._utils import BaseExceptionGroup
@@ -257,6 +259,28 @@ async def test_test_embedding_model_returns_a_separate_vector_per_input():
     assert isinstance(first, list)
     first[0] = 99.0
     assert result.embeddings == snapshot([[99.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
+
+
+def test_instrumented_embedding_serialize_any_emits_no_serializer_warning():
+    """A value that doesn't match its schema is recorded without a warning that prints it to the process log.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    class SerializesAsCredentials:
+        __pydantic_serializer__ = Credentials.__pydantic_serializer__
+
+        def __init__(self) -> None:
+            self.token = b'b'
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        assert InstrumentedEmbeddingModel.serialize_any(SerializesAsCredentials()) == {'token': 'b'}
+
+    assert caught == []
 
 
 STSB_BERT_TINY_MODEL = 'sentence-transformers-testing/stsb-bert-tiny-safetensors'

@@ -205,7 +205,7 @@ class InstrumentedEmbeddingModel(WrapperEmbeddingModel):
     @staticmethod
     def serialize_any(value: Any) -> str:
         try:
-            return ANY_ADAPTER.dump_python(value, mode='json')
+            return ANY_ADAPTER.dump_python(value, mode='json', warnings=False)
         except Exception:
             return serialize_unserializable(value)
 
