@@ -215,25 +215,6 @@ async def test_embedder_blocks_requests_when_disabled():
             await embedder.embed_query('hello')
 
 
-@pytest.mark.skipif(not openai_imports_successful(), reason='openai not installed')
-@pytest.mark.parametrize(
-    ('text', 'expected'),
-    [
-        pytest.param('<|endoftext|>', 7, id='special-token-alone'),
-        pytest.param('The document says <|endoftext|>.', 9, id='special-token-in-text'),
-        pytest.param('Hello, world!', 4, id='plain-text'),
-    ],
-)
-async def test_openai_count_tokens_treats_special_token_spellings_as_text(text: str, expected: int):
-    """A special-token spelling in a document is counted as ordinary text.
-
-    Not a VCR test: OpenAI token counting runs locally with `tiktoken`, so there is no request to record.
-    """
-    embedder = Embedder(OpenAIEmbeddingModel('text-embedding-3-small', provider=OpenAIProvider(api_key='test-key')))
-
-    assert await embedder.count_tokens(text) == expected
-
-
 async def test_test_embedding_model_is_exempt_from_request_guard():
     """`ALLOW_MODEL_REQUESTS`'s docstring promises `TestEmbeddingModel` is unaffected; pin that promise.
 
@@ -462,6 +443,12 @@ class TestOpenAI:
     async def test_count_tokens(self, embedder: Embedder):
         count = await embedder.count_tokens('Hello, world!')
         assert count == snapshot(4)
+
+    async def test_count_tokens_special_token_text_matches_api(self, embedder: Embedder):
+        """The API counts a special-token spelling as ordinary text, and the local count matches it."""
+        for text, expected in (('<|endoftext|>', 7), ('The document says <|endoftext|>.', 9)):
+            result = await embedder.embed_query(text)
+            assert result.usage.input_tokens == await embedder.count_tokens(text) == expected
 
     async def test_embed_error(self, openai_api_key: str):
         model = OpenAIEmbeddingModel('nonexistent', provider=OpenAIProvider(api_key=openai_api_key))
