@@ -4,8 +4,8 @@ import functools
 import itertools
 import math
 import string
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterable, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import InitVar, dataclass, field
 from datetime import date, datetime
 from fractions import Fraction
@@ -557,6 +557,27 @@ class _JsonSchemaTestData:
         'ipv6': lambda seed: f'2001:db8::{seed % 65536:x}',
     }
     """A value for each string `format` the generator knows, by seed; any other `format` gets an ordinary string."""
+    _UNDECLARED_REQUIRED_KEY_KEYWORDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            'type',
+            'properties',
+            'required',
+            'additionalProperties',
+            'title',
+            'description',
+            '$defs',
+            '$schema',
+            '$comment',
+            'examples',
+            'default',
+            'deprecated',
+            'readOnly',
+            'writeOnly',
+        }
+    )
+    """The keywords an object schema may have for `TestModel` to generate `required` keys `properties` doesn't declare.
+
+    Any other keyword can rule such a key out, or change what a `$ref` points at."""
 
     def __init__(self, schema: ObjectJsonSchema, seed: int = 0):
         self.schema = schema
@@ -565,12 +586,14 @@ class _JsonSchemaTestData:
         self._active_refs: set[str] = set()
         self._refs_as_written = False
         self._steps = 0
+        self._choices = 0
 
     def generate(self) -> dict[str, Any]:
         """Generate data for the JSON schema."""
 
         def attempt() -> Any:
             self._steps = 0
+            self._choices = 0
             try:
                 return self._gen_any(self.schema)
             except _StepBudgetExceeded as exc:
@@ -620,7 +643,9 @@ class _JsonSchemaTestData:
         elif examples := schema.get('examples'):
             return examples[self.seed % len(examples)]
         elif _utils.is_list(all_of := schema.get('allOf')) and all_of:
-            return self._gen_any(self._merge_all_of(schema, all_of))
+            merged, is_choice = self._merge_all_of(schema, all_of)
+            with self._choice(is_choice):
+                return self._gen_any(merged)
         elif ref := schema.get('$ref'):
             return self._ref_gen(ref)
         elif schema.get('anyOf'):
@@ -656,6 +681,36 @@ class _JsonSchemaTestData:
             case type_:
                 raise NotImplementedError(f'Unknown type: {type_}, please submit a PR to extend JsonSchemaTestData!')
 
+    @contextmanager
+    def _choice(self, is_choice: bool) -> Generator[None]:
+        """Count a choice between alternatives around the generation of the one picked.
+
+        Inside a choice, `required` doesn't bind every valid instance, so no undeclared required key is generated.
+        """
+        self._choices += is_choice
+        try:
+            yield
+        finally:
+            self._choices -= is_choice
+
+    @staticmethod
+    def _is_scalar_only(schema: object) -> bool:
+        """Whether no object or array satisfies `schema`, as far as its `const`, `enum` and `type` tell."""
+        if not _utils.is_str_dict(schema):
+            return schema is False
+        if 'const' in schema:
+            return not isinstance(schema['const'], dict | list)
+        if _utils.is_list(enum := schema.get('enum')) and enum:
+            return not any(isinstance(value, dict | list) for value in enum)
+        types = schema.get('type')
+        names = types if _utils.is_list(types) else [types]
+        return bool(names) and all(name in ('null', 'string', 'integer', 'number', 'boolean') for name in names)
+
+    @staticmethod
+    def _has_container_rival(members: Sequence[object], index: int) -> bool:
+        """Whether a union member other than the one at `index` could describe an object or array."""
+        return not all(_JsonSchemaTestData._is_scalar_only(member) for i, member in enumerate(members) if i != index)
+
     def _resolve_ref(self, ref: str) -> dict[str, Any] | bool:
         """Look up a JSON Schema `$ref` in the schema's `$defs`, or as a local JSON pointer like `#/properties/from`."""
         name = ref.removeprefix('#/$defs/')
@@ -690,21 +745,25 @@ class _JsonSchemaTestData:
         for offset in range(len(any_of)):
             if offset > 0:
                 self._spend_step()
-            generated = self._gen_any(any_of[(selected + offset) % len(any_of)])
+            index = (selected + offset) % len(any_of)
+            with self._choice(self._has_container_rival(any_of, index)):
+                generated = self._gen_any(any_of[index])
             if generated is not _RECURSIVE_REF:
                 return generated
         return _RECURSIVE_REF
 
-    def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> dict[str, Any]:
+    def _merge_all_of(self, schema: dict[str, Any], all_of: list[object]) -> tuple[dict[str, Any], bool]:
         """`schema` without `allOf`, with each member's keywords added.
 
         `properties` and `required` are combined, a property two of them declare gets both schemas as an `allOf`, and a
         bound takes the tighter value; any other keyword the schema or an earlier member has keeps its value.
+        Also returns whether an `anyOf` member was picked over one that could describe an object or array.
         """
         merged = {key: value for key, value in schema.items() if key != 'allOf'}
         # A member's own `allOf`, `$ref` and the `anyOf` member the seed picks are merged as members too, and each `$ref`
         # once, so a cycle ends. Copied into `merged`, a `$ref` or `anyOf` would drive generation and drop its `type`.
         members, seen = list(all_of), set[str]()
+        is_choice = False
         while members:
             if (member := self._all_of_member(members.pop(0), seen)) is None:
                 continue
@@ -713,9 +772,11 @@ class _JsonSchemaTestData:
             if (chained := member.get('$ref')) and isinstance(chained, str):
                 members.append({'$ref': chained})
             if _utils.is_list(any_of := member.get('anyOf')) and any_of:
-                members.append(any_of[self.seed % len(any_of)])
+                index = self.seed % len(any_of)
+                is_choice = is_choice or self._has_container_rival(any_of, index)
+                members.append(any_of[index])
             self._merge_keywords(merged, member)
-        return merged
+        return merged, is_choice
 
     @staticmethod
     def _merge_keywords(merged: dict[str, Any], member: dict[str, Any]) -> None:
@@ -765,17 +826,21 @@ class _JsonSchemaTestData:
         # member. A nested union passes on the `required` its parent union added.
         required = schema.get('required', [])
         discriminator = schema.get('discriminator')
+        tagged = False
         if _utils.is_str_dict(discriminator) and (tag := discriminator.get('propertyName')):
             required = [*required, tag]
+            tagged = True
         selected = self.seed % len(one_of)
         for offset in range(len(one_of)):
             if offset > 0:
                 self._spend_step()
-            member = one_of[(selected + offset) % len(one_of)]
+            index = (selected + offset) % len(one_of)
+            member = one_of[index]
             if not _utils.is_str_dict(member):
                 # a boolean subschema has no structure to generate from
                 return self._char()
-            generated = self._one_of_member_gen(member, required)
+            with self._choice(tagged or self._has_container_rival(one_of, index)):
+                generated = self._one_of_member_gen(member, required)
             if generated is not _RECURSIVE_REF:
                 return generated
         return _RECURSIVE_REF
@@ -795,7 +860,8 @@ class _JsonSchemaTestData:
     def _object_gen(self, schema: dict[str, Any]) -> Any:
         """Generate data for a JSON Schema object, or the recursive sentinel when a required key is unproductive."""
         property_names = self._usable_property_names(schema.get('propertyNames'))
-        required = set(schema.get('required', []))
+        required_keys: list[object] = schema.get('required', [])
+        required = set(required_keys)
 
         data: dict[str, Any] = {}
         properties: dict[str, Any] = schema.get('properties') or {}
@@ -810,23 +876,55 @@ class _JsonSchemaTestData:
             data[key] = generated
 
         addition_props = schema.get('additionalProperties')
-        max_properties = self._finite_bound(schema, 'maxProperties')
-        if addition_props and (max_properties is None or max_properties > len(data)):
-            self._add_initial_additional_property(data, properties, addition_props, property_names)
-
-        if not self._add_min_properties(
-            data,
-            properties,
-            addition_props,
-            self._finite_bound(schema, 'minProperties') or 0,
-            property_names,
+        has_undeclared = False
+        if (
+            not self._choices
+            and addition_props is not False
+            and schema.keys() <= self._UNDECLARED_REQUIRED_KEY_KEYWORDS
         ):
-            # `minProperties` cannot be reached because the only filler left is recursive, so this object is
-            # unproductive like one with an unproductive required key.
-            return _RECURSIVE_REF
+            has_undeclared = self._add_undeclared_required(data, required_keys, properties, addition_props)
+
+        # Values under `patternProperties` may not be the ones `additionalProperties` describes.
+        with self._choice(bool(schema.get('patternProperties'))):
+            max_properties = self._finite_bound(schema, 'maxProperties')
+            # An undeclared required key already is an additional property, so no synthetic one joins it.
+            if addition_props and not has_undeclared and (max_properties is None or max_properties > len(data)):
+                self._add_initial_additional_property(data, properties, addition_props, property_names)
+
+            if not self._add_min_properties(
+                data,
+                properties,
+                addition_props,
+                self._finite_bound(schema, 'minProperties') or 0,
+                property_names,
+            ):
+                # `minProperties` cannot be reached because the only filler left is recursive, so this object is
+                # unproductive like one with an unproductive required key.
+                return _RECURSIVE_REF
         if property_names is None and 'propertyNames' in schema:
             return self._rename_keys(data, properties, schema['propertyNames'])
         return data
+
+    def _add_undeclared_required(
+        self,
+        data: dict[str, Any],
+        required: list[object],
+        properties: dict[str, Any],
+        addition_props: dict[str, Any] | bool | None,
+    ) -> bool:
+        """Add the required keys `properties` doesn't declare, and return whether there are any.
+
+        A key whose value only recurses is left out.
+        """
+        found = False
+        for key in required:
+            if isinstance(key, str) and key not in properties and key not in data:
+                found = True
+                # A missing `additionalProperties` allows any value, as `{}` does.
+                generated = self._gen_any(addition_props or {})
+                if generated is not _RECURSIVE_REF:
+                    data[key] = generated
+        return found
 
     def _add_initial_additional_property(
         self,
@@ -840,7 +938,9 @@ class _JsonSchemaTestData:
             add_prop_key = 'additionalProperty'
             while add_prop_key in data:
                 add_prop_key += '_'
-            generated = self._gen_any(addition_props)
+            # Under the name of a declared property, that property's schema applies to the value instead.
+            with self._choice(add_prop_key in properties):
+                generated = self._gen_any(addition_props)
             if generated is not _RECURSIVE_REF:
                 data[add_prop_key] = generated
         else:
@@ -994,7 +1094,9 @@ class _JsonSchemaTestData:
         try:
             for offset in range(len(used_property_names) + 1):
                 self.seed = seed + offset
-                candidate = str(self._gen_any({'type': 'string', **property_names}))
+                # A key is not a value at this spot, so its schema's `required` binds nothing here.
+                with self._choice(True):
+                    candidate = str(self._gen_any({'type': 'string', **property_names}))
                 if candidate not in used_property_names:
                     key = candidate
                     break
