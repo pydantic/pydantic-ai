@@ -14,7 +14,7 @@ from pathlib import Path
 import anyio
 import pytest
 from inline_snapshot import snapshot
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_serializer
 
 import pydantic_ai_harness.work_log
 from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn
@@ -97,6 +97,15 @@ def _record(
 class _Upload(BaseModel):
     data: bytes
     token: str = Field(exclude=True)
+
+
+class _Login(BaseModel):
+    password: str
+    data: bytes
+
+    @field_serializer('password')
+    def mask(self, value: str) -> str:
+        return '***'
 
 
 def _scripted(*turns: Sequence[ModelResponsePart], usage: RequestUsage | None = None) -> FunctionModel:
@@ -428,7 +437,10 @@ class TestWorkLog:
         [
             pytest.param(b'\x89PNG\xff', '"iVBOR_8="', id='non-utf8-bytes'),
             pytest.param('a\udcff', '"a\\udcff"', id='lone-surrogate'),
-            pytest.param(int, '"<class \'int\'>"', id='no-json-form'),
+            pytest.param(int, '"Unable to serialize: type"', id='no-json-form'),
+            pytest.param(
+                _Login(password='hunter2', data=b'\xff'), '"Unable to serialize: _Login"', id='model-with-masked-field'
+            ),
             pytest.param(
                 _Upload(data=b'\xff', token='hidden'), '"Unable to serialize: _Upload"', id='model-with-excluded-field'
             ),

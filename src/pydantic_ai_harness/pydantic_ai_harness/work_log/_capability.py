@@ -9,12 +9,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 import anyio.to_thread
-from pydantic_core import PydanticSerializationError
+from pydantic import ConfigDict, TypeAdapter
+from pydantic_core import PydanticSerializationError, to_json
 
-from pydantic_ai._instrumentation import (  # Private core waiver, #21044: no public encoding of tool-call args with no JSON form.
-    safe_to_json,
-    serialize_tool_args,
-)
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
@@ -79,6 +76,9 @@ _ARGS_CHARS = 200
 DEFAULT_MAX_SCANNED_ENTRIES = 2_000
 """How many of the newest matching entries one search scores by default: `ConversationSearch`'s `max_scanned_messages`."""
 _EXCERPT_CHARS = 300
+
+_ARG_ADAPTER = TypeAdapter[object](object)
+_BASE64_ARG_ADAPTER = TypeAdapter[object](object, config=ConfigDict(ser_json_bytes='base64'))
 
 
 @dataclass
@@ -429,8 +429,27 @@ def _args_json(call: BaseToolCallPart) -> str:
     try:
         return call.args_as_json_str()
     except PydanticSerializationError:
-        # `bytes` that aren't UTF-8, a lone surrogate, or a type with no JSON form. Encoded as the tool span does.
-        return safe_to_json(serialize_tool_args(call.args_as_dict())).decode()
+        # `bytes` that aren't UTF-8, a lone surrogate, or a type with no JSON form.
+        args = {name: _encoded_arg(value) for name, value in call.args_as_dict().items()}
+        try:
+            return to_json(args).decode()
+        except PydanticSerializationError:
+            # Only the stdlib encoder escapes a lone surrogate.
+            return json.dumps(args, separators=(',', ':'))
+
+
+def _encoded_arg(value: object) -> object:
+    """One argument in JSON form, or only its type name when it has none.
+
+    Never its `str()`, which shows values that a field serializer masks or that an excluded field holds.
+    """
+    try:
+        try:
+            return _ARG_ADAPTER.dump_python(value, mode='json')
+        except UnicodeDecodeError:
+            return _BASE64_ARG_ADAPTER.dump_python(value, mode='json')
+    except Exception:
+        return f'Unable to serialize: {type(value).__name__}'
 
 
 def _ranked(entries: list[WorkLogEntry], query: str | None) -> list[WorkLogEntry]:
