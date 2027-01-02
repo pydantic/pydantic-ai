@@ -603,12 +603,13 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
         try:
             return await self._advance()
         except (StopAsyncIteration, RuntimeError) as exc:
-            # An exhausted iterator raises `StopAsyncIteration` too, which does end the iteration. A further call raises
-            # a node's error again from inside the iterator, where Python turns it into a `RuntimeError` caused by it.
+            # An exhausted iterator raises `StopAsyncIteration` too, which ends the iteration unless a node's is still
+            # pending. The second call raises a node's again from inside the iterator, where Python turns it into a
+            # `RuntimeError` caused by it, and closes the iterator, so later calls find it exhausted.
             if (
                 isinstance(self._next, ErrorMarker)
                 and isinstance(self._next.error, StopAsyncIteration)
-                and self._next.error in (exc, exc.__cause__)
+                and (isinstance(exc, StopAsyncIteration) or exc.__cause__ is self._next.error)
             ):
                 raise exceptions.GraphRuntimeError(
                     '`StopAsyncIteration` was raised by a graph node'
