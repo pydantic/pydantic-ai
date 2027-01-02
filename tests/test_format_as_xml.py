@@ -1,3 +1,5 @@
+"""Tests for `format_as_xml`. These are not VCR tests: `format_as_xml` is a pure function that makes no requests."""
+
 from __future__ import annotations as _annotations
 
 from dataclasses import dataclass, field
@@ -8,7 +10,7 @@ from typing import Any, Self
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, Field, RootModel, computed_field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from pydantic_ai import format_as_xml
@@ -717,3 +719,101 @@ def test_model_with_non_primitive_types():
 <age>123.45</age>
 <uuid>123e4567-e89b-12d3-a456-426614174000</uuid>\
 """)
+
+
+def test_root_model_scalar_root():
+    class ScalarRoot(RootModel[int]):
+        pass
+
+    scalar_root = ScalarRoot(root=42)
+    assert format_as_xml(scalar_root) == snapshot('<ScalarRoot>42</ScalarRoot>')
+    assert format_as_xml([scalar_root]) == snapshot('<ScalarRoot>42</ScalarRoot>')
+
+
+def test_root_model_list_root():
+    class ListRoot(RootModel[list[int]]):
+        pass
+
+    list_root = ListRoot(root=[1, 2])
+    assert format_as_xml(list_root) == snapshot('<item>1</item>\n<item>2</item>')
+    assert format_as_xml([list_root]) == snapshot("""\
+<ListRoot>
+  <item>1</item>
+  <item>2</item>
+</ListRoot>\
+""")
+
+
+def test_root_model_dict_root_in_list_keeps_class_tag():
+    class DictRoot(RootModel[dict[str, int]]):
+        pass
+
+    assert format_as_xml([DictRoot(root={'value': 42})]) == snapshot("""\
+<DictRoot>
+  <value>42</value>
+</DictRoot>\
+""")
+
+
+def test_root_model_nested_in_parent_uses_field_name():
+    class ListRoot(RootModel[list[int]]):
+        pass
+
+    assert format_as_xml({'values': ListRoot(root=[1, 2])}) == snapshot("""\
+<values>
+  <item>1</item>
+  <item>2</item>
+</values>\
+""")
+
+
+def test_root_model_in_base_model_parent_uses_field_name():
+    class ListRoot(RootModel[list[int]]):
+        pass
+
+    class Parent(BaseModel):
+        values: ListRoot
+
+    parent = Parent(values=ListRoot(root=[1, 2]))
+    assert format_as_xml(parent) == snapshot("""\
+<values>
+  <item>1</item>
+  <item>2</item>
+</values>\
+""")
+
+
+def test_root_model_list_root_with_root_tag():
+    class ListRoot(RootModel[list[int]]):
+        pass
+
+    assert format_as_xml(ListRoot(root=[1, 2]), root_tag='x') == snapshot("""\
+<x>
+  <item>1</item>
+  <item>2</item>
+</x>\
+""")
+
+
+def test_root_model_list_root_in_dataclass_parent_uses_field_name():
+    class ListRoot(RootModel[list[int]]):
+        pass
+
+    @dataclass
+    class Parent:
+        values: ListRoot = field(metadata={'description': 'the values'})
+
+    parent = Parent(values=ListRoot(root=[1, 2]))
+    assert format_as_xml(parent, include_field_info='once') == snapshot("""\
+<values description="the values">
+  <item>1</item>
+  <item>2</item>
+</values>\
+""")
+
+
+def test_root_model_none_root():
+    class MaybeRoot(RootModel[int | None]):
+        pass
+
+    assert format_as_xml(MaybeRoot(root=None)) == snapshot('<MaybeRoot>null</MaybeRoot>')
