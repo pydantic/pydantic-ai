@@ -1243,7 +1243,8 @@ async def test_held_steering_waits_out_the_turns_that_resume_a_pause(
     assert session.unread_steering == []
 
 
-async def test_resuming_a_saved_deferred_pause_sends_the_steering_recorded_at_it(tmp_path: Path) -> None:
+@pytest.mark.parametrize('sibling', [False, True], ids=['alone', 'with-completed-sibling'])
+async def test_resuming_a_saved_deferred_pause_sends_the_steering_recorded_at_it(tmp_path: Path, sibling: bool) -> None:
     """Steering recorded at a deferred-tool pause reaches the model when a new session resumes the saved pause (#19972).
 
     Not a VCR test: a `FunctionModel` drives both the pause and the resume and a `SqliteSessionStore` in `tmp_path`
@@ -1267,8 +1268,16 @@ async def test_resuming_a_saved_deferred_pause_sends_the_steering_recorded_at_it
         started.set()
         await release.wait()
         yield {0: DeltaToolCall(name='need_approval', json_args='{}', tool_call_id='a1')}
+        if sibling:
+            yield {1: DeltaToolCall(name='read', json_args='{}', tool_call_id='r1')}
 
     agent = Agent(FunctionModel(stream_function=stream), output_type=[str, DeferredToolRequests], deps_type=type(None))
+    reads: list[str] = []
+
+    @agent.tool_plain
+    def read() -> str:
+        reads.append('read')
+        return 'contents'
 
     @agent.tool_plain(requires_approval=True)
     def need_approval() -> str:
@@ -1317,6 +1326,7 @@ async def test_resuming_a_saved_deferred_pause_sends_the_steering_recorded_at_it
     assert seen_typed[0] == ['go']
     assert seen_typed[-1].count('mid') == 1
     assert 'decline it' in seen_typed[-1]
+    assert len(reads) == int(sibling)
 
 
 @pytest.mark.parametrize('parallel', [False, True])

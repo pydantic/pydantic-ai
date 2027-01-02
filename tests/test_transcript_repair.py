@@ -115,6 +115,24 @@ async def test_repair_messages_allows_new_user_prompt():
     assert isinstance(received[0][-1].parts[-1], UserPromptPart)
 
 
+async def test_repair_messages_keeps_a_merged_interrupted_end():
+    """A complete request merged with an interrupted one after it stays interrupted, with every call answered."""
+    calls = [ToolCallPart('get_weather', {'city': city}, tool_call_id=city) for city in ('Lima', 'Quito')]
+    answered = ToolReturnPart('get_weather', 'sunny', tool_call_id='Lima', timestamp=TS)
+    history: list[ModelMessage] = [
+        ModelResponse(parts=calls, timestamp=TS),
+        ModelRequest(parts=[answered]),
+        ModelRequest(parts=[], state='interrupted'),
+    ]
+
+    request = repair_messages(history)[-1]
+
+    assert isinstance(request, ModelRequest)
+    assert request.state == 'interrupted'
+    returns = [part for part in request.parts if isinstance(part, ToolReturnPart)]
+    assert {part.tool_call_id: part.outcome for part in returns} == {'Lima': 'success', 'Quito': 'interrupted'}
+
+
 async def test_repair_messages_is_idempotent():
     """Repairing an already-repaired history is a no-op."""
     history: tuple[ModelMessage, ...] = (

@@ -38,6 +38,7 @@ from pydantic_ai.in_flight import (
 )
 from pydantic_ai.messages import (
     AgentStreamEvent,
+    DeferredToolRequestsEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -697,6 +698,45 @@ async def test_a_submission_with_queued_content_isnt_processed():
 
     assert (result.output, saved) == ('answer 2', ['answer 2'])
     assert seen == [['go'], ['go', 'please also check x']]
+
+
+async def test_completed_results_hold_a_submissions_refusal():
+    """The results announced with deferred calls hold a refused submission's refusal, as the paused history does."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart(name, {}) for name in ('note', 'finish', 'publish')])
+
+    agent = Agent(FunctionModel(model_fn), output_type=[ToolOutput(str), DeferredToolRequests])
+
+    @agent.tool
+    async def note(ctx: RunContext) -> str:
+        ctx.enqueue('please also check x', priority='when_idle')
+        return 'noted'
+
+    @agent.tool
+    async def finish(ctx: RunContext) -> str:
+        await ctx.submit_output('final_result', {'response': 'answer'})
+        return 'submitted'
+
+    @agent.tool_plain(requires_approval=True)
+    def publish() -> str:
+        return 'published'  # pragma: no cover
+
+    completed: list[ModelRequest | None] = []
+    async with agent.iter('go') as run:
+        async for node in run:
+            if agent.is_call_tools_node(node):
+                async with node.stream(run.ctx) as stream:
+                    completed += [e.completed_results async for e in stream if isinstance(e, DeferredToolRequestsEvent)]
+    [results] = completed
+    assert results is not None
+    assert results.parts == run.all_messages()[2].parts
+    assert [p.content for p in results.parts if isinstance(p, ToolReturnPart)] == snapshot(
+        [
+            'noted',
+            'Output not used as the final result - new messages arrived for you. Give your final result again once you have read what follows.',
+        ]
+    )
 
 
 async def test_a_refused_submission_from_a_tool_that_then_fails_is_dropped(emitted: _Emitted):

@@ -265,11 +265,11 @@ class PendingCheckpoint:
         return pending
 
     async def observe(self, run_id: str | None, messages: Sequence[ModelMessage], event: AgentStreamEvent) -> None:
-        """Save a pause whose calls are all pending, and strictly delete it once an inline answer settles any of them.
+        """Save a pause, and strictly delete it once an inline answer settles any of its calls.
 
         Core yields `DeferredToolResultsEvent` (and this awaits the delete) before running the settled calls, so the
-        delete is the barrier that keeps a crash after a call runs from re-asking it. A batch where a sibling already
-        ran saves nothing, since resuming would run that sibling again: it keeps the interrupted-history fallback.
+        delete is the barrier that keeps a crash after a call runs from re-asking it. The results of siblings that
+        already ran are saved with the pause, so resuming doesn't run them again.
 
         Core drains content enqueued at the pause (such as steering the run took as it paused) into history after it
         yields `DeferredToolRequestsEvent`, so the first save misses it. Each later `EnqueuedMessagesEvent` for the
@@ -282,7 +282,8 @@ class PendingCheckpoint:
             if self._run is not None and self._ids & {*event.results.approvals, *event.results.calls}:
                 await self.delete_strict()
         elif isinstance(event, DeferredToolRequestsEvent) and run_id is not None:
-            await self._save(run_id, messages, event.requests)
+            completed = [event.completed_results] if event.completed_results is not None else []
+            await self._save(run_id, [*messages, *completed], event.requests)
         elif (
             isinstance(event, EnqueuedMessagesEvent)
             and run_id is not None
@@ -293,10 +294,12 @@ class PendingCheckpoint:
 
     async def _save(self, run_id: str, messages: Sequence[ModelMessage], requests: DeferredToolRequests) -> None:
         assert self.store is not None
-        ids = {call.tool_call_id for call in (*requests.approvals, *requests.calls)}
-        paused = next((m for m in reversed(messages) if isinstance(m, ModelResponse)), None)
-        if paused is None or not all(p.tool_call_id in ids for p in paused.parts if isinstance(p, ToolCallPart)):
+        response = next((m for m in reversed(messages) if isinstance(m, ModelResponse)), None)
+        called = [] if response is None else [p.tool_call_id for p in response.parts if isinstance(p, ToolCallPart)]
+        # Core refuses to resume a pause whose response repeats a call ID, so that keeps the interrupted fallback.
+        if response is None or len(set(called)) != len(called):
             return
+        ids = {call.tool_call_id for call in (*requests.approvals, *requests.calls)}
         await self.store.save(self._conversation_id(), run_id=run_id, requests=requests, messages=messages)
         self._run, self._ids, self._requests = run_id, frozenset(ids), requests
 

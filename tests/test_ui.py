@@ -1032,7 +1032,8 @@ async def test_run_stream_deferred_tool_requests_and_results():
 
 class DeferredAwareUIEventStream(DummyUIEventStream[AgentDepsT, OutputDataT]):
     async def handle_deferred_tool_requests(self, event: DeferredToolRequestsEvent) -> AsyncIterator[str]:
-        yield f'<deferred-tool-requests approvals={[part.tool_name for part in event.requests.approvals]!r} />'
+        approvals = [part.tool_name for part in event.requests.approvals]
+        yield f'<deferred-tool-requests approvals={approvals!r} completed={event.completed_results} />'
 
     async def handle_deferred_tool_results(self, event: DeferredToolResultsEvent) -> AsyncIterator[str]:
         yield f'<deferred-tool-results approvals={list(event.results.approvals)!r} />'
@@ -1045,7 +1046,10 @@ async def test_event_stream_deferred_tool_hook_overrides():
         yield DeferredToolRequestsEvent(
             requests=DeferredToolRequests(
                 approvals=[ToolCallPart(tool_name='my_tool', args={'x': 0}, tool_call_id='approval_1')]
-            )
+            ),
+            completed_results=ModelRequest(
+                parts=[ToolReturnPart(tool_name='hidden', content='secret', tool_call_id='c', ui_visibility='private')]
+            ),
         )
         yield DeferredToolResultsEvent(results=DeferredToolResults(approvals={'approval_1': True}))
 
@@ -1056,7 +1060,7 @@ async def test_event_stream_deferred_tool_hook_overrides():
     assert events == snapshot(
         [
             '<stream>',
-            "<deferred-tool-requests approvals=['my_tool'] />",
+            "<deferred-tool-requests approvals=['my_tool'] completed=None />",
             "<deferred-tool-results approvals=['approval_1'] />",
             '</stream>',
         ]

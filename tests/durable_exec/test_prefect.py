@@ -152,6 +152,7 @@ from pydantic_ai.messages import (
     CapabilitySource,
     CompactionSurvival,
     DataCapabilityPart,
+    DeferredToolRequestsEvent,
     InstructionCapabilityPart,
     LoadCapabilityReturnPart,
     OperatorSource,
@@ -3492,6 +3493,21 @@ def test_cache_policy_keys_keep_a_set_tools_removed():
     assert key_for(reveal) == snapshot('0335a3c81148f9cf0142f39b6c2b8b01')
     assert key_for(replace(reveal, tools_removed=['look'])) != key_for(reveal)
     assert key_for(replace(reveal, _private_tools=['look'])) != key_for(reveal)
+
+
+def test_cache_policy_keys_leave_out_completed_results():
+    """`DeferredToolRequestsEvent.completed_results` stays out of the key, so a flow retried across the upgrade that added it hits.
+
+    The digest was computed before the field existed. A unit test, as a recorded run can't show a key matching one
+    computed before a field existed.
+    """
+    event = DeferredToolRequestsEvent(DeferredToolRequests(calls=[ToolCallPart('tool', {}, tool_call_id='call')]))
+
+    def key_for(value: DeferredToolRequestsEvent) -> str | None:
+        return PrefectAgentInputs().compute_key(task_ctx=MagicMock(), inputs={'event': value}, flow_parameters={})
+
+    assert key_for(event) == snapshot('5fa2ff151a6d73e77154666432e13b37')
+    assert key_for(replace(event, completed_results=ModelRequest(parts=[UserPromptPart('x')]))) == key_for(event)
 
 
 def test_cache_policy_keys_for_unset_may_add_deferred_tools_are_pinned():
