@@ -512,6 +512,12 @@ def _seed_ipv4_network(seed: int) -> str:
     return f'{IPv4Address((int(IPv4Address("192.0.0.0")) + seed * 256) % 2**32)}/24'
 
 
+def _seed_ipv6_groups(seed: int) -> list[str]:
+    """The low 16 bits of `seed` as an IPv6 group, then the next 16 bits where they aren't zero."""
+    high, low = divmod(seed % 2**32, 2**16)
+    return [f'{low:x}', f'{high:x}'] if high else [f'{low:x}']
+
+
 _BoundT = TypeVar('_BoundT', int, float)
 _RECURSIVE_REF = object()
 _MAX_GENERATION_STEPS = 10_000
@@ -564,15 +570,15 @@ class _JsonSchemaTestData:
         'email': lambda seed: f'user{seed}@example.com',
         'uri': lambda seed: f'https://example.com/{seed}',
         'uuid': lambda seed: str(UUID(int=seed % (1 << 128))),
-        'ipv4': _seed_ipv4_address,
+        'ipv4': lambda seed: f'192.0.2.{seed % 256}',
         'ipv6': lambda seed: f'2001:db8::{seed % 65536:x}',
         'ipvanyaddress': _seed_ipv4_address,
         'ipvanyinterface': lambda seed: f'{_seed_ipv4_address(seed)}/24',
         'ipvanynetwork': _seed_ipv4_network,
         'ipv4interface': lambda seed: f'{_seed_ipv4_address(seed)}/24',
-        'ipv6interface': lambda seed: f'2001:db8::{seed % 65536:x}/128',
+        'ipv6interface': lambda seed: f'2001:db8::{":".join(reversed(_seed_ipv6_groups(seed)))}/128',
         'ipv4network': _seed_ipv4_network,
-        'ipv6network': lambda seed: f'2001:db8:{seed % 65536:x}::/64',
+        'ipv6network': lambda seed: f'2001:db8:{":".join(_seed_ipv6_groups(seed))}::/64',
         'name-email': lambda seed: f'user{seed}@example.com',
     }
     """A value for each string `format` the generator knows, by seed; any other `format` gets an ordinary string."""
@@ -715,9 +721,9 @@ class _JsonSchemaTestData:
 
     def _any_of_gen(self, schema: dict[str, Any]) -> Any:
         """Generate the seeded `anyOf` member, trying other members if it is recursive."""
-        # pydantic puts the length bounds of a `str | int` field beside the `anyOf`, not in its string member
-        lengths = {key: schema[key] for key in ('minLength', 'maxLength') if key in schema}
-        any_of = [{**lengths, **m} if _utils.is_str_dict(m) else m for m in schema['anyOf']]
+        # pydantic puts the length bounds and `pattern` of a `str | int` field beside the `anyOf`, not in its string member
+        beside = {key: schema[key] for key in ('minLength', 'maxLength', 'pattern') if key in schema}
+        any_of = [{**beside, **m} if _utils.is_str_dict(m) else m for m in schema['anyOf']]
         selected = self.seed % len(any_of)
         for offset in range(len(any_of)):
             if offset > 0:

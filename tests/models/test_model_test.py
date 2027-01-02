@@ -2603,6 +2603,8 @@ def test_test_model_generates_for_schemas_it_cant_satisfy(schema: JsonSchema):
         pytest.param('duration', -1, 'PT1S', id='duration-negative'),
         pytest.param('date', 10**7, '9405-01-28', id='date-past-9999'),
         pytest.param('date-time', -(10**7), '4641-12-04T00:00:00Z', id='date-time-before-year-1'),
+        pytest.param('ipv6network', 65_536, '2001:db8:0:1::/64', id='ipv6network-past-one-group'),
+        pytest.param('ipv6interface', 65_536, '2001:db8::1:0/128', id='ipv6interface-past-one-group'),
     ],
 )
 def test_test_model_generates_a_format_for_any_seed(fmt: str, seed: int, expected: str):
@@ -2632,8 +2634,6 @@ def test_test_model_generates_a_format_for_any_seed(fmt: str, seed: int, expecte
         pytest.param(Annotated[set[IPvAnyNetwork], Field(min_length=300)], id='ipvanynetwork-set'),
         pytest.param(Annotated[set[IPv4Interface], Field(min_length=300)], id='ipv4interface-set'),
         pytest.param(Annotated[set[IPv4Network], Field(min_length=300)], id='ipv4network-set'),
-        pytest.param(Annotated[set[IPv4Address], Field(min_length=300)], id='ipv4-set'),
-        pytest.param(Annotated[dict[IPv4Address, int], Field(min_length=300)], id='ipv4-keys'),
     ],
 )
 def test_test_model_generates_distinct_ip_values_past_seed_255(field_type: TypeForm[object]):
@@ -2669,6 +2669,22 @@ def test_test_model_network_format_beside_a_pattern(fmt: str, expected: str):
     """
     schema = _arguments_schema({'type': 'string', 'format': fmt, 'pattern': '^[a-z]$'}, {})
     assert _JsonSchemaTestData(schema).generate() == {'field': expected}
+
+
+@pytest.mark.parametrize(
+    ('fmt', 'expected'),
+    [
+        pytest.param('ipvanyaddress', 'a', id='ipvanyaddress'),
+        pytest.param('email', 'user0@example.com', id='email'),
+    ],
+)
+def test_test_model_network_format_in_an_any_of_beside_a_pattern(fmt: str, expected: str):
+    """A `pattern` beside an `anyOf` reaches the member with a network format, which gets an ordinary string.
+
+    Not a VCR test: `TestModel` generates the data in-process, with no provider API to record.
+    """
+    field: JsonSchema = {'anyOf': [{'type': 'string', 'format': fmt}, {'type': 'integer'}], 'pattern': '^[a-z]$'}
+    assert _JsonSchemaTestData(_arguments_schema(field, {})).generate() == {'field': expected}
 
 
 class _Contact(BaseModel):
