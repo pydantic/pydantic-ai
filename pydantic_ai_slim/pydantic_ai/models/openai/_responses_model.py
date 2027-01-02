@@ -2176,7 +2176,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         It keeps a stored response for a limited time, and the response can be deleted earlier
         (https://developers.openai.com/api/docs/guides/conversation-state).
         """
-        # An ID in `extra_body` replaces the chain's, so a resend would name it all the same.
+        # An ID in `extra_body` replaces the chain's, so a resend would name it all the same. An `input` there replaces
+        # the request's, so a resend without the previous response would lose the history.
         extra_body = given_settings.get('extra_body')
         return (
             not self._omits_image_calls
@@ -2184,7 +2185,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             and self.profile.get('openai_responses_rejects_cut_off_previous_response', False)
             and given_settings.get('openai_previous_response_id') == 'auto'
             and isinstance(create_params.get('previous_response_id'), str)
-            and not (_utils.is_body_mapping(extra_body) and 'previous_response_id' in extra_body)
+            and not (_utils.is_body_mapping(extra_body) and {'previous_response_id', 'input'} & extra_body.keys())
         )
 
     async def _resend_history(
@@ -2195,7 +2196,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         given_settings: OpenAIResponsesModelSettings,
         model_request_parameters: ModelRequestParameters,
     ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent] | ResponsesWebSocketStream:
-        """Send the request once more with the whole history, raising `refusal` if that fails too."""
+        """Send the request once more with the whole history, raising `refusal` if that is refused too."""
         model = _utils.replace_no_init(self, _replays_history=True)
         try:
             resent = await model._responses_create(messages, stream, given_settings, model_request_parameters)
@@ -2243,7 +2244,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         given_settings: OpenAIResponsesModelSettings,
         model_request_parameters: ModelRequestParameters,
     ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent]:
-        """Send the request once more without image generation calls, raising `refusal` if that fails too."""
+        """Send the request once more without image generation calls, raising `refusal` if that is refused too."""
         model = _utils.replace_no_init(self, _omits_image_calls=True)
         try:
             # Not through `_responses_create`, which could send it a third time.
@@ -2389,7 +2390,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
     ) -> responses.Response | AsyncStream[responses.ResponseStreamEvent] | ResponsesWebSocketStream:
         """Send the request once more from this copy of the model, on a lane reserved again or over HTTP.
 
-        Raises `refusal` if that fails too. The retry budget carries over.
+        Raises `refusal` if that is refused too. The retry budget carries over.
         """
         from ._responses_websocket import ResponsesWebSocketStream
 

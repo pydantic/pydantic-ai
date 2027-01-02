@@ -4057,6 +4057,21 @@ async def test_gone_response_with_an_explicit_id_raises(allow_model_requests: No
     assert len(socket.sent) == 1
 
 
+async def test_gone_response_with_the_input_in_extra_body_raises(allow_model_requests: None, sockets: SocketHarness):
+    """An `input` in `extra_body` replaces the request's, so a resend without the previous response would lose the
+    history.
+
+    Not a VCR test: a scripted error stands in for OpenAI deleting a response.
+    """
+    socket = sockets.pending[0]
+    socket.responses = deque([[_GONE], text_events()])
+    agent = Agent(_gone_model(settings=OpenAIResponsesModelSettings(extra_body={'input': 'second'})))
+    with pytest.raises(ModelHTTPError) as exc_info:
+        await agent.run('second', message_history=_stored_history())
+    assert exc_info.value.provider_error_code == 'previous_response_not_found'
+    assert len(socket.sent) == 1
+
+
 @pytest.mark.parametrize(
     'failure',
     [

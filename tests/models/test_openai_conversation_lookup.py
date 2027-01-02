@@ -1710,13 +1710,14 @@ async def test_openai_previous_response_id_auto_raises_the_first_error_when_azur
 
 
 @pytest.mark.vcr(ignore_hosts=['api.openai.com'])
-@pytest.mark.parametrize('case', ['concrete-id', 'extra-body', 'flag-off', 'other-400'])
+@pytest.mark.parametrize('case', ['concrete-id', 'extra-body', 'input-in-extra-body', 'flag-off', 'other-400'])
 async def test_openai_previous_response_id_does_not_resend_the_history(allow_model_requests: None, case: str):
     """Not a VCR test: a scripted refusal stands in for OpenAI deleting a response."""
     transport = _ConversationTransport(
         turns=[
             httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
             _refusal('more-calls' if case == 'other-400' else 'not-stored'),
+            httpx2.Response(200, json=_FINAL_MESSAGE_JSON),
         ],
         conversation_items=[],
     )
@@ -1725,17 +1726,20 @@ async def test_openai_previous_response_id_does_not_resend_the_history(allow_mod
         settings['openai_previous_response_id'] = 'resp_seed'
     elif case == 'extra-body':
         settings['extra_body'] = {'previous_response_id': 'resp_seed'}
+    elif case == 'input-in-extra-body':
+        settings['extra_body'] = {'input': 'Second turn'}
     profile = (
         OpenAIModelProfile(openai_responses_rejects_cut_off_previous_response=False) if case == 'flag-off' else None
     )
     async with transport.openai_client() as openai_client:
         model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=openai_client), profile=profile)
-        agent = Agent(model)
+        agent = Agent(model, model_settings=OpenAIResponsesModelSettings(openai_previous_response_id='auto'))
         history = (await agent.run('First turn')).all_messages()
         with pytest.raises(ModelHTTPError):
             await agent.run('Second turn', message_history=history, model_settings=settings)
 
     assert len(transport.bodies) == 2
+    assert transport.bodies[1]['previous_response_id'] == ('resp_seed' if case == 'extra-body' else 'resp_final')
 
 
 def _image_gone(image_id: str = 'ig_gone') -> httpx2.Response:
