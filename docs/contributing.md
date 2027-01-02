@@ -10,8 +10,8 @@ Pydantic AI is maintained by a small team. We set our own priorities based on wh
 
 - **Found a bug?** Open an issue with a clear description and a minimal reproducible example. Including a [Logfire](https://logfire.pydantic.dev/) trace link helps us debug dramatically faster.
 - **Want a feature or API change?** Open an issue describing the problem you're solving. Do not start with code.
-- **Want to help build a feature?** Comment on the issue explaining why you need it and what context you bring. We call this being a "champion" — more on that below.
-- **Have a fix or code to share?** Make sure a maintainer has agreed to the approach on the issue and assigned you. Then open a PR.
+- **Want to help build a feature?** Say so on the issue, or come to `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/). Offering to implement something is itself a vote for its priority, and it is how you become a "champion", which the next section explains.
+- **Have a fix or code to share?** For anything beyond a trivial fix, become a champion on the issue first and get a maintainer's agreement on the approach. We mostly do not want a PR before that. **On an issue you filed yourself**, that agreement is the gate and you do not need to wait to be assigned as well. **On an issue someone else filed**, ask to be assigned before you open the PR: our automation closes an unassigned PR on another person's issue, unless it only touches docs.
 
 The rest of this page explains why we work this way and what to expect.
 
@@ -38,7 +38,9 @@ If it does belong in core:
 1. **Search first.** If an existing issue covers your need, comment there. If the closest match is only related, open a new issue and link it.
 2. **Describe the problem, not just the solution.** Tell us what you're building, what's blocking you, and what you've tried. This context matters more than code.
 3. **Propose a plan before building.** Post a short plan on the issue, or open a draft PR with just a `PLAN.md`. For larger features, we do short video calls with contributors to iterate on the design — a 20-minute call often saves weeks of async review cycles.
-4. **Wait for assignment.** A maintainer needs to agree on the approach and assign the issue to you before you open a PR. Unassigned PRs may be auto-closed.
+4. **Become a champion, then open the PR.** The gate is the conversation, not the assignment: we mostly do not want a PR until someone has championed the issue and a maintainer has agreed on the approach.
+
+    Our automation holds you to that conversation: if you open a PR for an issue **someone else** filed, the guard closes it unless that issue is assigned to you, so once we have agreed on the approach, ask on the issue or on Slack and we will assign it. For an issue you filed yourself, a maintainer comment, label or assignment is enough. A PR that only touches documentation is exempt from the assignment check altogether. Either way, a PR that arrives before the discussion is the case this is meant to catch.
 
 !!! warning
     Writing a large feature PR without prior alignment is the most common way for a contribution to stall or be closed.
@@ -47,8 +49,8 @@ If it does belong in core:
 
 A "champion" is someone who needs a feature, has context on the problem, and is willing to invest time to help us get it right. If you want to champion a feature:
 
-- Comment on the issue explaining: what you're building, why you need this, and what you can contribute (domain knowledge, testing, validation).
-- We prioritize features where one or more champions with production use cases have stepped up. A feature with no champion stays in the backlog until either we prioritize it ourselves or someone with real context shows up.
+- Tell us on the issue, or in `#pydantic-ai` on [Pydantic Slack](https://logfire.pydantic.dev/docs/join-slack/), which is where this conversation goes fastest: what you're building, why you need this, and what you can contribute (domain knowledge, testing, validation).
+- We prioritize features where one or more champions with production use cases have stepped up. Offering to implement one counts toward that, whether or not you end up writing the code. A feature with no champion stays in the backlog until either we prioritize it ourselves or someone with real context shows up.
 - Being a champion doesn't mean writing the code. It means shaping the plan and validating the result. For significant features, we'll set up a call to iterate on the design together.
 
 Champions are credited as co-authors when the feature ships.
@@ -57,7 +59,7 @@ Champions are credited as co-authors when the feature ships.
 
 ### We review PRs in our priority order, not submission order
 
-We do not automatically triage every new PR. PRs on issues we have not pre-aligned on are not in our review queue, regardless of how well written they are. If no maintainer has agreed to the change on an issue and assigned it to you, assume we have not seen your PR.
+We do not automatically triage every new PR. PRs on issues we have not pre-aligned on are not in our review queue, regardless of how well written they are. If no maintainer has agreed to the change on an issue, assume we have not seen your PR.
 
 Even for PRs with code we've previously engaged with: we treat all contributed code as a starting point, not a finished product. We review and prioritize PRs based on the feature's importance to the project, not on how much effort went into the code. This is a change from how open source traditionally worked, and we'd rather be honest about it than leave PRs sitting with no signal.
 
@@ -90,7 +92,7 @@ We receive far more contributions than we can review, and we focus where it has 
 
 How we weigh priorities:
 
-- **User demand** -- features that more users need get priority. Champion-backed features with production use cases outrank speculative additions.
+- **User demand** -- features that more users need get priority. Champion-backed features with production use cases outrank speculative additions, and someone offering to implement a feature is a demand signal we count.
 - **Provider significance** -- work that affects frontier providers (Anthropic, OpenAI, Google) or providers we know are heavily used gets priority. A model integration for a niche provider will wait; a fix for Anthropic won't.
 - **Roadmap alignment** -- features that align with our current focus areas get priority. Right now that includes the capabilities/hooks API, provider-adaptive tools, and the [Pydantic AI Harness](harness/index.md) capability SDK.
 - **Capabilities over core** -- features that could live as a [capability](capabilities/overview.md) should go to [Pydantic AI Harness](harness/index.md) or ship as your own package — that's often the fastest path. Once it has traction, come back and we can talk about upstreaming.
