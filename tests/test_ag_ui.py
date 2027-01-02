@@ -18,7 +18,8 @@ from unittest.mock import MagicMock
 
 import pytest
 from dirty_equals import IsJson, IsPartialDict
-from pydantic import BaseModel, Field, Json, JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, Json, JsonValue, TypeAdapter, ValidationError
+from pydantic.alias_generators import to_camel
 from pydantic_core import to_jsonable_python
 from pytest_mock import MockerFixture
 
@@ -9622,6 +9623,28 @@ def test_detect_ag_ui_version_old(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr('pydantic_ai.ui.ag_ui._utils.importlib.metadata.version', _return_old_version)
     assert detect_ag_ui_version() == snapshot('0.1.10')
+
+
+def test_dump_messages_keeps_serialization_aliases_of_recipe_model_tool_result() -> None:
+    """A `serialize_by_alias=True` model's aliases reach the AG-UI tool message, not its field names.
+
+    Not a VCR test: `dump_messages` runs locally with no provider exchange, and the claim is about the
+    AG-UI wire message it produces.
+    """
+
+    class AliasedResult(BaseModel):
+        model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True)
+
+        order_id: int
+
+    messages: list[ModelMessage] = [
+        ModelRequest(parts=[ToolReturnPart(tool_name='t', content=AliasedResult(order_id=7), tool_call_id='c')])
+    ]
+
+    result = AGUIAdapter.dump_messages(messages)
+    assert [m.model_dump(exclude={'id'}, exclude_none=True) for m in result] == snapshot(
+        [{'role': 'tool', 'content': '{"orderId":7}', 'tool_call_id': 'c'}]
+    )
 
 
 def test_dump_messages_text_content() -> None:
