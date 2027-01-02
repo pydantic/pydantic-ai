@@ -1,0 +1,32 @@
+--- expected
++++ actual
+@@ -33,0 +34,29 @@
++     "id": "map-1",
++     "type": "tool_use",
++     "name": "show_map",
++     "input": {
++      "city": "Paris"
++     }
++    }
++   ]
++  },
++  {
++   "role": "user",
++   "content": [
++    {
++     "tool_use_id": "map-1",
++     "type": "tool_result",
++     "content": [
++      {
++       "text": "The tool call was interrupted before a result was produced.",
++       "type": "text"
++      }
++     ],
++     "is_error": false
++    }
++   ]
++  },
++  {
++   "role": "assistant",
++   "content": [
++    {

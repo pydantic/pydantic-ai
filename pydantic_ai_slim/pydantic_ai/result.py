@@ -16,6 +16,7 @@ from . import _run_user, _utils, exceptions, messages as _messages, models
 from ._context_size import context_input_tokens
 from ._deferred_capabilities import context_code_unloaded_capability_ids
 from ._genai_prices import best_effort_price
+from ._model_request_attempts import response_end_event, response_start_event
 from ._output import (
     BaseObjectOutputProcessor,
     BaseOutputProcessor,
@@ -94,6 +95,8 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     """What the run's `wrap_run` and `before_run` set, current while the consumer drives the stream."""
     _origin: _messages.ModelResponseOrigin | None = field(default=None, init=False, repr=False)
     """The origin the events of the current attempt are stamped with, built on its first event."""
+    _response_started: bool = field(default=False, init=False, repr=False)
+    """Whether a `ModelResponseStartEvent` was yielded whose `ModelResponseEndEvent` wasn't yet."""
 
     _events_iterator: AsyncIterator[AgentStreamEvent] | None = field(default=None, init=False)
     _initial_run_ctx_usage: RunUsage = field(init=False)
@@ -644,15 +647,27 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             return None
         return await self._rejection(streamed, cut_short, self._attempt, self._reattempts)
 
-    def _with_origin(self, event: ModelResponseStreamEvent) -> ModelResponseStreamEvent:
-        """The event, stamped with the origin of the response it came from."""
+    def _current_origin(self) -> _messages.ModelResponseOrigin:
+        """The origin of the response the stream is streaming now, built on first use for each attempt."""
         if (origin := self._origin) is None:
             run_id = self._run_ctx.run_id
             assert run_id is not None, 'An agent run always has a `run_id`.'
             origin = self._origin = _messages.ModelResponseOrigin(
                 run_id=run_id, run_step=self._run_ctx.run_step, attempt=self._attempt
             )
-        return replace(event, origin=origin)
+        return origin
+
+    def _with_origin(self, event: ModelResponseStreamEvent) -> ModelResponseStreamEvent:
+        """The event, stamped with the origin of the response it came from."""
+        return replace(event, origin=self._current_origin())
+
+    def _response_start_event(self) -> _messages.ModelResponseStartEvent:
+        return response_start_event(self._current_origin(), self._raw_stream_response.get())
+
+    def _response_end_event(
+        self, status: _messages.ModelResponseEndStatus, *, error: Exception | None = None
+    ) -> _messages.ModelResponseEndEvent:
+        return response_end_event(self._current_origin(), status, self.response, self._run_ctx, error=error)
 
     async def _read_attempt(self, opened: OpenedStream) -> None:
         """Read `opened`, the stream of the attempt made after a rejected response, as the step's response from now on."""
@@ -674,26 +689,19 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
     async def _model_events(self) -> AsyncIterator[_ModelOrRejectionEvent]:
         """The model stream's events, followed by its replacement's if the stream was abandoned, stamped with their origin.
 
-        A rejection of the streamed response is reported between the two, or after the model stream's events
-        when nothing replaces them. When the request step makes another attempt instead of a rejected response, that
-        attempt's stream is read next, the same way.
+        Each response is opened and closed by `_with_boundaries`. A rejection of the streamed response is reported
+        after its end event: before the next attempt's or the replacement's events, or last when nothing follows.
+        When the request step makes another attempt instead of a rejected response, that attempt's stream is read
+        next, the same way.
         """
-        events = aiter(self._raw_stream_response)
         while self._replacement_response is None:
-            event: ModelResponseStreamEvent | None = None
-            with anyio.CancelScope() as self._model_pull_scope:
-                async with self._model_pull_lock:
-                    try:
-                        event = await anext(events)
-                    except StopAsyncIteration:
-                        pass
-            if event is not None:
-                yield self._with_origin(event)
-                continue
+            async with aclosing(self._with_boundaries(self._live_model_events(), live=True)) as live_events:
+                async for event in live_events:
+                    yield event
             if self._replacement_response is not None:
                 break
-            self._model_stream_finished = True
-            if not (rejected := await self._rejected(self.response, cut_short=False)):
+            streamed = self.response
+            if not (rejected := await self._rejected(streamed, cut_short=False)):
                 return
             yield rejected
             # Set along with `_rejection`, which reported the rejection this follows.
@@ -701,7 +709,6 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             if (opened := await self._next_stream()) is None:
                 return
             await self._read_attempt(opened)
-            events = aiter(self._raw_stream_response)
 
         streamed = self.response
         response = await self._replacement_response()
@@ -714,8 +721,61 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             self._raw_stream_response = models.CompletedStreamedResponse(
                 response, model_request_parameters=self._model_request_parameters, replay_events=True
             )
-            async for event in self._raw_stream_response:
-                yield self._with_origin(event)
+            async with aclosing(self._with_boundaries(self._replacement_events(), live=False)) as replacement_events:
+                async for event in replacement_events:
+                    yield event
+
+    async def _live_model_events(self) -> AsyncGenerator[ModelResponseStreamEvent, None]:
+        """The model stream's events, until it ends or is abandoned for a replacement, stamped with their origin."""
+        events = aiter(self._raw_stream_response)
+        while self._replacement_response is None:
+            event: ModelResponseStreamEvent | None = None
+            with anyio.CancelScope() as self._model_pull_scope:
+                async with self._model_pull_lock:
+                    try:
+                        event = await anext(events)
+                    except StopAsyncIteration:
+                        pass
+            if self._replacement_response is not None:
+                break
+            if event is None:
+                self._model_stream_finished = True
+                return
+            yield self._with_origin(event)
+
+    async def _replacement_events(self) -> AsyncGenerator[ModelResponseStreamEvent, None]:
+        """The events of the response that replaced an abandoned model stream, stamped with their origin."""
+        async for event in self._raw_stream_response:
+            yield self._with_origin(event)
+
+    async def _with_boundaries(
+        self, events: AsyncIterator[ModelResponseStreamEvent], *, live: bool
+    ) -> AsyncGenerator[ModelResponseStreamEvent, None]:
+        """`events`, opened by a `ModelResponseStartEvent` and closed by a `ModelResponseEndEvent`.
+
+        `live` is whether `events` is the model stream itself, which is `'interrupted'` when it was abandoned.
+
+        The start comes right before the first event, so it carries the model and provider names the stream knows by
+        then. A stream with no events gets neither: it's a stand-in for a step that got no response, like a stream
+        that failed to open, or its events were streamed elsewhere, like in a durable unit whose own stream sent them.
+        """
+        started = False
+        try:
+            async for event in events:
+                if not started:
+                    started = True
+                    yield self._response_start_event()
+                yield event
+        except Exception as error:
+            if started:
+                yield self._response_end_event('failed', error=error)
+            raise
+        finally:
+            await _utils.aclose_if_supported(events)
+        if started:
+            cut_short = live and self._replacement_response is not None and not self._model_stream_finished
+            interrupted = cut_short or self._raw_stream_response.get().state == 'interrupted'
+            yield self._response_end_event('interrupted' if interrupted else 'complete')
 
     async def _pull_shared(self, events_iterator: AsyncIterator[AgentStreamEvent]) -> AsyncIterator[AgentStreamEvent]:
         # Serialize access to the shared iterator. An early break from stream_text() can leave a
@@ -770,10 +830,24 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
                     event = await anext(base_iter)
                 except StopAsyncIteration:
                     return
+                except Exception as error:
+                    # Raised around the model stream, like an exceeded usage limit, after the response started and
+                    # before its own end: close the response it cut short.
+                    if self._response_started:
+                        self._response_started = False
+                        yield self._response_end_event('failed', error=error)
+                    raise
 
+                self._track_open_response(event)
                 yield event
         finally:
             await _utils.aclose_if_supported(base_iter)
+
+    def _track_open_response(self, event: _ModelOrRejectionEvent) -> None:
+        if isinstance(event, _messages.ModelResponseStartEvent):
+            self._response_started = True
+        elif isinstance(event, _messages.ModelResponseEndEvent):
+            self._response_started = False
 
 
 @dataclass(init=False)
@@ -1545,6 +1619,11 @@ def _get_usage_checking_stream_response(
         async def _usage_checking_iterator():
             try:
                 async for item in events:
+                    if isinstance(item, _messages.ModelResponseStartEvent | _messages.ModelResponseEndEvent):
+                        # A response's boundaries aren't model output: a limit its last usage report exceeds is
+                        # enforced once the response completes, as before they were streamed.
+                        yield item
+                        continue
                     # Omitted usage is warned about once the response completes, not on every event.
                     limits._check_token_limits(get_usage())  # pyright: ignore[reportPrivateUsage]
                     # A resumed response's input tokens take a merge to read, so only pay for it when the limit is set.

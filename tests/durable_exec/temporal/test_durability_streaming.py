@@ -796,11 +796,13 @@ async def test_durability_run_stream_in_workflow(client: Client) -> None:
     assert deltas == snapshot(['Streamed response'])
     assert _run_stream_handler_events == snapshot(
         [
+            ('ModelResponseStartEvent', True),
             ('PartStartEvent', True),
             ('FinalResultEvent', True),
             ('PartDeltaEvent', True),
             ('PartDeltaEvent', True),
             ('PartEndEvent', True),
+            ('ModelResponseEndEvent', True),
         ]
     )
 
@@ -1104,14 +1106,18 @@ async def test_durability_run_stream_events_in_workflow(client: Client) -> None:
 
     assert events == snapshot(
         [
+            'ModelResponseStartEvent',
             'PartStartEvent',
             'PartEndEvent',
+            'ModelResponseEndEvent',
             'FunctionToolCallEvent',
             'FunctionToolResultEvent',
             'ToolAvailabilityDeltaEvent',
+            'ModelResponseStartEvent',
             'PartStartEvent',
             'FinalResultEvent',
             'PartEndEvent',
+            'ModelResponseEndEvent',
             'AgentRunResultEvent',
         ]
     )

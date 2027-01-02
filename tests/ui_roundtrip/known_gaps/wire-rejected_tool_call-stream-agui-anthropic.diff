@@ -1,0 +1,133 @@
+--- expected
++++ actual
+@@ -151,0 +152,33 @@
++     "id": "draft-1",
++     "type": "tool_use",
++     "name": "get_weather",
++     "input": {
++      "city": "Paris"
++     }
++    }
++   ]
++  },
++  {
++   "role": "user",
++   "content": [
++    {
++     "tool_use_id": "draft-1",
++     "type": "tool_result",
++     "content": [
++      {
++       "text": "The response was rejected, so the tool call was not executed.",
++       "type": "text"
++      }
++     ],
++     "is_error": true
++    }
++   ]
++  },
++  {
++   "role": "assistant",
++   "content": [
++    {
++     "text": "Let me check.",
++     "type": "text"
++    },
++    {
+@@ -234,0 +268,33 @@
++     "id": "draft-1",
++     "type": "tool_use",
++     "name": "get_weather",
++     "input": {
++      "city": "Paris"
++     }
++    }
++   ]
++  },
++  {
++   "role": "user",
++   "content": [
++    {
++     "tool_use_id": "draft-1",
++     "type": "tool_result",
++     "content": [
++      {
++       "text": "The response was rejected, so the tool call was not executed.",
++       "type": "text"
++      }
++     ],
++     "is_error": true
++    }
++   ]
++  },
++  {
++   "role": "assistant",
++   "content": [
++    {
++     "text": "Let me check.",
++     "type": "text"
++    },
++    {
+@@ -317,0 +384,33 @@
++     "id": "draft-1",
++     "type": "tool_use",
++     "name": "get_weather",
++     "input": {
++      "city": "Paris"
++     }
++    }
++   ]
++  },
++  {
++   "role": "user",
++   "content": [
++    {
++     "tool_use_id": "draft-1",
++     "type": "tool_result",
++     "content": [
++      {
++       "text": "The response was rejected, so the tool call was not executed.",
++       "type": "text"
++      }
++     ],
++     "is_error": true
++    }
++   ]
++  },
++  {
++   "role": "assistant",
++   "content": [
++    {
++     "text": "Let me check.",
++     "type": "text"
++    },
++    {
+@@ -369,14 +468,14 @@
+-     "id": "final-5",
+-     "type": "tool_use",
+-     "name": "get_weather",
+-     "input": {
+-      "city": "Paris"
+-     }
+-    }
+-   ]
+-  },
+-  {
+-   "role": "user",
+-   "content": [
+-    {
+-     "tool_use_id": "final-5",
++     "id": "final-7",
++     "type": "tool_use",
++     "name": "get_weather",
++     "input": {
++      "city": "Paris"
++     }
++    }
++   ]
++  },
++  {
++   "role": "user",
++   "content": [
++    {
++     "tool_use_id": "final-7",

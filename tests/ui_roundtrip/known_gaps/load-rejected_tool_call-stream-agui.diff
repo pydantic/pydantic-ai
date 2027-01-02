@@ -1,0 +1,66 @@
+--- expected
++++ actual
+@@ -27,0 +28,31 @@
++     "tool_call_id": "draft-1"
++    }
++   ]
++  ],
++  [
++   "request",
++   {},
++   [
++    {
++     "kind": "tool-return",
++     "tool_name": "get_weather",
++     "content": "The response was rejected, so the tool call was not executed.",
++     "tool_call_id": "draft-1",
++     "outcome": "failed"
++    }
++   ]
++  ],
++  [
++   "response",
++   {},
++   [
++    {
++     "kind": "text",
++     "content": "Let me check."
++    },
++    {
++     "kind": "tool-call",
++     "tool_name": "get_weather",
++     "args": {
++      "city": "Paris"
++     },
+@@ -162,0 +194,31 @@
++     "tool_call_id": "draft-7"
++    }
++   ]
++  ],
++  [
++   "request",
++   {},
++   [
++    {
++     "kind": "tool-return",
++     "tool_name": "get_weather",
++     "content": "The response was rejected, so the tool call was not executed.",
++     "tool_call_id": "draft-7",
++     "outcome": "failed"
++    }
++   ]
++  ],
++  [
++   "response",
++   {},
++   [
++    {
++     "kind": "text",
++     "content": "Let me check."
++    },
++    {
++     "kind": "tool-call",
++     "tool_name": "get_weather",
++     "args": {
++      "city": "Paris"
++     },

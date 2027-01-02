@@ -9,10 +9,10 @@ that makes more than one attempt at a request records them the same way.
 from __future__ import annotations as _annotations
 
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from time import perf_counter_ns
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from opentelemetry.trace import Span, Status, StatusCode, Tracer, set_span_in_context
 from opentelemetry.util.types import AttributeValue
@@ -28,9 +28,17 @@ from ._instrumentation import (
     span_include_content,
 )
 from .exceptions import FallbackExceptionGroup, ModelAPIError
-from .messages import ModelRequestAttempt, ModelResponse
+from .messages import (
+    ModelRequestAttempt,
+    ModelResponse,
+    ModelResponseEndEvent,
+    ModelResponseEndStatus,
+    ModelResponseOrigin,
+    ModelResponseStartEvent,
+)
 
 if TYPE_CHECKING:
+    from ._run_context import RunContext
     from .models import Model
 
 __all__ = (
@@ -41,9 +49,12 @@ __all__ = (
     'carried_partial_response',
     'carry_attempts',
     'carry_partial_response',
+    'describe_error',
     'failed_attempt',
     'mark_attempt_timing',
     'record_attempt_span',
+    'response_end_event',
+    'response_start_event',
 )
 
 ATTEMPT_ATTRIBUTE = 'pydantic_ai.model_request.attempt'
@@ -176,7 +187,7 @@ def failed_attempt(
             model_name=model.model_name,
             provider_name=model.system,
             outcome='error',
-            error=_describe_error(failure),
+            error=describe_error(failure),
             timestamp=timestamp,
             duration=duration,
             usage=partial.usage if partial is not None else None,
@@ -192,6 +203,54 @@ def failed_attempt(
         duration=duration,
         usage=failure.usage,
         kind=kind,
+    )
+
+
+def response_start_event(origin: ModelResponseOrigin, response: ModelResponse) -> ModelResponseStartEvent:
+    """The `ModelResponseStartEvent` of the response `origin` names, `response` being it as streamed so far.
+
+    The agent stream and the durable model streams both build their starts here, so the two can't drift apart.
+    """
+    return ModelResponseStartEvent(
+        origin=origin,
+        model_name=response.model_name,
+        provider_name=response.provider_name,
+        # The attempt at the request step that this response replaces, if it's not the first.
+        replaces=None if origin.attempt == 1 else replace(origin, attempt=origin.attempt - 1).response_id,
+    )
+
+
+def response_end_event(
+    origin: ModelResponseOrigin,
+    status: ModelResponseEndStatus,
+    response: ModelResponse,
+    run_context: RunContext[Any],
+    *,
+    error: Exception | None = None,
+    model_id: str | None = None,
+) -> ModelResponseEndEvent:
+    """The `ModelResponseEndEvent` with `status` of the response `origin` names, stamped with the run it belongs to.
+
+    A stream that stopped before it finished leaves its response `'incomplete'`, which is recorded as `'interrupted'`,
+    as the run records a partial response it stopped. The agent stream and the durable model streams both build their
+    ends here, so the two can't drift apart.
+
+    A `model_id` fills the response's when it has none, as the agent stream does for the response it records.
+    """
+    state = response.state
+    if status in ('failed', 'interrupted') and state == 'incomplete':
+        state = 'interrupted'
+    return ModelResponseEndEvent(
+        origin=origin,
+        status=status,
+        response=replace(
+            response,
+            state=state,
+            model_id=response.model_id or model_id,
+            run_id=run_context.run_id,
+            conversation_id=run_context.conversation_id,
+        ),
+        error=None if error is None else describe_error(error),
     )
 
 
@@ -249,7 +308,7 @@ def _to_ns(value: datetime) -> int:
     return int(value.timestamp() * 1e9)
 
 
-def _describe_error(error: Exception) -> str:
+def describe_error(error: Exception) -> str:
     """Describe an error as `'ExceptionType: message'`, the way an OTel span's ERROR status does."""
     name = type(error).__name__
     try:

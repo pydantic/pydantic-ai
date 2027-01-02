@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
+from unittest.mock import ANY
 
 import anyio
 import pytest
@@ -44,7 +45,9 @@ from pydantic_ai import (
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseEndEvent,
     ModelResponseRejectedEvent,
+    ModelResponseStartEvent,
     NativeOutput,
     PartEndEvent,
     PartStartEvent,
@@ -1552,6 +1555,7 @@ async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_mod
     assert run_result.result.response.failed_attempts == [rejected.reason]
     assert events == snapshot(
         [
+            ModelResponseStartEvent(origin=ANY, model_name='gpt-5.6-sol', provider_name='openai'),
             PartStartEvent(
                 index=0,
                 part=TextPart(
@@ -1573,6 +1577,7 @@ async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_mod
                 ),
                 canonical_system='openai',
             ),
+            ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
             ModelResponseRejectedEvent(
                 response=ModelResponse(
                     parts=[
@@ -1613,9 +1618,16 @@ async def test_a_provider_stream_the_handlers_reject_is_followed_by_the_next_mod
                 run_step=1,
                 attempt=1,
             ),
+            ModelResponseStartEvent(
+                origin=ANY,
+                model_name='success',
+                provider_name=None,
+                replaces=IsStr(),
+            ),
             PartStartEvent(index=0, part=TextPart(content='hello')),
             FinalResultEvent(tool_name=None, tool_call_id=None),
             PartEndEvent(index=0, part=TextPart(content='hello')),
+            ModelResponseEndEvent(origin=ANY, status='complete', response=ANY),
             AgentRunResultEvent(result=AgentRunResult(output='hello')),
         ]
     )

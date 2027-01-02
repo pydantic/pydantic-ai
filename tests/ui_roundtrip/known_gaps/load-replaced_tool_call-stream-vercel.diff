@@ -1,0 +1,58 @@
+--- expected
++++ actual
+@@ -10,0 +11,27 @@
++    }
++   ]
++  ],
++  [
++   "response",
++   {},
++   [
++    {
++     "kind": "tool-call",
++     "tool_name": "show_map",
++     "args": {
++      "city": "Paris"
++     },
++     "tool_call_id": "map-1"
++    }
++   ]
++  ],
++  [
++   "request",
++   {},
++   [
++    {
++     "kind": "tool-return",
++     "tool_name": "show_map",
++     "content": "The tool call was interrupted before a result was produced.",
++     "tool_call_id": "map-1",
++     "outcome": "interrupted"
+@@ -87,0 +115,27 @@
++     "kind": "tool-call",
++     "tool_name": "show_map",
++     "args": {
++      "city": "Paris"
++     },
++     "tool_call_id": "map-5"
++    }
++   ]
++  ],
++  [
++   "request",
++   {},
++   [
++    {
++     "kind": "tool-return",
++     "tool_name": "show_map",
++     "content": "The tool call was interrupted before a result was produced.",
++     "tool_call_id": "map-5",
++     "outcome": "interrupted"
++    }
++   ]
++  ],
++  [
++   "response",
++   {},
++   [
++    {

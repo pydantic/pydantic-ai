@@ -1,0 +1,139 @@
+--- expected
++++ actual
+@@ -122,0 +123,19 @@
++     "id": "draft-1",
++     "type": "function",
++     "function": {
++      "name": "get_weather",
++      "arguments": "{\"city\":\"Paris\"}"
++     }
++    }
++   ]
++  },
++  {
++   "role": "tool",
++   "tool_call_id": "draft-1",
++   "content": "{\"error\":\"The response was rejected, so the tool call was not executed.\"}"
++  },
++  {
++   "role": "assistant",
++   "content": "Let me check.",
++   "tool_calls": [
++    {
+@@ -179,0 +199,19 @@
++     "id": "draft-1",
++     "type": "function",
++     "function": {
++      "name": "get_weather",
++      "arguments": "{\"city\":\"Paris\"}"
++     }
++    }
++   ]
++  },
++  {
++   "role": "tool",
++   "tool_call_id": "draft-1",
++   "content": "{\"error\":\"The response was rejected, so the tool call was not executed.\"}"
++  },
++  {
++   "role": "assistant",
++   "content": "Let me check.",
++   "tool_calls": [
++    {
+@@ -236,0 +275,19 @@
++     "id": "draft-1",
++     "type": "function",
++     "function": {
++      "name": "get_weather",
++      "arguments": "{\"city\":\"Paris\"}"
++     }
++    }
++   ]
++  },
++  {
++   "role": "tool",
++   "tool_call_id": "draft-1",
++   "content": "{\"error\":\"The response was rejected, so the tool call was not executed.\"}"
++  },
++  {
++   "role": "assistant",
++   "content": "Let me check.",
++   "tool_calls": [
++    {
+@@ -264,38 +321,38 @@
+-     "id": "final-5",
+-     "type": "function",
+-     "function": {
+-      "name": "get_weather",
+-      "arguments": "{\"city\":\"Paris\"}"
+-     }
+-    }
+-   ]
+-  },
+-  {
+-   "role": "tool",
+-   "tool_call_id": "final-5",
+-   "content": "Sunny in Paris"
+-  }
+- ],
+- "tools": [
+-  {
+-   "type": "function",
+-   "function": {
+-    "name": "get_weather",
+-    "description": "",
+-    "parameters": {
+-     "additionalProperties": false,
+-     "properties": {
+-      "city": {
+-       "type": "string"
+-      }
+-     },
+-     "required": [
+-      "city"
+-     ],
+-     "type": "object"
+-    },
+-    "strict": true
+-   }
+-  }
+- ]
+-}
++     "id": "final-7",
++     "type": "function",
++     "function": {
++      "name": "get_weather",
++      "arguments": "{\"city\":\"Paris\"}"
++     }
++    }
++   ]
++  },
++  {
++   "role": "tool",
++   "tool_call_id": "final-7",
++   "content": "Sunny in Paris"
++  }
++ ],
++ "tools": [
++  {
++   "type": "function",
++   "function": {
++    "name": "get_weather",
++    "description": "",
++    "parameters": {
++     "additionalProperties": false,
++     "properties": {
++      "city": {
++       "type": "string"
++      }
++     },
++     "required": [
++      "city"
++     ],
++     "type": "object"
++    },
++    "strict": true
++   }
++  }
++ ]
++}
