@@ -146,6 +146,12 @@ together when it changed. Pinned in the `[playwright]` extra as
   Re-check: run `test_navigate_applies_policy_to_each_url` and
   `test_page_requests_apply_policy_to_each_url` in
   `tests/harness/playwright/test_playwright_chromium.py`.
+- `chrome-headless-shell` ignores the `net.network_prediction_options` profile
+  preference, which full Chromium applies to speculation rules. Verified
+  2026-12-27 against Chromium 159 with 1.65.2. Re-check: run
+  `test_a_browser_with_a_window_sends_no_speculative_request` in
+  `tests/harness/playwright/test_playwright_chromium.py`, then with `headless=True`
+  on a persistent context.
 - Chromium's speculative prefetch and prerender loader bypasses DevTools `Fetch`
   interception, which is why the session strips `Speculation-Rules` response
   headers and removes `<script type="speculationrules">` elements separately.
@@ -208,7 +214,7 @@ from pydantic_ai_harness._browser_egress import (
     BLANK_PAGE as _BLANK_PAGE,
     DEFAULT_ALLOWLIST_REACH as DEFAULT_ALLOWLIST_REACH,
     DEFAULT_RESOLVED_KINDS as DEFAULT_RESOLVED_KINDS,
-    DESKTOP_APP_BLOCK,
+    EGRESS_PREFERENCES as _ENFORCED_POLICY_PREFERENCES,
     EgressPolicy as EgressPolicy,
     EgressRequest as EgressRequest,
     RequestKind as RequestKind,
@@ -344,6 +350,8 @@ driver's `coreBundle.js` for `Service Worker registration blocked by Playwright`
 """
 
 # A parameter that keeps these APIs can be added if a user needs one.
+# The script's set of watched roots keeps it from walking a root again: without the set, content added around a
+# chain of nested roots re-walks the whole chain.
 _ENFORCED_POLICY_PAGE_SCRIPT = """
 delete self.RTCPeerConnection;
 delete self.webkitRTCPeerConnection;
@@ -357,6 +365,7 @@ delete self.IdentityProvider;
   const apply = Reflect.apply;
   const matches = Element.prototype.matches;
   const querySelectorAll = Element.prototype.querySelectorAll;
+  const querySelectorAllIn = DocumentFragment.prototype.querySelectorAll;
   const remove = Element.prototype.remove;
   const setAttribute = Element.prototype.setAttribute;
   const observe = MutationObserver.prototype.observe;
@@ -393,6 +402,34 @@ delete self.IdentityProvider;
     apply(setAttribute, script, ['type', 'text/plain']);
     apply(remove, script, []);
   };
+  const watched = new WeakSet();
+  const isWatched = WeakSet.prototype.has;
+  const addWatched = WeakSet.prototype.add;
+  // A root can hold content before it is observed: the parser fills a declarative shadow root itself.
+  // A worklist, not recursion: shadow roots nest deeper than the call stack goes.
+  const sweep = (node) => {
+    const pending = { __proto__: null };
+    let count = 0;
+    const watchShadowOf = (element) => {
+      const shadow = getShadowRoot ? apply(getShadowRoot, element, []) : null;
+      if (!shadow || apply(isWatched, watched, [shadow])) return;
+      // Watch the root before marking it, so a root that couldn't be watched is tried again.
+      watch(shadow);
+      apply(addWatched, watched, [shadow]);
+      pending[count++] = shadow;
+    };
+    const search = (query, root) => {
+      const found = apply(query, root, [selector]);
+      const foundLen = getNodeListLength ? apply(getNodeListLength, found, []) : found.length;
+      for (let i = 0; i < foundLen; i++) disable(found[i]);
+      const all = apply(query, root, ['*']);
+      const allLen = getNodeListLength ? apply(getNodeListLength, all, []) : all.length;
+      for (let i = 0; i < allLen; i++) watchShadowOf(all[i]);
+    };
+    search(querySelectorAll, node);
+    watchShadowOf(node);
+    while (count) search(querySelectorAllIn, pending[--count]);
+  };
   const observer = new MutationObserver((records) => {
     for (let i = 0; i < records.length; i++) {
       const target = getTarget ? apply(getTarget, records[i], []) : records[i].target;
@@ -408,12 +445,8 @@ delete self.IdentityProvider;
         if (apply(matches, node, [selector])) {
           disable(node);
         } else {
-          const found = apply(querySelectorAll, node, [selector]);
-          const foundLen = getNodeListLength ? apply(getNodeListLength, found, []) : found.length;
-          for (let k = 0; k < foundLen; k++) disable(found[k]);
+          sweep(node);
         }
-        const shadow = getShadowRoot ? apply(getShadowRoot, node, []) : null;
-        if (shadow) watch(shadow);
       }
     }
   });
@@ -422,6 +455,7 @@ delete self.IdentityProvider;
   Element.prototype.attachShadow = function (options) {
     const root = apply(attach, this, [options]);
     watch(root);
+    apply(addWatched, watched, [root]);
     return root;
   };
 })();
@@ -2014,7 +2048,7 @@ class PlaywrightBrowserSession:
         return browser
 
     async def _launch_chromium(self, pw: PlaywrightDriver) -> PlaywrightBrowserHandle:
-        """Launch Chromium, with a window on a profile holding `DESKTOP_APP_BLOCK` under an enforced policy.
+        """Launch Chromium, with a window on a profile holding `_ENFORCED_POLICY_PREFERENCES` under an enforced policy.
 
         Only `launch_persistent_context` takes a profile, and the context it opens is left unused. A headless launch runs
         `chrome-headless-shell`, which opens no desktop apps.
@@ -2037,7 +2071,7 @@ class PlaywrightBrowserSession:
             profile = directory.name
             settings = anyio.Path(profile) / 'Default'
             await settings.mkdir()
-            await (settings / 'Preferences').write_text(json.dumps(DESKTOP_APP_BLOCK), 'utf-8')
+            await (settings / 'Preferences').write_text(json.dumps(_ENFORCED_POLICY_PREFERENCES), 'utf-8')
             context = await pw.chromium.launch_persistent_context(
                 profile,
                 headless=False,

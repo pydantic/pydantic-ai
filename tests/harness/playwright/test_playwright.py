@@ -5073,6 +5073,7 @@ class TestEnforcedPolicyPageApis:
             'Reflect.apply',
             'Element.prototype.matches',
             'Element.prototype.querySelectorAll',
+            'DocumentFragment.prototype.querySelectorAll',
             'Element.prototype.remove',
             'Element.prototype.setAttribute',
             'MutationObserver.prototype.observe',
@@ -5172,10 +5173,11 @@ class TestEnforcedPolicyPageApis:
         ]
         [(profile, preferences)] = chromium.profiles
         assert preferences == {
+            'net': {'network_prediction_options': 2},
             'policy': {
                 'url_blocklist': ['*'],
                 'url_allowlist': ['http://*', 'https://*', 'about:*', 'blob:*', 'data:*'],
-            }
+            },
         }
         assert not await anyio.Path(profile).exists()
         assert chromium.browser is not None

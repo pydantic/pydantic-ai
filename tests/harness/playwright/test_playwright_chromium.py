@@ -231,6 +231,11 @@ async def test_page_scripts_open_no_refused_socket(
     assert 'GET /refused' not in server.requests
 
 
+def _declarative(rules: str, mode: str = 'open') -> str:
+    """A host element whose shadow root the HTML parser fills with `rules`."""
+    return f'<div><template shadowrootmode="{mode}"><script type="speculationrules">{rules}</script></template></div>'
+
+
 @pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
 @pytest.mark.parametrize(
     'placement',
@@ -242,6 +247,8 @@ async def test_page_scripts_open_no_refused_socket(
         'proto-matches',
         'nodelist-length',
         pytest.param('shadow', id='component'),
+        'declarative',
+        'nested-declarative',
         'header',
     ],
 )
@@ -267,6 +274,10 @@ async def test_page_content_loads_no_refused_url(
             f'{add} document.body.append(s)</script>'
         ),
         'shadow': f"<body><div id=h></div><script>{add} h.attachShadow({{mode: 'closed'}}).append(s)</script>",
+        'declarative': _declarative(rules),
+        'nested-declarative': (
+            f'<section><div><template shadowrootmode="open">{_declarative(rules)}</template></div></section>'
+        ),
         'header': 'x',
     }[placement]
     path = f'with-{action}-header' if placement == 'header' else 'page'
@@ -277,6 +288,62 @@ async def test_page_content_loads_no_refused_url(
         await asyncio.sleep(1.5)
 
     assert 'GET /refused' not in server.requests
+
+
+async def test_page_script_walks_deeply_nested_shadow_roots(server: _Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    origin, _ = _urls(server, 307)
+    rules = _rules('prefetch', f'http://127.0.0.1:{server.port}/refused')
+    # A chain of hosts, each in the open shadow root of the next, added in one step beside a rule in the light DOM.
+    # The deepest root holds an inert rules script, which only a walk that reaches it removes.
+    # `setHTMLUnsafe` parses each root: a chain built with `attachShadow` loads far more slowly.
+    # 6000 levels: a walk that recurses per root ran out of stack in 30 of 30 loads here, and in none of 10 at 5000.
+    page = (
+        "<body><script>const start = document.createElement('div'); "
+        "start.setHTMLUnsafe('<script type=speculationrules>{}<\\/script>'); "
+        'const inner = start.firstChild; let chain = inner; for (let i = 0; i < 6000; i++) { '
+        "const wrapper = document.createElement('section'); "
+        "wrapper.setHTMLUnsafe('<div><template shadowrootmode=open></template></div>'); "
+        'const host = wrapper.firstChild; host.shadowRoot.append(chain); chain = host; } '
+        "const s = document.createElement('script'); s.type = 'speculationrules'; "
+        f"s.textContent = {json.dumps(rules)}; chain.style.display = 'none'; document.body.append(chain, s); "
+        "document.title = 'built'</script>"
+    )
+    async with _browser(_POLICIES['allowlist'], monkeypatch) as toolset:
+        await toolset.navigate(f'{origin}/page?body={quote(page, safe="")}')
+        built = await toolset.execute_js('`${document.title} ${inner.isConnected}`')
+        # real-wait: Chromium gives no signal that it will not send a request
+        await asyncio.sleep(1.5)
+
+    assert 'built false' in str(built)
+    assert 'GET /refused' not in server.requests
+
+
+@pytest.mark.parametrize('action', [pytest.param('prefetch', id='fetched'), pytest.param('prerender', id='rendered')])
+@pytest.mark.parametrize('prediction_off', [pytest.param(True, id='prediction-off'), pytest.param(False, id='control')])
+async def test_a_browser_with_a_window_sends_no_speculative_request(
+    prediction_off: bool, action: str, server: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not prediction_off:
+        preferences = toolset_module._ENFORCED_POLICY_PREFERENCES  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(
+            toolset_module,
+            '_ENFORCED_POLICY_PREFERENCES',
+            {key: value for key, value in preferences.items() if key != 'net'},
+        )
+    # A display that draws no windows.
+    launch_args = toolset_module._ENFORCED_POLICY_ARGS  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(toolset_module, '_ENFORCED_POLICY_ARGS', (*launch_args, '--ozone-platform=headless'))
+    origin, _ = _urls(server, 307)
+    rules = _rules(action, f'http://127.0.0.1:{server.port}/refused')
+    # The page observer cannot see a closed root.
+    page = _declarative(rules, 'closed')
+    async with _browser(_POLICIES['allowlist'], monkeypatch, headless=False) as toolset:
+        await toolset.navigate(f'{origin}/page?body={quote(page, safe="")}')
+        # real-wait: Chromium gives no signal that it will not send a request
+        await asyncio.sleep(1.5)
+
+    assert [request for request in server.requests if request.startswith('GET /page')]
+    assert ('GET /refused' not in server.requests) is prediction_off
 
 
 @pytest.mark.parametrize('tool', ['get_text', 'snapshot', 'screenshot'])
