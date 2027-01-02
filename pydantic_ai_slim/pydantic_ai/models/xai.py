@@ -554,6 +554,8 @@ class XaiModel(Model[AsyncClient]):
         """Map ModelRequest parts to xAI messages."""
         xai_messages: list[chat_types.chat_pb2.Message] = []
         tool_results: list[ToolReturnPart] = []
+        # Where each tool result sits among the mapped messages; the first is where they all go.
+        tool_result_positions: list[int] = []
 
         for part in _sendable_request_parts(parts):
             if isinstance(part, SystemPromptPart):
@@ -562,6 +564,7 @@ class XaiModel(Model[AsyncClient]):
                 if user_msg := await self._map_user_prompt(part):
                     xai_messages.append(user_msg)
             elif isinstance(part, ToolReturnPart):
+                tool_result_positions.append(len(xai_messages))
                 tool_results.append(part)
             elif isinstance(part, (InstructionBaselinePart, InstructionDeltaPart)):
                 raise _unprojected_instruction_delta_error()
@@ -574,7 +577,13 @@ class XaiModel(Model[AsyncClient]):
                 assert_never(part)
 
         if tool_results:
-            xai_messages.extend(await self._map_tool_results(tool_results, pending_tool_call_ids))
+            # Not after the other parts: one that follows them (such as a lookalike note about the preceding tool
+            # result) would come between the tool call and its result.
+            at = tool_result_positions[0]
+            mapped = await self._map_tool_results(tool_results, pending_tool_call_ids)
+            xai_messages[at:at] = mapped[: len(tool_results)]
+            # The results' files stay last: a lookalike note about one says "following".
+            xai_messages.extend(mapped[len(tool_results) :])
 
         return xai_messages
 
