@@ -1965,6 +1965,9 @@ class GraphAgentDeps(Generic[DepsT, OutputDataT]):
 
     Captured once its `wrap_run` handler is called. Runtime-only."""
 
+    run_start_unit_depth: int | None = None
+    """The durable unit depth the run started at; see `RunContext._run_start_unit_depth`."""
+
     enclosing_runs: tuple[RunContext[Any], ...] = ()
     """The contexts of the agent runs this run was started in, outermost first; see `RunContext._enclosing_runs`."""
 
@@ -8206,6 +8209,7 @@ def build_run_context(
         _appended_messages=ctx.state.appended_messages,
         _output_submitter=_GraphOutputSubmitter(weakref.ref(ctx.state), weakref.ref(ctx.deps)),
         _enclosing_runs=ctx.deps.enclosing_runs,
+        _run_start_unit_depth=ctx.deps.run_start_unit_depth,
         workspace=ctx.deps.workspace,
         network=ctx.deps.network,
     )

@@ -538,6 +538,7 @@ async def test_run_context_serialization_is_exhaustive() -> None:
         '_dispatched_capability',  # the live capability that owned that tool
         '_answered_by',  # read only by the run's `Instrumentation` span, never inside a child task
         '_enclosing_runs',  # live contexts of the runs this one was started in; a run in a child task starts afresh
+        '_run_start_unit_depth',  # where the live run started; unset in a child task, so `run_side` refuses there
         '_tool_call',  # read only where the run dispatches the call, as `args_as_sent`
         '_run_error',  # set only on the context `on_deactivate` gets when the run ends, never inside a child task
     }

@@ -672,6 +672,11 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
         return workflow.in_workflow()
 
     @property
+    def _in_unit_with_own_usage(self) -> bool:
+        # Tool activities open no `durable_unit_scope`. A child workflow isn't an activity.
+        return activity.in_activity() or super()._in_unit_with_own_usage
+
+    @property
     def _batch_event_stream_dispatch(self) -> bool:
         return workflow.patched(_BATCHED_EVENT_DISPATCH_PATCH)
 

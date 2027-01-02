@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, TypeVar
 
@@ -73,6 +74,14 @@ def _snapshot_options(options: Options) -> Options:
         timeout_seconds=options.timeout_seconds,
         plan=options.plan,
     )
+
+
+_IN_OPERATION_TASK: ContextVar[bool] = ContextVar('pydantic_ai_harness.render.in_operation_task', default=False)
+
+
+def in_operation_task() -> bool:
+    """Whether the current code runs in the task of a durable operation, whose context is a copy of the run's."""
+    return _IN_OPERATION_TASK.get()
 
 
 @dataclass
@@ -246,6 +255,7 @@ class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic
                 # Retrying cannot repair persisted request bytes or worker-side decoding.
                 return permanent_error('invalid-request', exc)
 
+            token = _IN_OPERATION_TASK.set(True)
             try:
                 with self._runtime.activate(context):
                     value = await operation.handler(params)
@@ -265,6 +275,8 @@ class RenderOperationBackend(RegisteredOperationBackend[Options | None], Generic
                     raise
                 # Render retries the task, and reports its last failure to the caller with the encoded error.
                 raise crossing from exc
+            finally:
+                _IN_OPERATION_TASK.reset(token)
 
             try:
                 payload = operation.result_codec.dump(value)

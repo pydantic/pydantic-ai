@@ -45,7 +45,13 @@ from .._cancel import CancellationToken, RunBinding, provide_run_binding
 from .._compaction_requests import compaction_only_run
 from .._json_schema import JsonSchema
 from .._output import types_from_output_spec
-from .._run_context import ContextValues, check_realtime_durability, run_step_scope, set_current_run_context
+from .._run_context import (
+    ContextValues,
+    check_realtime_durability,
+    durable_unit_depth,
+    run_step_scope,
+    set_current_run_context,
+)
 from .._run_conversation import failed_run_conversation
 from ..capabilities import AbstractCapability, AgentCapability
 from ..capabilities._dynamic import wrap_capability_funcs
@@ -898,6 +904,82 @@ class AbstractAgent(Generic[AgentDepsT, OutputDataT], ABC):
             # An escaping error's traceback holds this frame; context exit may already have recovered a body error,
             # so the run is dropped only once the result is returned or the failure propagates.
             agent_run = node = _stream_step = None
+
+    def _has_own_model(self) -> bool:
+        """Whether a run of this agent that's given no `model=` has a model of its own."""
+        return self.model is not None
+
+    async def run_side(
+        self,
+        parent: RunContext[object],
+        user_prompt: str | Sequence[_messages.UserContent] | None = None,
+        *,
+        message_history: Sequence[_messages.ModelMessage] | None = None,
+        model: models.Model | models.KnownModelName | str | None = None,
+        model_settings: AgentModelSettings[AgentDepsT] | None = None,
+        deps: AgentDepsT = None,
+        event_stream_handler: EventStreamHandler[AgentDepsT] | None = None,
+    ) -> AgentRunResult[OutputDataT]:
+        """Run this agent on the side of another agent's run, counted in that run's usage and limits.
+
+        Call it from a tool or a capability hook of the parent run. The parent's [`usage`][pydantic_ai.usage.RunUsage]
+        and [usage limits][pydantic_ai.usage.UsageLimits] are shared, so don't add the result's usage to the parent's
+        again. Everything else is this agent's own: instructions, capabilities and hooks, output validation and retries.
+
+        The run starts its own conversation, even when `message_history` is the parent's.
+
+        The parent's messages, dependencies and `conversation_id` are not passed on, and neither are its static model
+        settings, egress route or instrumentation: configure those on this agent. Started from a capability hook, this
+        run's requests also get what the parent's capabilities add with `resolve_model_settings`, as for any
+        `Agent.run` there.
+
+        Args:
+            parent: The [`RunContext`][pydantic_ai.tools.RunContext] of the run to count this one against.
+            user_prompt: User input for the run.
+            message_history: History this run continues from.
+            model: Model for this run. Defaults to this agent's model, or the parent's if it has none.
+            model_settings: Settings for this run's model requests.
+            deps: Dependencies for this run.
+            event_stream_handler: Handler for this run's events. The parent's handler doesn't receive them.
+
+        Returns:
+            The result of the run, whose `usage` is the total shared with the parent.
+
+        Raises:
+            UserError: Before any request, when called inside a durable execution unit entered after the parent run
+                started, such as a tool's or model request's Temporal activity or Prefect task, or from a realtime run
+                when neither this call nor this agent has a model.
+        """
+        if self.name is None:
+            self._infer_name(inspect.currentframe())
+        start_depth = parent._run_start_unit_depth  # pyright: ignore[reportPrivateUsage]
+        durability = parent._run_durability  # pyright: ignore[reportPrivateUsage]
+        if (
+            durability is not None
+            and durability._in_unit_with_own_usage  # pyright: ignore[reportPrivateUsage]
+            and (start_depth is None or durable_unit_depth() > start_depth)
+        ):
+            raise exceptions.UserError(
+                "`run_side` can't be used inside a durable unit entered after the parent run started, such as a "
+                "tool's or a model request's: its usage may not reach the parent run. Call it outside the unit, or "
+                'use `Agent.run`.'
+            )
+        if model is None and not self._has_own_model():
+            if not isinstance(parent.model, models.Model):
+                raise exceptions.UserError('`run_side` from a realtime run needs a `model`.')
+            model = parent.model  # pyright: ignore[reportUnknownVariableType,reportUnknownMemberType]
+        return await self.run(
+            user_prompt,
+            message_history=message_history,
+            model=model,
+            model_settings=model_settings,
+            deps=deps,
+            usage=parent.usage,
+            usage_limits=parent.usage_limits,
+            conversation_id='new',
+            event_stream_handler=event_stream_handler,
+            infer_name=False,
+        )
 
     @overload
     def run_sync(
