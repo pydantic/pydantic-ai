@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
-from types import SimpleNamespace
+from importlib.machinery import ModuleSpec
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import pytest
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, common_tools
 from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models.test import TestModel
 
@@ -110,3 +114,26 @@ async def test_installed_ddgs_search_without_hits_returns_empty_list(monkeypatch
     assert await search(DDGS()) == [[]]
     # Some `ddgs` versions swallow a failed request, so the result alone can't show that one was attempted.
     connect.assert_not_called()
+
+
+def test_imports_with_legacy_package_without_exceptions_module(monkeypatch: pytest.MonkeyPatch):
+    """Not a VCR test: it checks what the tool module imports, and sends no request.
+
+    `duckduckgo_search` releases before 3.9.8 have no `exceptions` module, so the fallback must not need one.
+    """
+    legacy_client = Mock()
+    legacy = ModuleType('duckduckgo_search')
+    # A traceback through an import of this module reads its spec.
+    legacy.__spec__ = ModuleSpec('duckduckgo_search', None)
+    monkeypatch.setattr(legacy, 'DDGS', legacy_client, raising=False)
+    monkeypatch.setitem(sys.modules, 'ddgs.ddgs', None)
+    monkeypatch.setitem(sys.modules, 'duckduckgo_search', legacy)
+    monkeypatch.setitem(sys.modules, 'duckduckgo_search.exceptions', None)
+
+    # Run a fresh copy of the module, so the imported one that other tests use stays as it is.
+    spec = spec_from_file_location('legacy_duckduckgo', Path(common_tools.__file__).with_name('duckduckgo.py'))
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.DDGS is legacy_client
