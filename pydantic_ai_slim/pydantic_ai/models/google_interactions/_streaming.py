@@ -79,14 +79,17 @@ class GoogleInteractionsStreamedResponse(StreamedResponse):
                     await self._close_response()
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        events = self._iter_events()
         try:
-            async for event in self._iter_events():
+            async for event in events:
                 yield event
         except ContinuationInterruptedError as exc:
             # The credentials are refreshed again for each request that continues a long decode.
             if isinstance(exc.__cause__, TransportError | RefreshError):
                 raise _google_common.map_google_credential_error(self.model_name, exc.__cause__) from exc
             raise
+        finally:
+            await _utils.aclose_if_supported(events)
 
     async def _iter_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
         async for event in self._stream:
