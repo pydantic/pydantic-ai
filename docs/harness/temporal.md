@@ -1474,7 +1474,7 @@ You can customize Temporal's retry policy using [activity configuration](#activi
 
 An activity whose result can't be serialized, such as a tool that returns a database connection, is retried like any other failure. The tool, model request or [durable operation](../capabilities/custom.md#durable-capability-operations) runs again on every attempt, without end under the default retry policy. Return something serializable, and set `maximum_attempts` to limit how often any failing activity is attempted:
 
-```python {title="temporal_maximum_attempts.py"}
+```python {title="temporal_maximum_attempts.py" run_agent="agent"}
 from datetime import timedelta
 
 from temporalio.common import RetryPolicy
