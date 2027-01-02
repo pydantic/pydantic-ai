@@ -1,0 +1,125 @@
+version: 1
+interactions:
+- request:
+    method: POST
+    uri: "https://api.mistral.ai/v1/chat/completions#stream"
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "172"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: mistral-small-latest
+        messages:
+        - content: Say hello.
+          role: user
+        top_p: null
+        stream: true
+        stop: null
+        presence_penalty: null
+        frequency_penalty: null
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - text/event-stream; charset=utf-8
+      mistral-correlation-id:
+      - 01a29e2d-2458-747f-8e84-2eadf1434813
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: text
+      content: |+
+        data: {"id":"127424f2c1b54764a1b8c6cf857224f7","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+        data: {"id":"127424f2c1b54764a1b8c6cf857224f7","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}],"p":"abcdefghijklm"}
+
+        data: {"id":"127424f2c1b54764a1b8c6cf857224f7","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":"!"},"finish_reason":null}],"p":"abcdefghijklmnopqrstuvwxyz0123"}
+
+        data: {"id":"127424f2c1b54764a1b8c6cf857224f7","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":" 😊 How can I"},"finish_reason":null}],"p":"abcdefgh"}
+
+        data: {"id":"127424f2c1b54764a1b8c6cf857224f7","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":" assist you today?"},"finish_reason":null}],"p":"abcdefghijklmnopqrstu"}
+
+        data: {"id":"127424f2c1b54764a1b8c6cf857224f7","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"total_tokens":31,"completion_tokens":13,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0},"service_tier":"standard"},"p":"abcdefghijklmnopqrs"}
+
+        data: [DONE]
+
+  recorded_at: 2026-12-22T14:34:48.688082+00:00
+- request:
+    method: POST
+    uri: "https://api.mistral.ai/v1/chat/completions#stream"
+    headers:
+      accept:
+      - text/event-stream
+      accept-encoding:
+      - gzip, deflate, br, zstd
+      connection:
+      - keep-alive
+      content-length:
+      - "192"
+      content-type:
+      - application/json
+      host:
+      - api.mistral.ai
+    body:
+      type: json
+      content:
+        model: mistral-small-latest
+        messages:
+        - content: Say hello.
+          role: user
+        top_p: null
+        stream: true
+        stop: null
+        presence_penalty: null
+        frequency_penalty: null
+        watermarking: true
+  response:
+    status: 200
+    headers:
+      access-control-allow-origin:
+      - "*"
+      alt-svc:
+      - h3=":443"; ma=86400
+      content-type:
+      - text/event-stream; charset=utf-8
+      mistral-correlation-id:
+      - 01a29e2d-266c-7ac5-848f-f84be0239758
+      strict-transport-security:
+      - max-age=15552000; includeSubDomains; preload
+      transfer-encoding:
+      - chunked
+    body:
+      type: text
+      content: |+
+        data: {"id":"2799a441fe214987afbcd2d17d389e01","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+        data: {"id":"2799a441fe214987afbcd2d17d389e01","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}],"p":"abcdefghijklmno"}
+
+        data: {"id":"2799a441fe214987afbcd2d17d389e01","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":"!"},"finish_reason":null}],"p":"abcdefghijklmnopqrstuvwx"}
+
+        data: {"id":"2799a441fe214987afbcd2d17d389e01","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":" 😊 How can I"},"finish_reason":null}],"p":"abcdefghij"}
+
+        data: {"id":"2799a441fe214987afbcd2d17d389e01","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":" assist you today?"},"finish_reason":null}],"p":"abcde"}
+
+        data: {"id":"2799a441fe214987afbcd2d17d389e01","object":"chat.completion.chunk","created":1797950088,"model":"mistral-small-latest","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"total_tokens":31,"completion_tokens":13,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0},"service_tier":"standard"},"p":"abcdefghijklmnopqrs"}
+
+        data: [DONE]
+
+  recorded_at: 2026-12-22T14:34:49.194633+00:00

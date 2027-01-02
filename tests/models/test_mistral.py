@@ -4214,7 +4214,7 @@ async def test_deepseek_v4_1_flash_requested_efforts_map_to_closest_supported_le
 ) -> None:
     """DeepSeek V4.1 Flash on Mistral accepts `'none'`/`'low'`/`'high'`/`'xhigh'`, so `thinking=False` sends `'none'`.
 
-    The API also accepts `'max'`, which the pinned `mistralai` can't send, so `'max'` sends `'xhigh'`.
+    The API also accepts `'max'`, which Pydantic AI maps to `'xhigh'` for now (#19603), so `'max'` sends `'xhigh'`.
     A unit test, so every level is pinned without a recording each; `test_thinking_wire_contract.py` records the
     `True`, `False` and `'max'` cases against the API.
     """
@@ -4249,7 +4249,7 @@ async def test_glm_5_3_requested_efforts_map_to_closest_supported_level(
 ) -> None:
     """GLM-5.3 on Mistral accepts `'low'`/`'high'` and can't turn reasoning off, so `thinking=False` sends `'low'`.
 
-    The API also accepts `'max'`, which the pinned `mistralai` can't send, so `'max'` sends `'high'`.
+    The API also accepts `'max'`, which Pydantic AI maps to `'high'` for now (#19603), so `'max'` sends `'high'`.
     A unit test, so every level on every id is pinned without a recording each; `test_thinking_wire_contract.py`
     records the `False` case on each id against the API.
     """
@@ -4416,6 +4416,52 @@ async def test_prompt_cache_key_stream(allow_model_requests: None) -> None:
         text = await result.get_output()
     assert text == 'hello'
     assert mock_client.chat_completion_kwargs[-1]['prompt_cache_key'] == 'conv-123'
+
+
+@pytest.mark.vcr()
+async def test_watermarking_sent(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture
+) -> None:
+    """`mistral_watermarking` reaches the `/chat/completions` request body when set."""
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(MistralModel('mistral-small-latest', provider=provider))
+
+    result = await agent.run('Say hello.', model_settings=MistralModelSettings(mistral_watermarking=True))
+
+    assert result.output
+    assert request_capture.body('/chat/completions')['watermarking'] is True
+
+
+@pytest.mark.vcr()
+async def test_watermarking_unset_without_config(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture
+) -> None:
+    """Without `mistral_watermarking`, the request body has no `watermarking` key."""
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(MistralModel('mistral-small-latest', provider=provider))
+
+    result = await agent.run('Say hello.')
+
+    assert result.output
+    assert 'watermarking' not in request_capture.body('/chat/completions')
+
+
+@pytest.mark.vcr()
+async def test_watermarking_stream(
+    allow_model_requests: None, mistral_api_key: str, request_capture: RequestCapture
+) -> None:
+    """`mistral_watermarking` reaches streaming requests when set, and is absent when unset."""
+    provider = MistralProvider(api_key=mistral_api_key, http_client=request_capture.client)
+    agent = Agent(MistralModel('mistral-small-latest', provider=provider))
+
+    async with agent.run_stream('Say hello.') as result:
+        await result.get_output()
+    async with agent.run_stream('Say hello.', model_settings=MistralModelSettings(mistral_watermarking=True)) as result:
+        await result.get_output()
+
+    bodies = request_capture.bodies('/chat/completions')
+    assert 'watermarking' not in bodies[0]
+    assert bodies[1]['watermarking'] is True
 
 
 async def test_parallel_tool_calls_sent(allow_model_requests: None) -> None:

@@ -62,7 +62,7 @@ _LARGE_4_MODELS = frozenset({'mistral-large-4', 'mistral-large-4-0', 'mistral-la
 _LARGE_4_REASONING_EFFORTS: frozenset[MistralReasoningEffort] = frozenset({'low', 'medium', 'high'})
 
 # GLM-5.3 accepts `'low'`, `'high'` and `'max'` and rejects `'none'`, so like Large 4 it can't turn reasoning off.
-# `mistralai` before 3.5 leaves `'max'` out of the request, so the set leaves it out too and `'max'` gets `'high'`.
+# Pydantic AI doesn't send `'max'` yet, so the set leaves it out too and `'max'` gets `'high'` (#19603).
 # `zai-glm-5`, `zai-glm-latest` and `glm-5-latest` alias `zai-glm-5-3`: verified live 2026-12-01, `'low'` cuts
 # their reasoning and `'none'` is rejected. Mistral retired GLM-5.2 (`glm-5-2`, `zai-glm-5-2`) on 2026-10-31, so it is left out.
 # See https://docs.mistral.ai/capabilities/reasoning/.
@@ -71,7 +71,7 @@ _GLM_5_3_REASONING_EFFORTS: frozenset[MistralReasoningEffort] = frozenset({'low'
 
 # DeepSeek V4.1 Flash reasons only when asked to. Verified live 2026-12-01, it accepts `'none'`, `'low'`, `'high'`,
 # `'xhigh'` and `'max'` and rejects `'minimal'` and `'medium'`. As for GLM-5.3, the set leaves out `'max'`, which
-# gets `'xhigh'`.
+# gets `'xhigh'` (#19603).
 _DEEPSEEK_V4_1_FLASH_MODEL = 'deepseek-v4-1-flash-1017'
 _DEEPSEEK_V4_1_FLASH_REASONING_EFFORTS: frozenset[MistralReasoningEffort] = frozenset({'none', 'low', 'high', 'xhigh'})
 

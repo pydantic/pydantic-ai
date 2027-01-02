@@ -1135,6 +1135,7 @@ being compacted, scoped to the originating model so a summary fallback capabilit
 - **Residency, routing, and guardrails:** `anthropic_inference_geo`, `bedrock_guardrail_config`,
   `bedrock_inference_profile`, `claude_agent_config_dir`, `google_safety_settings`,
   `google_model_armor_config`, `google_interactions_safety_settings`
+- **Output marking:** `mistral_watermarking`
 - **Request headers:** `extra_headers`
 
 Explicit tools-off `tool_choice` (`'none'`, `[]`, or `ToolOrOutput(function_tools=[])`) is also
