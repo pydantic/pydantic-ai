@@ -8245,6 +8245,25 @@ async def test_video_url_unsupported_format(bedrock_provider: BedrockProvider):
         await model._map_messages(req, ModelRequestParameters(), None)  # type: ignore[reportPrivateUsage]
 
 
+@pytest.mark.parametrize('extension', ['3gp', '3gpp'])
+async def test_video_url_3gp(bedrock_provider: BedrockProvider, extension: str):
+    """A `.3gp` or `.3gpp` S3 video is sent as `three_gp`.
+
+    Not a VCR test: `_map_messages` sends no request, so there is no interaction to record. Cassette matching
+    ignores the request body by default, so the mapped payload is asserted directly.
+    """
+    model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)
+    video_url = VideoUrl(url=f's3://bucket/clip.{extension}')
+
+    _, messages = await model._map_messages(  # type: ignore[reportPrivateUsage]
+        [ModelRequest(parts=[UserPromptPart(content=[video_url])])], ModelRequestParameters(), None
+    )
+
+    assert messages[0]['content'] == [
+        {'video': {'format': 'three_gp', 'source': {'s3Location': {'uri': video_url.url}}}}
+    ]
+
+
 async def test_document_url_unsupported_format(bedrock_provider: BedrockProvider):
     """Test that DocumentUrl with unsupported document format raises an error."""
     model = BedrockConverseModel('us.amazon.nova-pro-v1:0', provider=bedrock_provider)

@@ -123,6 +123,7 @@ from .._json_schema import (
     JsonSchemaTransformer,
     JsonSchemaTransformerWithOutputOverride,
 )
+from .._media_types import guess_media_type as _guess_media_type
 from .._native_tool_history import (
     HISTORY_TOOL_STUB_DESCRIPTION,
     HistoryToolCallPart,
@@ -5242,16 +5243,15 @@ async def download_item(
     allow_local = item.force_download == 'allow-local'
     response = await _download_within_request_budget(item.url, allow_local=allow_local)
 
-    # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins.
+    # A media type the caller passed explicitly is the only way to correct a wrong server type, so it wins,
+    # with the exception below.
     media_type = item._media_type or None  # pyright: ignore[reportPrivateUsage]
-    if media_type is not None:
-        # A serialized history loads the inferred type back as an explicit one, so one that matches what
-        # the URL implies may not be the caller's and doesn't override the server.
-        try:
-            if media_type == item._infer_media_type():  # pyright: ignore[reportPrivateUsage]
-                media_type = None
-        except ValueError:
-            pass
+    # A serialized history loads the inferred type back as an explicit one, so one that matches the URL's extension
+    # may not be the caller's and doesn't override the server. The comparison is with the extension table, not the
+    # inferred type, so `video/3gpp` passed for a `.3gp` URL still wins. The cost: a `.3gp` `VideoUrl` that saved its
+    # inferred `video/3gpp` wins over the server too, while a saved `audio/3gpp` doesn't.
+    if media_type == _guess_media_type(item.url):
+        media_type = None
     if media_type is None:
         content_type = response.headers.get('content-type', '').split(';')[0].strip()
         # Generic binary types (S3 serves `binary/octet-stream`) say nothing, so infer from the URL instead.

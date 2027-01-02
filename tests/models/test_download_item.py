@@ -1,5 +1,6 @@
 import re
 from collections.abc import Sequence
+from typing import TypeVar
 from unittest.mock import patch
 
 import anyio
@@ -388,7 +389,10 @@ async def test_concurrent_downloads_in_a_model_request_share_one_total(monkeypat
     )
 
 
-def _round_trip(item: ImageUrl) -> ImageUrl:
+FileUrlT = TypeVar('FileUrlT', ImageUrl, VideoUrl)
+
+
+def _round_trip(item: FileUrlT) -> FileUrlT:
     """Pass `item` through message history serialization, which stores its inferred `media_type`."""
     messages = ModelMessagesTypeAdapter.validate_json(
         ModelMessagesTypeAdapter.dump_json([ModelRequest(parts=[UserPromptPart(content=[item])])])
@@ -398,7 +402,7 @@ def _round_trip(item: ImageUrl) -> ImageUrl:
     part = request.parts[0]
     assert isinstance(part, UserPromptPart) and not isinstance(part.content, str)
     round_tripped = part.content[0]
-    assert isinstance(round_tripped, ImageUrl)
+    assert isinstance(round_tripped, type(item))
     return round_tripped
 
 
@@ -466,15 +470,35 @@ def _round_trip(item: ImageUrl) -> ImageUrl:
             'image/jpeg',
             id='header-over-inferred',
         ),
+        pytest.param(
+            # A saved `audio/3gpp`, the extension table's type, counts as inferred and yields to the header.
+            _round_trip(VideoUrl(url='https://93.184.215.14/clip.3gp', media_type='audio/3gpp')),
+            {'content-type': 'video/3gpp'},
+            'video/3gpp',
+            id='round-tripped-3gp-audio-under-specific-header',
+        ),
+        pytest.param(
+            _round_trip(VideoUrl(url='https://93.184.215.14/clip.3gp')),
+            {'content-type': 'audio/3gpp'},
+            'video/3gpp',
+            id='round-tripped-3gp-video-over-specific-header',
+        ),
+        pytest.param(
+            VideoUrl(url='https://93.184.215.14/clip.3gp', media_type='video/3gpp'),
+            {'content-type': 'audio/3gpp'},
+            'video/3gpp',
+            id='explicit-3gp-video-over-specific-header',
+        ),
     ),
 )
 async def test_download_item_media_type_precedence(
-    url: ImageUrl,
+    url: ImageUrl | VideoUrl,
     headers: dict[str, str],
     expected_media_type: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An explicit `media_type` wins over the `content-type` header, which wins over URL inference unless it's generic.
+    An explicit type equal to the URL extension's type counts as inferred.
 
     A mock transport serves each header, since a recording can't pair every server header with every URL.
     """
