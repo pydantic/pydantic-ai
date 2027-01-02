@@ -493,6 +493,7 @@ def test_openai_gpt_5_4():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_minimal_reasoning_effort': False,
+            'openai_responses_compact_supports_conversation_fields': False,
             'openai_responses_supports_max_reasoning_effort': False,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
@@ -578,6 +579,7 @@ def test_openai_gpt_5_6():
             'openai_responses_supports_reasoning_mode': True,
             'tool_addition_mode': 'with_definitions',
             'openai_supports_phase': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'openai_responses_tool_choice_accepts_additional_tools': True,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
@@ -646,6 +648,7 @@ def test_openai_gpt_6_astra():
             'tool_addition_mode': 'with_definitions',
             'openai_supports_phase': True,
             'openai_responses_tool_choice_accepts_additional_tools': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'openai_responses_supports_max_reasoning_effort': True,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
@@ -724,12 +727,14 @@ def test_openrouter_gpt_6_sol_luna(model_name: str):
 def test_openai_gpt_6_1_sol(model_name: str):
     """GPT-6.1 Sol resolves GPT-6 Astra's capabilities, not GPT-6 Sol's: it rejects `effort='none'`.
 
-    It differs from GPT-6 Astra only in its mid-conversation system prompts: sealed `<system>` blocks, not the native role.
+    It differs from GPT-6 Astra in its mid-conversation system prompts, sealed `<system>` blocks instead of the native
+    role, and in leaving the compaction request's conversation fields for the host to decide.
     """
 
     profile = OpenAIProvider.model_profile(model_name)
     astra = _normalize(OpenAIProvider.model_profile('gpt-6-astra'))
     del astra['supports_inline_system_prompts']
+    del astra['openai_responses_compact_supports_conversation_fields']
     assert _normalize(profile) == {**astra, 'needs_sealed_system_blocks': True}
 
 
@@ -980,6 +985,7 @@ def test_openai_gpt_4o():
             'supports_image_output': True,
             'json_schema_transformer': _OpenAIJsonSchemaTransformer,
             'supports_inline_system_prompts': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'openai_responses_supports_max_reasoning_effort': False,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
@@ -1027,6 +1033,7 @@ def test_openai_o3_mini():
             'thinking_enabled_by_default': True,
             'openai_supports_minimal_reasoning_effort': False,
             'openai_responses_supports_max_reasoning_effort': False,
+            'openai_responses_compact_supports_conversation_fields': False,
             'openai_supports_reasoning': True,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'openai_reasoning_efforts': frozenset({'high', 'low', 'medium'}),
@@ -1075,6 +1082,7 @@ def test_openai_codex_gpt_5_6():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_phase': True,
             'openai_supports_minimal_reasoning_effort': False,
+            'openai_responses_compact_supports_conversation_fields': False,
             'openai_responses_tool_choice_accepts_additional_tools': True,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
@@ -1422,6 +1430,7 @@ def test_gateway_gpt_oss_inline_defs():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'default_framing_announcement': 'always',
             'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
@@ -1458,6 +1467,7 @@ def test_gateway_gpt_oss_inline_defs():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'tool_addition_mode': 'with_definitions',
             'tool_deferral_mode': 'with_tool_search',
@@ -2502,6 +2512,7 @@ def test_openrouter_openai_gpt_5_4():
             'openai_chat_thinking_field': 'reasoning',
             'openai_chat_send_back_thinking_parts': 'field',
             'openai_chat_supports_web_search': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'openai_responses_supports_reasoning_context': True,
             'openai_chat_supports_file_urls': True,
             'openai_supports_encrypted_reasoning_content': True,
@@ -2847,6 +2858,7 @@ def test_github_copilot_openai_gpt_5_4():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, ToolSearchTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
@@ -3134,6 +3146,7 @@ def test_azure_openai_gpt_5():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'supports_inline_system_prompts': True,
             'supports_compaction_on_demand': True,
             'compaction_instructions': 'system_prompt',
@@ -3162,6 +3175,7 @@ def test_azure_openai_gpt_oss():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'default_framing_announcement': 'always',
             'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
@@ -3368,6 +3382,7 @@ def test_groq_gpt_oss():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'openai_chat_supports_multiple_system_messages': False,
             'default_framing_announcement': 'always',
             'supports_json_object_output': True,
@@ -3510,6 +3525,7 @@ def test_ollama_gpt_oss():
             'supports_json_object_output': True,
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
             'ignore_streamed_leading_whitespace': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'default_framing_announcement': 'always',
             'openai_chat_supports_multiple_system_messages': False,
             'supported_native_tools': frozenset(
@@ -3578,6 +3594,7 @@ def test_vllm_gpt_oss_hf_namespace():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'default_framing_announcement': 'always',
             'supports_forced_tool_choice': False,
             'ignore_streamed_leading_whitespace': True,
@@ -3750,6 +3767,7 @@ def test_litellm_openai_gpt():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
@@ -3953,6 +3971,7 @@ def test_litellm_mistral_small_latest():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'tool_call_id_length': 9,
             'may_tokenize_special_tokens_in_content': True,
         }
@@ -4213,6 +4232,7 @@ def test_together_qwen():
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
+                    'openai_responses_compact_supports_conversation_fields': False,
                     'default_framing_announcement': 'always',
                     'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
@@ -4231,6 +4251,7 @@ def test_together_qwen():
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
+                    'openai_responses_compact_supports_conversation_fields': False,
                     'default_framing_announcement': 'always',
                     'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
@@ -4263,6 +4284,7 @@ def test_together_qwen():
                             WebSearchTool,
                         }
                     ),
+                    'openai_responses_compact_supports_conversation_fields': False,
                     'delegates_unprompted': True,
                     'reinterprets_malformed_inputs': True,
                     'omits_handoff_evidence': True,
@@ -4356,6 +4378,7 @@ def test_together_qwen():
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
+                    'openai_responses_compact_supports_conversation_fields': False,
                     'may_tokenize_special_tokens_in_content': True,
                 }
             ),
@@ -4372,6 +4395,7 @@ def test_together_qwen():
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
+                    'openai_responses_compact_supports_conversation_fields': False,
                     'may_tokenize_special_tokens_in_content': True,
                 }
             ),
@@ -4386,6 +4410,7 @@ def test_together_qwen():
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
+                    'openai_responses_compact_supports_conversation_fields': False,
                     'may_tokenize_special_tokens_in_content': True,
                 }
             ),
@@ -4431,6 +4456,7 @@ def test_openai_compatible_groq_route_keeps_json_mode_unset():
                     'supported_native_tools': frozenset(
                         {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
                     ),
+                    'openai_responses_compact_supports_conversation_fields': False,
                     'default_framing_announcement': 'always',
                     'openai_chat_supports_multiple_system_messages': False,
                     'supports_forced_tool_choice': False,
@@ -4901,6 +4927,7 @@ def test_openai_provider_muse_route():
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'supports_inline_system_prompts': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
@@ -4974,6 +5001,7 @@ def test_github_openai_bare_name():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
@@ -5105,6 +5133,7 @@ def test_vercel_openai_gpt():
             'openai_responses_supports_reasoning_context': True,
             'openai_supports_reasoning_effort_none': True,
             'openai_supports_phase': True,
+            'openai_responses_compact_supports_conversation_fields': False,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
@@ -5431,6 +5460,7 @@ def test_otari_gpt_oss_on_groq():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'default_framing_announcement': 'always',
             'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
@@ -5667,6 +5697,7 @@ def test_stav_gpt_oss():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'default_framing_announcement': 'always',
             'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,
@@ -5694,6 +5725,7 @@ def test_stav_openai():
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
             'openai_reasoning_efforts': frozenset({'high', 'low', 'medium', 'minimal'}),
+            'openai_responses_compact_supports_conversation_fields': False,
             'delegates_unprompted': True,
             'reinterprets_malformed_inputs': True,
             'omits_handoff_evidence': True,
@@ -5832,6 +5864,7 @@ def test_crusoe_harmony():
             'supported_native_tools': frozenset(
                 {CodeExecutionTool, FileSearchTool, ImageGenerationTool, MCPServerTool, WebSearchTool}
             ),
+            'openai_responses_compact_supports_conversation_fields': False,
             'default_framing_announcement': 'always',
             'openai_chat_supports_multiple_system_messages': False,
             'supports_forced_tool_choice': False,

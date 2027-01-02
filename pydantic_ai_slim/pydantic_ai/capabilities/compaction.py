@@ -66,8 +66,9 @@ class CompactionRequest:
     conversation_request: CompactionModelRequest
     """The model, settings and parameters the conversation's own request will be sent with. Core builds it.
 
-    An expert input, for a handler that compacts *with the conversation's own request*: the serving model's native
-    compaction, or a summary sent with the same settings and tools so it reads the provider's prompt cache. A
+    An expert input, for a handler that compacts *from the conversation's own request*: the serving model's native
+    compaction, which can read the provider's prompt cache (on OpenAI, by default only for `gpt-6.1-sol` and its
+    dated snapshots on `api.openai.com`), or a summary sent with the same settings and tools so it reads it. A
     handler with a summarizer model of its own ignores it and uses its own settings. Its
     [`model`][pydantic_ai.capabilities.CompactionModelRequest.model] is the model the compacted history is for.
     """
