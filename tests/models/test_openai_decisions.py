@@ -2170,6 +2170,7 @@ async def test_overfull_speculation_picks_then_fills_under_question_limit(allow_
             {
                 'model': 'gpt-6-luna',
                 'input': [
+                    {'type': 'message', 'role': 'developer', 'content': 'Choose an action for this request.'},
                     {
                         'role': 'user',
                         'content': [
@@ -2180,16 +2181,13 @@ async def test_overfull_speculation_picks_then_fills_under_question_limit(allow_
                                 'detail': 'auto',
                             },
                         ],
-                    }
+                    },
                 ],
                 'questions': [
                     {
                         'type': 'choice',
                         'name': 'route',
-                        'instructions': """\
-Background: Choose an action for this request.
-Question: Which of these does this call for?\
-""",
+                        'instructions': 'Which of these does this call for?',
                         'choices': [
                             {'value': 'Approve', 'description': 'Approve this request.'},
                             {'value': 'Notify', 'description': 'Notify the owner.'},
@@ -2200,6 +2198,7 @@ Question: Which of these does this call for?\
             {
                 'model': 'gpt-6-luna',
                 'input': [
+                    {'type': 'message', 'role': 'developer', 'content': 'Choose an action for this request.'},
                     {
                         'role': 'user',
                         'content': [
@@ -2210,14 +2209,13 @@ Question: Which of these does this call for?\
                                 'detail': 'auto',
                             },
                         ],
-                    }
+                    },
                 ],
                 'questions': [
                     {
                         'type': 'predicate',
                         'name': 'approved',
                         'instructions': """\
-Background: Choose an action for this request.
 Premise: If the user's request calls for Approve: Approve this request.
 Question: Can this be approved?\
 """,
@@ -2865,7 +2863,14 @@ async def test_tool_round_trip_goes_as_native_items(
     assert result.output is True
     assert [body['input'] for body in request_capture.bodies('/decisions')] == snapshot(
         [
-            'My latest invoice looks wrong, can you check it?',
+            [
+                {
+                    'type': 'message',
+                    'role': 'developer',
+                    'content': 'Was the customer charged twice? Look the invoice up before answering.',
+                },
+                {'role': 'user', 'content': 'My latest invoice looks wrong, can you check it?'},
+            ],
             [
                 {'role': 'user', 'content': 'My latest invoice looks wrong, can you check it?'},
                 {

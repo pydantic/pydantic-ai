@@ -334,6 +334,10 @@ ROLE_SITES: dict[Site, str] = {
     (CORE + 'models/openai_decisions.py', '_Conversation._request_part#2', ROLE_LITERAL): (
         "`developer` for harness retry feedback: the application's fixed no-output text only"
     ),
+    (CORE + 'models/openai_decisions.py', '_developer', ROLE_LITERAL): (
+        "`developer` for `DecisionRequest.instructions`: the agent's instructions, the same text the other decision "
+        'models send as the `background` of each question, sent once instead'
+    ),
     (CORE + 'models/instrumented.py', 'InstrumentationSettings._request_otel_messages', ROLE_LITERAL): (
         'builds the OTel record of a request that observers read; nothing here is sent to the model'
     ),
