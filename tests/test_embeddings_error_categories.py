@@ -50,6 +50,8 @@ with try_import() as imports_successful:
         ReadTimeoutError,
     )
     from cohere import AsyncClientV2
+    from google.auth.exceptions import RefreshError, TransportError
+    from google.oauth2.credentials import Credentials
     from openai import AsyncOpenAI
 
     from pydantic_ai.embeddings.bedrock import BedrockEmbeddingModel
@@ -59,6 +61,7 @@ with try_import() as imports_successful:
     from pydantic_ai.providers.bedrock import BedrockProvider
     from pydantic_ai.providers.cohere import CohereProvider
     from pydantic_ai.providers.google import GoogleProvider
+    from pydantic_ai.providers.google_cloud import GoogleCloudProvider
     from pydantic_ai.providers.openai import OpenAIProvider
 
 pytestmark = [
@@ -623,6 +626,60 @@ async def test_bedrock_error_category(
     assert _categories(exc) == categories
     for attr, expected in attrs.items():
         assert getattr(exc, attr) == expected, attr
+    assert exc.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    ('make_error', 'categories'),
+    [
+        pytest.param(lambda: TransportError('token endpoint unreachable'), {ModelConnectionError}, id='transport'),
+        pytest.param(
+            lambda: RefreshError('token endpoint unreachable', retryable=True),
+            {ModelConnectionError},
+            id='refresh-retryable',
+        ),
+        pytest.param(
+            lambda: RefreshError('missing token file'),
+            {ModelRequestRejectedError, ModelAuthenticationError},
+            id='refresh-permanent',
+        ),
+    ],
+)
+@pytest.mark.parametrize('mode', ['embed', 'count_tokens'])
+async def test_google_credential_refresh_error_category(
+    make_error: Callable[[], TransportError | RefreshError],
+    categories: set[type[ModelAPIError]],
+    mode: str,
+):
+    """A failed Google credential refresh raises its `ModelAPIError` category, not google-auth's own error.
+
+    Not a VCR test: the refresh fails inside `google-auth`, before any request is sent.
+    """
+    error = make_error()
+
+    class FailingCredentials(Credentials):
+        def refresh(self, request: object) -> None:
+            raise error
+
+    credentials = FailingCredentials(
+        token=None,
+        refresh_token='refresh-token',
+        token_uri='http://127.0.0.1:9/token',
+        client_id='client-id',
+        client_secret='client-secret',
+    )
+    provider = GoogleCloudProvider(credentials=credentials, project='test-project', location='us-central1')
+    model = GoogleEmbeddingModel('gemini-embedding-001', provider=provider)
+
+    with pytest.raises(ModelAPIError) as exc_info:
+        if mode == 'count_tokens':
+            await model.count_tokens('hello')
+        else:
+            await Embedder(model).embed_query('hello')
+
+    exc = exc_info.value
+    assert _categories(exc) == categories
+    assert exc.message == f'Failed to retrieve Google credentials (`{type(error).__name__}`)'
     assert exc.__cause__ is error
 
 

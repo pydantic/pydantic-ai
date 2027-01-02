@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Literal, cast
+from typing import Literal, TypeVar, TypeVarTuple, cast
 
 import pytest
 from anyio import to_thread
@@ -30,6 +30,7 @@ from pydantic_ai_pax.models import SignInCancelled, claude_code
 from pydantic_ai_pax.models.accounts import accounts, sign_out
 from pydantic_ai_pax.models.model_catalog import CLAUDE_AGENT_MODELS
 from pydantic_ai_pax.ui.menus.accounts_menu import AccountsMenu, account_key, accounts_settings_menu
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.conftest import try_import
 from tests.pax.dialog_script import Back, Confirm, Finish, Pick, ScriptedDialogs
 
@@ -72,6 +73,8 @@ def real_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, calls: list[
     monkeypatch.setattr(claude_code, 'ensure_sdk', ensure_sdk)
 
 
+ThreadResult = TypeVar('ThreadResult')
+ThreadArgs = TypeVarTuple('ThreadArgs')
 Login = Literal['code', 'browser', 'no-link']
 """How `FakeLogin` ends: once `good-code` is pasted, by itself as the browser finishes, or with no link."""
 
@@ -242,6 +245,58 @@ async def test_a_cancelled_paste_signs_nothing_in(tmp_path: Path, monkeypatch: p
     assert message == claude_code.CANCELLED
     assert isinstance(message, SignInCancelled)
     assert not (await to_thread.run_sync(claude_code.status)).logged_in
+
+
+@pytest.mark.parametrize('path', ['cancel', 'timeout'])
+async def test_login_does_not_wait_for_the_thread_waiting_on_claude(
+    path: Literal['cancel', 'timeout'], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Since `anyio` 4.17.0 a cancelled `run_sync` waits for its thread unless `abandon_on_cancel=True`.
+
+    Not a VCR test: it talks to `claude`, not a provider, and stands in for an `anyio` version newer than the lock's.
+    """
+    fake_claude(tmp_path, monkeypatch)
+    running: list[claude_code.RunningLogin] = []
+    start_login = claude_code.start_login
+    waiting = asyncio.Event()
+    abandoned_on_cancel: list[bool] = []
+
+    def start(profile: str | None) -> claude_code.RunningLogin:
+        running.append(start_login(profile))
+        return running[-1]
+
+    async def run_sync(
+        func: Callable[[*ThreadArgs], ThreadResult],
+        *args: *ThreadArgs,
+        abandon_on_cancel: bool = False,
+    ) -> ThreadResult:
+        if not any(func == login.process.wait for login in running):
+            return await to_thread.run_sync(func, *args, abandon_on_cancel=abandon_on_cancel)
+        waiting.set()
+        try:
+            return await to_thread.run_sync(func, *args, abandon_on_cancel=True)
+        except asyncio.CancelledError:
+            # Without `abandon_on_cancel`, 4.17.0 would wait here for a thread that only `login` can end afterwards.
+            # Record that instead of waiting, so a regression fails at once.
+            abandoned_on_cancel.append(abandon_on_cancel)
+            raise
+
+    async def read_line(prompt: str, *, console: Console, hidden: bool = False) -> str | None:
+        await waiting.wait()
+        if path == 'timeout':
+            await asyncio.Event().wait()
+        return None
+
+    monkeypatch.setattr(claude_code, 'start_login', start)
+    monkeypatch.setattr(claude_code, 'to_thread', SimpleNamespace(run_sync=run_sync))
+    monkeypatch.setattr(claude_code.line_input, 'read_line', read_line)
+    if path == 'timeout':
+        monkeypatch.setattr(claude_code, 'LOGIN_TIMEOUT', 0)
+        with pytest.raises(UserError, match='Claude Code login timed out'):
+            await claude_code.login(console=Console(file=io.StringIO()))
+    else:
+        assert await claude_code.login(console=Console(file=io.StringIO())) == claude_code.CANCELLED
+    assert abandoned_on_cancel == [True]
 
 
 @pytest.mark.subprocess(reason='`claude auth login` reads a pasted code from a real pipe and exits')
@@ -839,16 +894,25 @@ async def test_finished_fails_when_claude_code_is_not_logged_in(
 
 
 class PendingLogin:
+    """A `claude auth login` that exits only once stopped."""
+
     stdin = None
-    terminated = False
+    wait_ran_out = False
+
+    def __init__(self) -> None:
+        self.stopped = threading.Event()
 
     def poll(self) -> int | None:
-        return 0 if self.terminated else None
+        return 0 if self.stopped.is_set() else None
 
     def terminate(self) -> None:
-        self.terminated = True
+        self.stopped.set()
+
+    kill = terminate
 
     def wait(self, timeout: float | None = None) -> int:
+        # Bounded so that a wait nothing stops fails the test through `wait_ran_out` instead of hanging it.
+        self.wait_ran_out = not self.stopped.wait(READINESS_WAIT_TIMEOUT)
         return 0
 
 
@@ -879,7 +943,8 @@ async def test_login_timeout_stops_claude(mode: str, monkeypatch: pytest.MonkeyP
     error = 'showed no sign-in link' if mode == 'no-link' else 'Claude Code login timed out'
     with pytest.raises(UserError, match=error):
         await claude_code.login(console=Console(file=io.StringIO()), dialogs=dialogs)
-    assert process.terminated
+    assert process.stopped.is_set()
+    assert not process.wait_ran_out
     assert closed.is_set() == (mode == 'terminal')
 
 

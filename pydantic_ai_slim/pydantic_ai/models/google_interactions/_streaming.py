@@ -9,14 +9,16 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 import anyio
+from google.auth.exceptions import RefreshError, TransportError
 from google.genai import interactions as gi
+from google.genai.errors import ContinuationInterruptedError
 from pydantic import JsonValue, TypeAdapter
 
 from ... import _model_errors, _utils
 from ..._context_size import mark_context_input_tokens
 from ...exceptions import UnexpectedModelBehavior
 from ...messages import ModelResponseStreamEvent, TextPart
-from .. import StreamedResponse
+from .. import StreamedResponse, _google_common
 from ._response import JSON_OBJECT, build_response, map_step, mark_step, mcp_server_names
 
 _STEP = TypeAdapter(gi.Step)
@@ -77,6 +79,19 @@ class GoogleInteractionsStreamedResponse(StreamedResponse):
                     await self._close_response()
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        events = self._iter_events()
+        try:
+            async for event in events:
+                yield event
+        except ContinuationInterruptedError as exc:
+            # The credentials are refreshed again for each request that continues a long decode.
+            if isinstance(exc.__cause__, TransportError | RefreshError):
+                raise _google_common.map_google_credential_error(self.model_name, exc.__cause__) from exc
+            raise
+        finally:
+            await _utils.aclose_if_supported(events)
+
+    async def _iter_events(self) -> AsyncIterator[ModelResponseStreamEvent]:
         async for event in self._stream:
             # From 2.34, google-genai continues a long decode in further requests on the same stream, after a
             # `requires_continuation` completion or from a mid-stream checkpoint when the connection drops. Each
