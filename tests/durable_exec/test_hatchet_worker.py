@@ -14,7 +14,7 @@ with try_import() as imports_successful:
 
     from .hatchet_worker import reporting_undecodable_replies
 
-pytestmark = pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk not installed')
+pytestmark = pytest.mark.skipif(not imports_successful(), reason='hatchet-sdk or psycopg not installed')
 
 
 def test_an_undecodable_reply_is_logged_with_its_bytes(caplog: pytest.LogCaptureFixture) -> None:
