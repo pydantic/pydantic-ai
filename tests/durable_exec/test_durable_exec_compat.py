@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
 import pytest
-from pydantic import Discriminator, JsonValue, TypeAdapter, ValidationError
+from pydantic import BeforeValidator, Discriminator, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -1276,6 +1276,179 @@ def test_loaded_events_leave_a_part_that_cannot_be_promoted_as_it_was() -> None:
         assert loaded == event
     loaded = JSON_CODEC.load(AgentStreamEvent, JSON_CODEC.dump(AgentStreamEvent, promotable))
     assert _carried_classes(loaded) == [_StockCallPart]
+
+
+class _Incomparable(list[int]):
+    """A value that cannot be compared, as a NumPy array of more than one element cannot."""
+
+    def __eq__(self, value: object) -> bool:
+        raise RuntimeError('cannot be compared')
+
+
+class _Uncopyable(list[int]):
+    def __deepcopy__(self, memo: object) -> _Uncopyable:
+        raise TypeError('cannot be copied')
+
+
+def _sort_in_place(items: list[str]) -> list[str]:
+    items.sort()
+    return items
+
+
+class _Basket(TypedDict):
+    items: Annotated[list[str], BeforeValidator(_sort_in_place)]
+
+
+_basket_kind = ToolKind('durable_compat', 'basket', args=_Basket, content=_Basket)
+
+
+class _BasketCallPart(ToolCallPart[_Basket], kind=_basket_kind):
+    pass
+
+
+class _BasketReturnPart(ToolReturnPart[_Basket], kind=_basket_kind):
+    pass
+
+
+def _raise_key_error(value: object) -> object:
+    raise KeyError('missing')
+
+
+class _Broken(TypedDict):
+    sku: Annotated[str, BeforeValidator(_raise_key_error)]
+
+
+_broken_kind = ToolKind('durable_compat', 'broken', args=_Broken, content=_Broken)
+
+
+class _BrokenCallPart(ToolCallPart[_Broken], kind=_broken_kind):
+    pass
+
+
+class _BrokenReturnPart(ToolReturnPart[_Broken], kind=_broken_kind):
+    pass
+
+
+_event_adapter = TypeAdapter[AgentStreamEvent](AgentStreamEvent)
+
+
+def test_events_loaded_from_a_mapping_keep_the_part_instances_in_it() -> None:
+    """Only a part loaded from data is promoted, so an instance is neither replaced nor compared.
+
+    Not a VCR test: no provider is involved in validating an event from Python objects.
+    """
+    call = ToolCallPart('check_stock', {'sku': 'A-1'}, tool_call_id='c', tool_kind=_stock_kind.id)
+    returned = ToolReturnPart('check_stock', _Incomparable([1, 2]), tool_call_id='c')
+    cases: list[tuple[dict[str, object], AgentStreamEvent]] = [
+        ({'event_kind': 'part_start', 'index': 0, 'part': call}, PartStartEvent(index=0, part=call)),
+        ({'event_kind': 'part_end', 'index': 0, 'part': call}, PartEndEvent(index=0, part=call)),
+        ({'event_kind': 'function_tool_call', 'part': call}, FunctionToolCallEvent(part=call)),
+        ({'event_kind': 'function_tool_result', 'part': returned}, FunctionToolResultEvent(part=returned)),
+    ]
+    for data, built in cases:
+        loaded = _event_adapter.validate_python(data)
+        assert isinstance(loaded, PartStartEvent | PartEndEvent | ToolCallEvent | ToolResultEvent)
+        assert loaded.part is data['part']
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == JSON_CODEC.dump(AgentStreamEvent, built)
+
+    enqueued = _event_adapter.validate_python(
+        {'event_kind': 'enqueued_messages', 'enqueue_id': 'q', 'messages': [], 'parts': [returned]}
+    )
+    assert isinstance(enqueued, EnqueuedMessagesEvent)
+    assert enqueued.parts[0] is returned
+    assert JSON_CODEC.dump(AgentStreamEvent, enqueued) == JSON_CODEC.dump(
+        AgentStreamEvent, EnqueuedMessagesEvent(enqueue_id='q', messages=(), parts=(returned,))
+    )
+
+
+def test_loaded_events_do_not_compare_the_values_a_part_holds() -> None:
+    """Not a VCR test: only a value built in Python can refuse comparison."""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    metadata = _Incomparable([1])
+    for tool_kind, expected in ((None, ToolReturnPart), (_stock_kind.id, _StockReturnPart)):
+        part: dict[str, object] = {
+            'part_kind': 'tool-return',
+            'tool_name': 'check_stock',
+            'content': {'in_stock': True},
+            'tool_call_id': 'c',
+            'tool_kind': tool_kind,
+            'metadata': metadata,
+            'timestamp': timestamp,
+        }
+        loaded = _event_adapter.validate_python({'event_kind': 'function_tool_result', 'part': part})
+        assert _carried_classes(loaded) == [expected]
+        built = FunctionToolResultEvent(
+            part=ToolReturnPart(
+                'check_stock',
+                {'in_stock': True},
+                tool_call_id='c',
+                tool_kind=tool_kind,
+                metadata=metadata,
+                timestamp=timestamp,
+            )
+        )
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == JSON_CODEC.dump(AgentStreamEvent, built)
+
+
+def test_loading_an_event_does_not_let_a_validator_rewrite_the_part() -> None:
+    """Not a VCR test: the validator runs while an event is loaded, never on a provider request."""
+    data = {'items': ['b', 'a']}
+    cases: list[tuple[AgentStreamEvent, type]] = [
+        (
+            FunctionToolCallEvent(part=ToolCallPart('t', data, tool_call_id='c', tool_kind=_basket_kind.id)),
+            _BasketCallPart,
+        ),
+        (
+            FunctionToolResultEvent(part=ToolReturnPart('t', data, tool_call_id='c', tool_kind=_basket_kind.id)),
+            _BasketReturnPart,
+        ),
+    ]
+    for event, expected in cases:
+        dumped = JSON_CODEC.dump(AgentStreamEvent, event)
+        loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+        assert _carried_classes(loaded) == [expected]
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
+
+
+def test_loading_an_event_does_not_fail_when_a_validator_raises() -> None:
+    """Not a VCR test: the validator runs while an event is loaded, never on a provider request."""
+    cases: list[tuple[AgentStreamEvent, type]] = [
+        (
+            FunctionToolCallEvent(part=ToolCallPart('t', {'sku': 'a'}, tool_call_id='c', tool_kind=_broken_kind.id)),
+            ToolCallPart,
+        ),
+        (
+            FunctionToolResultEvent(
+                part=ToolReturnPart('t', {'sku': 'a'}, tool_call_id='c', tool_kind=_broken_kind.id)
+            ),
+            ToolReturnPart,
+        ),
+    ]
+    for event, expected in cases:
+        dumped = JSON_CODEC.dump(AgentStreamEvent, event)
+        loaded = JSON_CODEC.load(AgentStreamEvent, dumped)
+        assert _carried_classes(loaded) == [expected]
+        assert JSON_CODEC.dump(AgentStreamEvent, loaded) == dumped
+
+
+def test_a_loaded_part_whose_data_cannot_be_copied_stays_a_base_part() -> None:
+    """Not a VCR test: only a value built in Python can refuse to be copied."""
+    timestamp = datetime(2026, 1, 1, tzinfo=UTC)
+    content = {'in_stock': True, 'handle': _Uncopyable([1])}
+    part: dict[str, object] = {
+        'part_kind': 'tool-return',
+        'tool_name': 'check_stock',
+        'content': content,
+        'tool_call_id': 'c',
+        'tool_kind': _stock_kind.id,
+        'timestamp': timestamp,
+    }
+    loaded = _event_adapter.validate_python({'event_kind': 'function_tool_result', 'part': part})
+    assert _carried_classes(loaded) == [ToolReturnPart]
+    built = FunctionToolResultEvent(
+        part=ToolReturnPart('check_stock', content, tool_call_id='c', tool_kind=_stock_kind.id, timestamp=timestamp)
+    )
+    assert JSON_CODEC.dump(AgentStreamEvent, loaded) == JSON_CODEC.dump(AgentStreamEvent, built)
 
 
 def test_every_stream_event_and_message_part_round_trips_through_the_json_codec() -> None:
