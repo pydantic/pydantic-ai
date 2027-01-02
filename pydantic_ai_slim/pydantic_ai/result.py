@@ -639,12 +639,18 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
         return True
 
     async def _rejected(
-        self, streamed: _messages.ModelResponse, *, cut_short: bool
+        self, streamed: _messages.ModelResponse, *, cut_short: bool, replaced: bool = False
     ) -> _messages.ModelResponseRejectedEvent | None:
-        """The event reporting that `streamed` was rejected, if it was."""
+        """The event reporting that `streamed` was rejected, if it was.
+
+        `replaced` is set when another response already takes its place, which the run then settles on.
+        """
         if self._rejection is None:
             return None
-        return await self._rejection(streamed, cut_short, self._attempt, self._reattempts)
+        rejected = await self._rejection(streamed, cut_short, self._attempt, self._reattempts)
+        if rejected:
+            self._terminally_rejected = not (replaced or self._reattempts)
+        return rejected
 
     def _with_origin(self, event: ModelResponseStreamEvent) -> ModelResponseStreamEvent:
         """The event, stamped with the origin of the response it came from."""
@@ -697,7 +703,6 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
             self._model_stream_finished = True
             if not (rejected := await self._rejected(self.response, cut_short=False)):
                 return
-            self._terminally_rejected = not self._reattempts
             yield rejected
             # Set along with `_rejection`, which reported the rejection this follows.
             assert self._next_stream is not None
@@ -708,7 +713,7 @@ class AgentStream(Generic[AgentDepsT, OutputDataT]):
 
         streamed = self.response
         response = await self._replacement_response()
-        if rejected := await self._rejected(streamed, cut_short=True):
+        if rejected := await self._rejected(streamed, cut_short=True, replaced=response is not None):
             yield rejected
         if response is not None:
             # The replacement is another response at the request step, streamed as its next attempt.

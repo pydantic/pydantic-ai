@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 from uuid import UUID
@@ -427,6 +428,40 @@ async def test_settling_a_run_after_model_request_rejection_is_refused(late: boo
     with pytest.raises(UserError, match=r'rejected.*all_messages\(\)'):
         streamed.result
     assert isinstance(streamed.all_messages()[-1], ModelResponse)
+
+
+async def test_settling_a_run_rejected_while_the_model_was_streaming_is_refused() -> None:
+    """A `wrap_model_request` hook that stops the model stream to reject it leaves no settled result, even in context.
+
+    Not a VCR test: the hook has to cut the stream between two chunks, which a replayed response can't order.
+    """
+    first_chunk_sent = asyncio.Event()
+
+    async def stall_after_first_chunk(_: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        yield 'Partial'
+        first_chunk_sent.set()
+        await asyncio.Event().wait()
+
+    class RejectMidStream(AbstractCapability[None]):
+        async def wrap_model_request(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, handler: WrapModelRequestHandler
+        ) -> ModelResponse:
+            handler_task = asyncio.ensure_future(handler(request_context))
+            await first_chunk_sent.wait()
+            handler_task.cancel()
+            await asyncio.gather(handler_task, return_exceptions=True)
+            raise ModelRetry('Reject the response mid-stream.')
+
+    agent = Agent(
+        FunctionModel(stream_function=stall_after_first_chunk),
+        deps_type=type(None),
+        capabilities=[RejectMidStream()],
+    )
+    with pytest.raises(UnexpectedModelBehavior, match='hook rejected the streamed response'):
+        async with agent.run_stream('Stream this') as streamed:
+            assert await streamed.get_output() == 'Partial'
+            with pytest.raises(UserError, match='rejected'):
+                streamed.result
 
 
 async def test_settling_a_run_cancelled_while_it_finishes_is_refused() -> None:
