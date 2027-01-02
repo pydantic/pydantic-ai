@@ -11,6 +11,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness._sandbox_lifecycle import SandboxState
 from pydantic_ai_harness._workspace import authority_workspace
 from pydantic_ai_harness._workspace_provider import (
     check_env_types,
@@ -157,17 +158,35 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
             desktop=desktop,
         )
 
-    def backend(self, ref: WorkspaceRef) -> E2BSandboxBackend:
-        """Attach lazily to an existing E2B sandbox."""
+    def backend(self, ref: WorkspaceRef | None = None) -> E2BSandboxBackend:
+        """Build a lazy backend for an existing sandbox (`ref`) or a fresh one (`ref=None`)."""
         return E2BSandboxBackend(
             client=self.client,
             ref=ref,
+            template=self.template,
+            allow_internet_access=self.allow_internet_access,
             sandbox_timeout=self.sandbox_timeout,
             idle_timeout=self.idle_timeout,
             working_dir=self.working_dir,
             env=self.env,
+            network=self.network_options,
             desktop=self.desktop,
         )
+
+    async def status(self, ref: WorkspaceRef) -> SandboxState:
+        """Read the sandbox's live state without waking or attaching to it."""
+        check_provider(ref, 'e2b')
+        return await _backend.sandbox_status(ref.id, client=self.client)
+
+    async def sleep(self, ref: WorkspaceRef) -> None:
+        """Pause a sandbox by ID without waking it first."""
+        check_provider(ref, 'e2b')
+        await _backend.sleep_sandbox(ref.id, client=self.client)
+
+    async def wake(self, ref: WorkspaceRef) -> None:
+        """Resume a paused sandbox by ID without running a command."""
+        check_provider(ref, 'e2b')
+        await self.backend(ref).get_sandbox()
 
     async def destroy(self, ref: WorkspaceRef) -> None:
         """Kill a sandbox by ID, including paused sandboxes, without attaching."""
@@ -183,15 +202,4 @@ class E2BSandbox(AbstractCapability[AgentDepsT]):
         del ctx
         if ref is not None and ref.provider != 'e2b':
             return None
-        return E2BSandboxBackend(
-            client=self.client,
-            ref=ref,
-            template=self.template,
-            allow_internet_access=self.allow_internet_access,
-            sandbox_timeout=self.sandbox_timeout,
-            idle_timeout=self.idle_timeout,
-            working_dir=self.working_dir,
-            env=self.env,
-            network=self.network_options,
-            desktop=self.desktop,
-        )
+        return self.backend(ref)

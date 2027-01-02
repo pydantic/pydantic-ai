@@ -34,8 +34,10 @@ from daytona import (
 from pydantic_ai.workspaces import (
     SupportsFilesystem,
     Workspace,
+    WorkspaceAccessError,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
@@ -91,7 +93,7 @@ class TestConformance:
         # Each call opened its own client and closed it.
         assert (fake_daytona.opened_clients, fake_daytona.closed_clients) == (3, 3)
         fake_daytona.get_error = DaytonaAuthenticationError('expired token secret-value', status_code=401)
-        with pytest.raises(WorkspaceUnavailableError) as exc_info:
+        with pytest.raises(WorkspaceAccessError) as exc_info:
             await provider.destroy(WorkspaceRef(provider='daytona', id=sandbox.id))
         assert str(exc_info.value) == (
             'Credential expired. Daytona rejected the credentials. '
@@ -138,7 +140,7 @@ class TestConformance:
         await fake_daytona.sandboxes[0].delete()
         gate.set()
         with pytest.raises(
-            WorkspaceUnavailableError,
+            WorkspaceGoneError,
             match=r"^The Daytona sandbox 'sb-1' no longer exists \(it was deleted\)\. "
             r"Pass `workspace='new'` to start a fresh sandbox\.$",
         ):
@@ -555,8 +557,8 @@ class TestCommands:
 # What creating a sandbox raises for each SDK error. `None` means the SDK error propagates unchanged,
 # as a transient failure durable engines retry; a refused creation ends the run.
 _CREATE_ERRORS: list[tuple[Exception, type[Exception] | None]] = [
-    (DaytonaAuthenticationError('bad key', status_code=401), WorkspaceUnavailableError),
-    (DaytonaForbiddenError('forbidden', status_code=403), WorkspaceUnavailableError),
+    (DaytonaAuthenticationError('bad key', status_code=401), WorkspaceAccessError),
+    (DaytonaForbiddenError('forbidden', status_code=403), WorkspaceAccessError),
     (DaytonaBadRequestError('bad request', status_code=400), WorkspaceUnavailableError),
     (DaytonaConflictError('name taken', status_code=409), WorkspaceUnavailableError),
     (DaytonaNotFoundError('no such snapshot', status_code=404), WorkspaceUnavailableError),
@@ -589,7 +591,7 @@ class TestErrorsAndFilesystem:
 
     async def test_auth_error_does_not_expose_token(self, fake_daytona: FakeDaytona) -> None:
         fake_daytona.get_error = DaytonaAuthenticationError('expired token secret-value', status_code=401)
-        with pytest.raises(WorkspaceUnavailableError) as exc_info:
+        with pytest.raises(WorkspaceAccessError) as exc_info:
             await DaytonaSandboxBackend().get_sandbox()
         assert 'Credential expired' in str(exc_info.value)
         assert 'DAYTONA_API_KEY' in str(exc_info.value)
@@ -598,8 +600,8 @@ class TestErrorsAndFilesystem:
     @pytest.mark.parametrize(
         ('error', 'expected'),
         [
-            (DaytonaAuthenticationError('bad key', status_code=401), WorkspaceUnavailableError),
-            (DaytonaForbiddenError('forbidden', status_code=403), WorkspaceUnavailableError),
+            (DaytonaAuthenticationError('bad key', status_code=401), WorkspaceAccessError),
+            (DaytonaForbiddenError('forbidden', status_code=403), WorkspaceAccessError),
             (DaytonaRateLimitError('rate limited', status_code=429), DaytonaRateLimitError),
         ],
     )
@@ -609,7 +611,7 @@ class TestErrorsAndFilesystem:
         fake_daytona.get_error = error
         with pytest.raises(expected) as exc_info:
             await DaytonaSandboxBackend().get_sandbox()
-        if expected is WorkspaceUnavailableError:
+        if expected is WorkspaceAccessError:
             assert 'DAYTONA_API_KEY' in str(exc_info.value)
         else:
             assert exc_info.value is error
@@ -701,7 +703,7 @@ class TestErrorsAndFilesystem:
 
     async def test_missing_api_key_is_unavailable_with_the_auth_message(self, fake_daytona: FakeDaytona) -> None:
         fake_daytona.client_error = DaytonaAuthenticationError('Authentication credentials not found.')
-        with pytest.raises(WorkspaceUnavailableError) as exc_info:
+        with pytest.raises(WorkspaceAccessError) as exc_info:
             await DaytonaSandboxBackend().run(['true'])
         assert str(exc_info.value) == (
             'No Daytona credentials found. Set DAYTONA_API_KEY, or pass a configured `AsyncDaytona` as `client=`.'
@@ -977,13 +979,13 @@ class TestErrorsAndFilesystem:
         with pytest.raises(PermissionError, match='Permission denied'):
             await backend.stat('/private')
 
-    async def test_rejected_credentials_on_filesystem_calls_are_unavailable(self, fake_daytona: FakeDaytona) -> None:
+    async def test_rejected_credentials_on_filesystem_calls_raise_access_error(self, fake_daytona: FakeDaytona) -> None:
         backend = await started()
         sandbox = fake_daytona.sandboxes[0]
         sandbox.fs_error = DaytonaAuthenticationError('denied')
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceAccessError):
             await backend.make_dir('/pkg')
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceAccessError):
             await backend.exists('/pkg')
 
 
@@ -996,23 +998,23 @@ class TestDeletedSandbox:
     ) -> None:
         backend = await started()
         await (await backend.get_sandbox()).delete()
-        with pytest.raises(WorkspaceUnavailableError, match='no longer exists'):
+        with pytest.raises(WorkspaceGoneError, match='no longer exists'):
             await getattr(backend, operation)('/note')
 
     async def test_write_on_a_deleted_sandbox_is_unavailable(self, fake_daytona: FakeDaytona) -> None:
         backend = await started()
         await (await backend.get_sandbox()).delete()
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.write_bytes('/dir/note', b'x')
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.write_bytes('/note', b'x')
 
     async def test_commands_on_a_deleted_sandbox_are_unavailable(self, fake_daytona: FakeDaytona) -> None:
         backend = await started()
         await (await backend.get_sandbox()).delete()
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.run(['true'])
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.working_dir()
 
     async def test_a_purged_sandbox_is_unavailable(self, fake_daytona: FakeDaytona) -> None:
@@ -1020,7 +1022,7 @@ class TestDeletedSandbox:
         sandbox = fake_daytona.sandboxes[0]
         await sandbox.delete()
         fake_daytona.purge(sandbox)
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.read_bytes('/note')
 
     async def test_a_non_404_answer_from_a_deleted_sandbox_is_unavailable(self, fake_daytona: FakeDaytona) -> None:
@@ -1030,15 +1032,17 @@ class TestDeletedSandbox:
         sandbox = fake_daytona.sandboxes[0]
         await sandbox.delete()
         sandbox.gone_error = DaytonaError('bad gateway', status_code=502)
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.working_dir()
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.read_bytes('/note')
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.exists('/note')
 
-    async def test_unknown_ref_does_not_claim_confirmed_deletion(self, fake_daytona: FakeDaytona) -> None:
-        with pytest.raises(WorkspaceUnavailableError, match='never existed'):
+    async def test_unknown_ref_raises_gone_without_claiming_deletion(self, fake_daytona: FakeDaytona) -> None:
+        # A ref Daytona confirms does not exist is a `WorkspaceGoneError` (`missing` case),
+        # while its message avoids claiming the sandbox was deleted.
+        with pytest.raises(WorkspaceGoneError, match='never existed'):
             await DaytonaSandboxBackend(ref=WorkspaceRef(provider='daytona', id='missing')).get_sandbox()
 
     def test_blank_ref_is_rejected(self) -> None:
@@ -1052,7 +1056,7 @@ class TestDeletedSandbox:
         if purged:
             fake_daytona.purge(sandbox)
         backend = DaytonaSandboxBackend(ref=WorkspaceRef(provider='daytona', id='sb-deleted'))
-        with pytest.raises(WorkspaceUnavailableError):
+        with pytest.raises(WorkspaceGoneError):
             await backend.working_dir()
         assert sandbox.start_calls == []
 

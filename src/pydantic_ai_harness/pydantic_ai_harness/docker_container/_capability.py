@@ -6,9 +6,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import Authority
 from pydantic_ai.tools import AgentDepsT, RunContext
 from pydantic_ai.workspaces import WorkspaceBackend, WorkspaceRef
+from pydantic_ai_harness._sandbox_lifecycle import SandboxState
 from pydantic_ai_harness._workspace import authority_workspace
 from pydantic_ai_harness._workspace_provider import (
     check_provider,
@@ -20,8 +22,11 @@ from pydantic_ai_harness.computer_use._display import checked_desktop_size
 from pydantic_ai_harness.docker_container._backend import (
     PROVIDER,
     DockerContainerBackend,
+    container_status,
     remove_container,
     resolve_executable,
+    start_container,
+    stop_container,
 )
 
 
@@ -96,11 +101,45 @@ class DockerContainer(AbstractCapability[AgentDepsT]):
         checked_desktop_size(self.desktop)
         self._executable_path = resolve_executable(self.executable)
 
-    def backend(self, ref: WorkspaceRef) -> DockerContainerBackend:
-        """Attach lazily to an existing container by ref, starting it on first use if it is stopped."""
+    def backend(self, ref: WorkspaceRef | None = None) -> DockerContainerBackend:
+        """Build a lazy backend for an existing container (`ref`) or a fresh one (`ref=None`).
+
+        Raises `UserError` when `ref` is `None` and neither `image` nor `desktop` is configured.
+        """
+        if ref is not None:
+            return DockerContainerBackend(
+                ref=ref,
+                working_dir=self.working_dir,
+                env=self.env,
+                executable=self._executable_path,
+                desktop=self.desktop,
+            )
+        if self.image is None and not self.desktop:
+            raise UserError('`DockerContainer` needs `image` or `desktop=True` to create a new container.')
         return DockerContainerBackend(
-            ref=ref, working_dir=self.working_dir, env=self.env, executable=self._executable_path, desktop=self.desktop
+            image=self.image,
+            working_dir=self.working_dir,
+            env=self.env,
+            allow_internet_access=self.allow_internet_access,
+            docker_args=self.docker_args,
+            executable=self._executable_path,
+            desktop=self.desktop,
         )
+
+    async def status(self, ref: WorkspaceRef) -> SandboxState:
+        """Read the live state of a container this capability created without starting it."""
+        check_provider(ref, PROVIDER)
+        return await container_status(ref.id, executable=self._executable_path)
+
+    async def sleep(self, ref: WorkspaceRef) -> None:
+        """Stop a container this capability created, preserving its filesystem."""
+        check_provider(ref, PROVIDER)
+        await stop_container(ref.id, executable=self._executable_path)
+
+    async def wake(self, ref: WorkspaceRef) -> None:
+        """Start a stopped container this capability created."""
+        check_provider(ref, PROVIDER)
+        await start_container(ref.id, executable=self._executable_path)
 
     async def destroy(self, ref: WorkspaceRef) -> None:
         """Remove a container and its anonymous volumes, whether it is running or not."""
@@ -118,12 +157,4 @@ class DockerContainer(AbstractCapability[AgentDepsT]):
             return self.backend(ref) if ref.provider == PROVIDER else None
         if self.image is None and not self.desktop:
             return None
-        return DockerContainerBackend(
-            image=self.image,
-            working_dir=self.working_dir,
-            env=self.env,
-            allow_internet_access=self.allow_internet_access,
-            docker_args=self.docker_args,
-            executable=self._executable_path,
-            desktop=self.desktop,
-        )
+        return self.backend(None)

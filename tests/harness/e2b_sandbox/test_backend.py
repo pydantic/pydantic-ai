@@ -33,7 +33,9 @@ from e2b.exceptions import (
 from pydantic_ai.workspaces import (
     CommandResult,
     Workspace,
+    WorkspaceAccessError,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
@@ -150,32 +152,39 @@ class TestCreate:
         assert fake_e2b.create_calls[-1].envs is None
 
     @pytest.mark.parametrize(
-        ('error', 'message'),
+        ('error', 'expected', 'message'),
         [
             (
                 SandboxException('404: template xyz not found', status_code=404),
+                WorkspaceUnavailableError,
                 'Could not start E2B sandbox: 404: template xyz not found',
             ),
             (
                 SandboxException('400: Timeout cannot be greater than 1 hours', status_code=400),
+                WorkspaceUnavailableError,
                 'Hobby plans allow at most 3600 seconds; pass `E2BSandbox(sandbox_timeout=3600)`.',
             ),
             (
                 SandboxException('403: forbidden', status_code=403),
-                'Could not start E2B sandbox: 403: forbidden',
+                WorkspaceAccessError,
+                'Credentials rejected. E2B rejected the credentials.',
             ),
             (
                 SandboxException('401: unauthorized', status_code=401),
-                'Could not start E2B sandbox: 401: unauthorized',
+                WorkspaceAccessError,
+                'Credentials rejected. E2B rejected the credentials.',
             ),
         ],
         ids=['unknown-template', 'lifetime-over-plan', 'forbidden', 'unauthorized'],
     )
-    async def test_a_refused_create_is_unavailable(self, fake_e2b: FakeE2B, error: Exception, message: str) -> None:
+    async def test_a_refused_create_is_unavailable(
+        self, fake_e2b: FakeE2B, error: Exception, expected: type[WorkspaceUnavailableError], message: str
+    ) -> None:
         # A refused request fails the same way on every retry, so it ends the run.
         fake_e2b.create_error = error
-        with pytest.raises(WorkspaceUnavailableError, match=re.escape(message)) as exc:
+        with pytest.raises(expected, match=re.escape(message)) as exc:
             await started()
+        assert type(exc.value) is expected
         assert exc.value.__cause__ is error
 
     @pytest.mark.parametrize(
@@ -1081,8 +1090,9 @@ class TestFilesystem:
 
 # What E2B raises, whether the sandbox still runs when asked, and what the protocol caller sees.
 _OPERATION_ERRORS = [
-    pytest.param(AuthenticationException('bad key'), True, WorkspaceUnavailableError, id='rejected-credentials'),
-    pytest.param(SandboxNotFoundException('gone'), True, WorkspaceUnavailableError, id='sandbox-not-found'),
+    pytest.param(AuthenticationException('bad key'), True, WorkspaceAccessError, id='rejected-credentials'),
+    pytest.param(SandboxException('403: forbidden', status_code=403), True, WorkspaceAccessError, id='forbidden'),
+    pytest.param(SandboxNotFoundException('gone'), True, WorkspaceGoneError, id='sandbox-not-found'),
     # E2B raises `TimeoutException` for a request the sandbox never answered, slow or dead alike;
     # the health probe tells them apart.
     pytest.param(TimeoutException('unanswered'), False, WorkspaceUnavailableError, id='timeout-sandbox-gone'),
@@ -1118,7 +1128,7 @@ async def test_operation_errors_map_to_protocol_failures(
 @pytest.mark.parametrize(
     ('error', 'expected'),
     [
-        pytest.param(AuthenticationException('bad key'), WorkspaceUnavailableError, id='rejected-credentials'),
+        pytest.param(AuthenticationException('bad key'), WorkspaceAccessError, id='rejected-credentials'),
         pytest.param(SandboxException('no capacity'), WorkspaceError, id='operation-failed'),
         # Nothing is acquired yet to probe, so an unanswered request is transient.
         pytest.param(TimeoutException('unanswered'), TimeoutException, id='timeout'),

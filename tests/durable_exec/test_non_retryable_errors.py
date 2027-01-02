@@ -24,6 +24,8 @@ from pydantic_ai.exceptions import (
     UserError,
 )
 from pydantic_ai.workspaces import (
+    WorkspaceAccessError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceReadOnlyError,
     WorkspaceTimeoutError,
@@ -44,6 +46,8 @@ LISTED_ERRORS: list[Callable[[], Exception]] = [
 """One error of each class in `NON_RETRYABLE_ERRORS`."""
 ERRORS: list[Callable[[], Exception]] = [
     *LISTED_ERRORS,
+    lambda: WorkspaceGoneError('confirmed gone'),
+    lambda: WorkspaceAccessError('refused credentials'),
     # Every model in the chain failed with an error a retry can't fix, so a retry runs the chain to the same end.
     lambda: FallbackExceptionGroup('all models failed', [UserError('misconfigured'), UsageLimitExceeded('over')]),
 ]

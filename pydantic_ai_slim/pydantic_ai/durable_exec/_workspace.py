@@ -38,9 +38,11 @@ from pydantic_ai.workspaces import (
     CommandResult,
     FileEntry,
     Workspace,
+    WorkspaceAccessError,
     WorkspaceBackend,
     WorkspaceCommand,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceReadOnlyError,
     WorkspaceRef,
@@ -202,6 +204,8 @@ class WorkspaceCallCacheIdentity(CacheIdentity[WorkspaceCallParams]):
 
 _EXPECTED_ERRORS: tuple[type[Exception], ...] = (
     WorkspaceTimeoutError,
+    WorkspaceGoneError,
+    WorkspaceAccessError,
     WorkspaceUnavailableError,
     WorkspaceReadOnlyError,
     WorkspaceOutputLimitError,

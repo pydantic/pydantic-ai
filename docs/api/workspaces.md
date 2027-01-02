@@ -28,6 +28,8 @@
             - FileEntry
             - WorkspaceError
             - WorkspaceUnavailableError
+            - WorkspaceGoneError
+            - WorkspaceAccessError
             - WorkspaceTimeoutError
             - WorkspaceOutputLimitError
             - WorkspaceReadOnlyError

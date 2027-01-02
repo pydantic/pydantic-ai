@@ -35,6 +35,7 @@ run)
         --workdir) workdir=$2; shift ;;
         --label) label=$2; shift ;;
         --entrypoint | --network | --memory | --pids-limit | --tmpfs) shift ;;
+        --rm) auto_remove=1 ;;
         --fake-hang) [ -e "$bin/hung" ] || { touch "$bin/hung"; sleep 30; } ;;
         --fake-hang-late) hang_late=1 ;;
         esac
@@ -53,6 +54,7 @@ run)
     fi
     mkdir -p "$workdir" && printf '%s' "$workdir" > "$state/$name" || exit 1
     [ "$label" != ai.pydantic.workspace=true ] || touch "$state/$name.labeled"
+    [ -z "$auto_remove" ] || touch "$state/$name.autoremove"
     if [ "$2" = unstartable-image ]; then
         echo 'docker: Error response from daemon: port is already allocated.' >&2
         exit 125
@@ -67,12 +69,38 @@ inspect)
     [ -f "$state/$name" ] || { echo "Error: No such container: $name" >&2; exit 1; }
     [ "$name" != uninspectable ] || { echo 'permission denied while trying to connect to the daemon' >&2; exit 1; }
     if [ -f "$state/$name.labeled" ]; then label=true; else label='<no value>'; fi
-    if [ -f "$state/$name.running" ]; then running=true; else running=false; fi
-    echo "$label $running"
+    if [ -f "$state/$name.status" ]; then
+        status=$(cat "$state/$name.status")
+    elif [ -f "$state/$name.running" ]; then
+        status=running
+    else
+        status=exited
+    fi
+    if [ -f "$state/$name.autoremove" ]; then autoremove=true; else autoremove=false; fi
+    echo "$label $status $autoremove"
+    ;;
+stop)
+    [ -f "$state/$2" ] || { echo "Error response from daemon: No such container: $2" >&2; exit 1; }
+    [ "$2" != vanish-stop ] || { echo "Error response from daemon: No such container: $2" >&2; exit 1; }
+    [ "$2" != unstop ] || { echo 'Error response from daemon: could not stop container' >&2; exit 1; }
+    rm -f "$state/$2.running" "$state/$2.status"
+    echo "$2"
     ;;
 start)
     [ -f "$state/$2" ] || { echo "Error response from daemon: No such container: $2" >&2; exit 1; }
+    [ "$2" != vanish-start ] || { echo "Error response from daemon: No such container: $2" >&2; exit 1; }
+    if [ -f "$state/$2.status" ] && [ "$(cat "$state/$2.status")" = paused ]; then
+        echo 'Error response from daemon: cannot start a paused container, try unpause instead' >&2
+        exit 1
+    fi
     [ "$2" != broken ] || { echo 'Error response from daemon: port is already allocated' >&2; exit 1; }
+    rm -f "$state/$2.status"
+    touch "$state/$2.running"
+    echo "$2"
+    ;;
+unpause)
+    [ -f "$state/$2" ] || { echo "Error response from daemon: No such container: $2" >&2; exit 1; }
+    rm -f "$state/$2.status"
     touch "$state/$2.running"
     echo "$2"
     ;;
@@ -407,6 +435,9 @@ class FakeDocker:
 
     def hang_stops(self, name: str) -> None:
         (self.bin_dir / 'containers' / f'{name}.hang-stop').touch()
+
+    def set_status(self, name: str, status: str) -> None:
+        (self.bin_dir / 'containers' / f'{name}.status').write_text(f'{status}\n')
 
 
 def install_fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:

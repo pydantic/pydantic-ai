@@ -37,6 +37,11 @@ production cluster. Re-check these before changing acquisition, command, file, o
   a machine with `secrets` gets both from the spec, its size as `'{vcpu}x{4 * vcpu}'` (vCPUs x GiB of memory).
   A spec combines with `from_snapshot`. In the machine, a secret's variable holds a `bxds_` stand-in, never
   the value. A secret can be deleted while a machine still names it; the machine keeps running.
+- Lifecycle APIs verified 2026-12-28 against the `boxd==0.3.4` SDK (`boxd.models.MachineStatus` and
+  `boxd.resources.machines.AsyncMachines`; RPC mappings checked in the SDK source, not re-run live):
+  `MachineStatus` is `pending | starting | running | suspended | hibernated | stopped | failed | destroyed | migrating`,
+  and `AsyncMachines` exposes `hibernate()` (`HibernateVm`, suspend to disk), `pause()` (`SuspendVm`, suspend to RAM),
+  `resume()` (`ResumeVm`, from `suspended`), `wake()` (`WakeVm`, from `hibernated`), and `start()` (`StartVm`, from `stopped`).
 """
 
 from __future__ import annotations
@@ -61,14 +66,17 @@ from pydantic_ai.workspaces import (
     SupportsCommands,
     SupportsFilesystem,
     SupportsRealpath,
+    WorkspaceAccessError,
     WorkspaceBackend,
     WorkspaceError,
+    WorkspaceGoneError,
     WorkspaceOutputLimitError,
     WorkspaceRef,
     WorkspaceTimeoutError,
     WorkspaceUnavailableError,
 )
 from pydantic_ai.workspaces.workspace import _ShellFilesystem  # pyright: ignore[reportPrivateUsage]
+from pydantic_ai_harness._sandbox_lifecycle import SandboxState
 from pydantic_ai_harness._workspace_provider import (
     absolute_path,
     check_env,
@@ -183,11 +191,11 @@ def _refusal(machine: Machine) -> str | None:
 
 
 def _check_attachable(machine_id: str, machine: Machine) -> None:
-    """Raise `WorkspaceUnavailableError` if `BoxdSandbox` refuses `machine`, or boxd deleted it or it failed."""
+    """Raise `WorkspaceUnavailableError` if `BoxdSandbox` refuses `machine`, or `WorkspaceGoneError` if gone/failed."""
     if (refusal := _refusal(machine)) is not None:
         raise WorkspaceUnavailableError(refusal)
     if machine.status in ('destroyed', 'failed'):
-        raise WorkspaceUnavailableError(_gone_message(machine_id))
+        raise WorkspaceGoneError(_gone_message(machine_id))
 
 
 def _credentials_rejected(error: Exception) -> bool:
@@ -195,11 +203,52 @@ def _credentials_rejected(error: Exception) -> bool:
     return isinstance(error, boxd.AuthenticationError | boxd.PermissionDeniedError)
 
 
+# Verified 2026-12-28 against `boxd==0.3.4` (`boxd.models.MachineStatus`). `'migrating'` and any
+# future server status intentionally fall back to `'unknown'`.
+_BOXD_STATES: Mapping[str, SandboxState] = {
+    'pending': 'starting',
+    'starting': 'starting',
+    'running': 'running',
+    'suspended': 'stopped',
+    'hibernated': 'stopped',
+    'stopped': 'stopped',
+    'destroyed': 'ended',
+    'failed': 'ended',
+}
+
+
+def _check_isolated_for_lifecycle(machine_id: str, machine: Machine, verb: str) -> None:
+    if not machine.networking.isolated:
+        # A ref from tampered message history must not touch one of the org's other machines.
+        raise ValueError(
+            f'The boxd machine {machine_id!r} ({machine.name}) is not isolated, so BoxdSandbox does not '
+            f'{verb} it. {verb.capitalize()} it with the boxd CLI or SDK if you mean to.'
+        )
+
+
+@asynccontextmanager
+async def _lifecycle_client(client: AsyncBoxd | None, machine_id: str) -> AsyncGenerator[AsyncBoxd]:
+    """Validate `machine_id`, borrow `client` (or open/close a temporary one), and map auth errors."""
+    require_asyncio(_ASYNCIO_ONLY)
+    if not machine_id.strip():
+        raise ValueError('boxd workspace ref id cannot be empty')
+    active = _new_client() if client is None else client
+    try:
+        yield active
+    except boxd.BoxdError as error:
+        if _credentials_rejected(error):
+            raise WorkspaceAccessError(_AUTH_MESSAGE) from error
+        raise
+    finally:
+        if client is None:
+            await _close_quietly(active)
+
+
 async def destroy_machine(client: AsyncBoxd | None, machine_id: str) -> None:
     """Delete an isolated machine by id, whatever state it is in.
 
     A machine that no longer exists returns quietly; rejected credentials raise
-    `WorkspaceUnavailableError`, like any other operation. Without `client`, one is opened from the
+    `WorkspaceAccessError`, like any other operation. Without `client`, one is opened from the
     environment and closed afterwards.
 
     Raises:
@@ -207,32 +256,71 @@ async def destroy_machine(client: AsyncBoxd | None, machine_id: str) -> None:
         ValueError: The machine is not isolated, so it is not one `BoxdSandbox` created.
         TimeoutError: boxd did not answer in time.
     """
-    require_asyncio(_ASYNCIO_ONLY)
-    if not machine_id.strip():
-        raise ValueError('boxd workspace ref id cannot be empty')
-    owned: AsyncBoxd | None = None
-    if client is None:
-        client = owned = _new_client()
-    try:
+    async with _lifecycle_client(client, machine_id) as active:
         with anyio.fail_after(_LIFECYCLE_TIMEOUT):
             try:
-                machine = await client.machines.get(machine_id)
-                if not machine.networking.isolated:
-                    # A ref from tampered message history must not delete one of the org's other machines.
-                    raise ValueError(
-                        f'The boxd machine {machine_id!r} ({machine.name}) is not isolated, so BoxdSandbox does not '
-                        'delete it. Delete it with the boxd CLI or SDK if you mean to.'
-                    )
-                await client.machines.delete(machine.id)
+                machine = await active.machines.get(machine_id)
+                _check_isolated_for_lifecycle(machine_id, machine, 'delete')
+                await active.machines.delete(machine.id)
             except boxd.NotFoundError:
                 return
-            except boxd.BoxdError as error:
-                if _credentials_rejected(error):
-                    raise WorkspaceUnavailableError(_AUTH_MESSAGE) from error
-                raise
-    finally:
-        if owned is not None:
-            await _close_quietly(owned)
+
+
+async def machine_status(client: AsyncBoxd | None, machine_id: str) -> SandboxState:
+    """Read an isolated boxd machine's live state without waking or executing on it."""
+    async with _lifecycle_client(client, machine_id) as active:
+        with anyio.fail_after(_REQUEST_TIMEOUT):
+            try:
+                machine = await active.machines.get(machine_id)
+            except boxd.NotFoundError:
+                return 'missing'
+        _check_isolated_for_lifecycle(machine_id, machine, 'inspect')
+        return _BOXD_STATES.get(machine.status, 'unknown')
+
+
+async def sleep_machine(client: AsyncBoxd | None, machine_id: str) -> None:
+    """Hibernate an isolated boxd machine to disk without waking it first."""
+    async with _lifecycle_client(client, machine_id) as active:
+        with anyio.fail_after(_LIFECYCLE_TIMEOUT):
+            async with _mapped_errors(f'Could not hibernate boxd machine {machine_id!r}'):
+                try:
+                    machine = await active.machines.get(machine_id)
+                    _check_isolated_for_lifecycle(machine_id, machine, 'hibernate')
+                    state = _BOXD_STATES.get(machine.status, 'unknown')
+                    if state == 'ended':
+                        raise WorkspaceGoneError(_gone_message(machine_id))
+                    if state == 'stopped':
+                        return
+                    await active.machines.hibernate(machine.id)
+                except boxd.NotFoundError as error:
+                    raise WorkspaceGoneError(_gone_message(machine_id)) from error
+
+
+async def wake_machine(client: AsyncBoxd | None, machine_id: str) -> None:
+    """Wake, resume, or start an isolated boxd machine without running a command."""
+    async with _lifecycle_client(client, machine_id) as active:
+        with anyio.fail_after(_LIFECYCLE_TIMEOUT):
+            async with _mapped_errors(f'Could not wake boxd machine {machine_id!r}'):
+                try:
+                    machine = await active.machines.get(machine_id)
+                    _check_isolated_for_lifecycle(machine_id, machine, 'wake')
+                    _check_attachable(machine_id, machine)
+                    if machine.status in ('running', 'pending', 'starting'):
+                        return
+                    # Verified 2026-12-28 against `boxd==0.3.4` (`AsyncMachines`): `stopped` -> `start`
+                    # (`StartVm`), `suspended` -> `resume` (`ResumeVm`), `hibernated` -> `wake` (`WakeVm`).
+                    if machine.status == 'stopped':
+                        await active.machines.start(machine.id)
+                    elif machine.status == 'suspended':
+                        await active.machines.resume(machine.id)
+                    elif machine.status == 'hibernated':
+                        await active.machines.wake(machine.id)
+                    else:
+                        raise WorkspaceError(
+                            f'The boxd machine {machine_id!r} cannot be woken while its state is {machine.status!r}.'
+                        )
+                except boxd.NotFoundError as error:
+                    raise WorkspaceGoneError(_gone_message(machine_id)) from error
 
 
 def _translate(error: Exception, context: str) -> Exception:
@@ -243,7 +331,7 @@ def _translate(error: Exception, context: str) -> Exception:
     transient.
     """
     if _credentials_rejected(error):
-        return WorkspaceUnavailableError(_AUTH_MESSAGE)
+        return WorkspaceAccessError(_AUTH_MESSAGE)
     if isinstance(error, boxd.ConflictError) or (
         isinstance(error, boxd.APIStatusError) and error.code == 'invalid_argument'
     ):
@@ -299,11 +387,11 @@ async def _probe(client: AsyncBoxd, machine_id: str) -> WorkspaceUnavailableErro
         with anyio.fail_after(_REQUEST_TIMEOUT):
             machine = await client.machines.get(machine_id)
     except boxd.NotFoundError:
-        return WorkspaceUnavailableError(_gone_message(machine_id))
+        return WorkspaceGoneError(_gone_message(machine_id))
     except Exception:
         return None
     if machine.status in ('destroyed', 'failed'):
-        return WorkspaceUnavailableError(_gone_message(machine_id))
+        return WorkspaceGoneError(_gone_message(machine_id))
     if machine.status == 'stopped':
         return WorkspaceUnavailableError(
             f'The boxd machine {machine_id!r} was stopped; a later run that attaches to it starts it again. '
@@ -332,14 +420,21 @@ async def _find_named(client: AsyncBoxd, name: str, org: str | None) -> Machine 
 async def _look_up_machine(client: AsyncBoxd, machine_id: str, *, listed_by: float | None) -> Machine | None:
     """The machine's record; `None` if boxd does not list it yet and the clock has not reached `listed_by`.
 
-    Otherwise a machine boxd does not find raises `WorkspaceUnavailableError`.
+    When `listed_by` is set (the post-create wait) and runs out, raises `WorkspaceUnavailableError`
+    rather than `WorkspaceGoneError` because boxd may still be starting and listing the machine.
+    On attach (`listed_by is None`), a `NotFoundError` raises `WorkspaceGoneError`.
     """
     try:
         return await client.machines.get(machine_id)
     except boxd.NotFoundError as error:
-        if listed_by is not None and anyio.current_time() < listed_by:
-            return None
-        raise WorkspaceUnavailableError(
+        if listed_by is not None:
+            if anyio.current_time() < listed_by:
+                return None
+            raise WorkspaceUnavailableError(
+                f'The boxd machine {machine_id!r} was not found within {_UNLISTED_TIMEOUT:g}s of creation '
+                "(it may still be starting). Pass `workspace='new'` to start a fresh machine."
+            ) from error
+        raise WorkspaceGoneError(
             f'The boxd machine {machine_id!r} was not found (it was deleted, or never existed '
             "for these credentials). Pass `workspace='new'` to start a fresh machine."
         ) from error
@@ -374,6 +469,8 @@ async def _launch(
             translated = _translate(error, f'boxd refused to {verb} the machine')
             if translated is error:
                 raise
+            if isinstance(translated, WorkspaceUnavailableError):
+                raise translated from error
             # boxd refused the request (an invalid setting, a size the organization lacks): no retry can fix it.
             raise WorkspaceUnavailableError(str(translated)) from error
     with anyio.move_on_after(_REQUEST_TIMEOUT):

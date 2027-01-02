@@ -6,6 +6,7 @@ from ._warn import HarnessDeprecationWarning, MCPReadOnlyNoToolsWarning
 
 if TYPE_CHECKING:
     from ._code_tools import FOLD_INTO_CODE_MODE, NATIVE_IN_CODE_MODE
+    from ._sandbox_lifecycle import SandboxProvider, SandboxState, SupportsSandboxSleep, SupportsSandboxStatus
     from .absurd import AbsurdDurability
     from .adaptive_reasoning import AdaptiveReasoning
     from .advisor import Advisor
@@ -334,6 +335,8 @@ __all__ = [
     'RestateChangedInstructions',
     'RunningCall',
     'RunningCalls',
+    'SandboxProvider',
+    'SandboxState',
     'Slack',
     'Timers',
     'SSHWorkspace',
@@ -358,6 +361,8 @@ __all__ = [
     'SubAgent',
     'SubAgents',
     'SummarizingCompaction',
+    'SupportsSandboxSleep',
+    'SupportsSandboxStatus',
     'SystemReminders',
     'TemporalDurability',
     'TieredCompaction',
@@ -528,6 +533,8 @@ _LAZY_EXPORTS = {
     'RestateChangedInstructions': 'system_reminders',
     'RunningCall': 'background_tools',
     'RunningCalls': 'background_tools',
+    'SandboxProvider': '_sandbox_lifecycle',
+    'SandboxState': '_sandbox_lifecycle',
     'Slack': 'slack',
     'Timers': 'timers',
     'SHELL_TOOL_NAMES': 'shell',
@@ -552,6 +559,8 @@ _LAZY_EXPORTS = {
     'SubAgent': 'sub_agents',
     'SubAgents': 'sub_agents',
     'SummarizingCompaction': 'compaction',
+    'SupportsSandboxSleep': '_sandbox_lifecycle',
+    'SupportsSandboxStatus': '_sandbox_lifecycle',
     'SystemReminders': 'system_reminders',
     'TemporalDurability': 'temporal',
     'TieredCompaction': 'compaction',

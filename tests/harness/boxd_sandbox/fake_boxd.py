@@ -113,6 +113,9 @@ class FakeMachine:
     lookups: int = 0
     processes: list[asyncio.subprocess.Process] = field(default_factory=list[asyncio.subprocess.Process])
     starts: int = 0
+    hibernates: int = 0
+    resumes: int = 0
+    wakes: int = 0
     org: str | None = None
     # A copy's source machine: its id, and its status when it was forked.
     forked_from: tuple[str, str] | None = None
@@ -599,6 +602,33 @@ class FakeMachines:
         machine.status = 'running'
         machine.boot_polls = owner.boot_polls
 
+    async def hibernate(self, machine_id: str) -> None:
+        owner = self._owner
+        owner.check_call()
+        machine = owner.find(machine_id)
+        machine.hibernates += 1
+        if owner.hibernate_errors:
+            raise owner.hibernate_errors.pop(0)
+        machine.status = 'hibernated'
+
+    async def resume(self, machine_id: str) -> None:
+        owner = self._owner
+        owner.check_call()
+        machine = owner.find(machine_id)
+        machine.resumes += 1
+        if owner.resume_errors:
+            raise owner.resume_errors.pop(0)
+        machine.status = 'running'
+
+    async def wake(self, machine_id: str) -> None:
+        owner = self._owner
+        owner.check_call()
+        machine = owner.find(machine_id)
+        machine.wakes += 1
+        if owner.wake_errors:
+            raise owner.wake_errors.pop(0)
+        machine.status = 'running'
+
     async def delete(self, machine_id: str) -> None:
         owner = self._owner
         owner.check_call()
@@ -702,6 +732,9 @@ class FakeBoxd:
         self.delete_errors: list[BoxdError] = []
         self.probe_errors: list[BoxdError] = []
         self.start_errors: list[BoxdError] = []
+        self.hibernate_errors: list[BoxdError] = []
+        self.resume_errors: list[BoxdError] = []
+        self.wake_errors: list[BoxdError] = []
         self.stream_error: BoxdError | None = None
         self.close_error: Exception | None = None
         self.create_gate: asyncio.Event | None = None

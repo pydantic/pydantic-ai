@@ -313,7 +313,15 @@ async def main() -> None:
   records no reference, and a later turn that doesn't use it keeps the earlier one.
 - If the sandbox a reference names is gone, the run raises
   [`WorkspaceUnavailableError`][pydantic_ai.workspaces.WorkspaceUnavailableError] instead of starting
-  over in an empty one. Pass `workspace='new'` to start over on purpose.
+  over in an empty one. Providers implementing the error split (`E2BSandbox`, `DaytonaSandbox`,
+  `BoxdSandbox`, and `DockerContainer`) raise the more specific
+  [`WorkspaceGoneError`][pydantic_ai.workspaces.WorkspaceGoneError] when the sandbox is confirmed
+  gone or failed and [`WorkspaceAccessError`][pydantic_ai.workspaces.WorkspaceAccessError] on missing
+  or refused credentials, so callers can tell a credential failure apart from a deleted sandbox and
+  keep the reference; other providers may raise the parent `WorkspaceUnavailableError`. Because a
+  failed sandbox (such as a Docker `dead` container or a failed cloud VM) can still hold volumes or
+  account resources, call `destroy(ref)` (a no-op if already deleted) before discarding the reference.
+  Pass `workspace='new'` to start over on purpose.
 - [`sanitize_messages`][pydantic_ai.messages.sanitize_messages] and the [UI adapters](ui/overview.md)
   strip references from history a client sends you, so a client can't choose where your agent works.
   Save the reference on your server and pass it as `workspace=`.
@@ -380,6 +388,53 @@ delete it or its provider's lifetime settings stop it. Each sandbox page shows h
   `ctx.workspace.ref` names it. `after_run` doesn't run when a run fails.
 - If you delete the sandbox after each run, pass `workspace='new'` when you continue its history, or the
   next run raises `WorkspaceUnavailableError`.
+
+## Sandbox lifecycle controls
+
+Applications managing sandboxes outside a run can use the harness lifecycle protocols
+([`SandboxProvider`][pydantic_ai_harness.SandboxProvider],
+[`SupportsSandboxStatus`][pydantic_ai_harness.SupportsSandboxStatus], and
+[`SupportsSandboxSleep`][pydantic_ai_harness.SupportsSandboxSleep], returning
+[`SandboxState`][pydantic_ai_harness.SandboxState]) without importing each provider's SDK.
+[`SandboxProvider`][pydantic_ai_harness.SandboxProvider] is currently satisfied by `E2BSandbox`,
+`DaytonaSandbox`, `BoxdSandbox`, `DockerContainer`, and `Agent37Sandbox`, and the first four also
+implement [`SupportsSandboxStatus`][pydantic_ai_harness.SupportsSandboxStatus] and
+[`SupportsSandboxSleep`][pydantic_ai_harness.SupportsSandboxSleep] (adoption on the remaining
+sandbox capabilities is tracked in [#20609](https://github.com/pydantic/pydantic-ai/issues/20609)):
+
+```python {names="defined"}
+from pydantic_ai.workspaces import WorkspaceRef
+from pydantic_ai_harness import (
+    SandboxProvider,
+    SupportsSandboxSleep,
+    SupportsSandboxStatus,
+)
+
+
+async def pause_if_running(provider: SandboxProvider, ref: WorkspaceRef) -> None:
+    if (
+        isinstance(provider, SupportsSandboxStatus)
+        and isinstance(provider, SupportsSandboxSleep)
+        and await provider.status(ref) == 'running'
+    ):
+        await provider.sleep(ref)
+```
+
+`status(ref)` inspects the live state without waking a paused sandbox, while the first operation
+through `backend(ref)` may wake it. For providers whose SDK keeps a persistent client (`DaytonaSandbox`
+and `BoxdSandbox`), pass a caller-managed `client=` when sharing the capability through
+[`SandboxProvider`][pydantic_ai_harness.SandboxProvider] so generic callers have no backend client to
+close.
+
+### Lifecycle API reference
+
+::: pydantic_ai_harness.SandboxProvider
+
+::: pydantic_ai_harness.SupportsSandboxStatus
+
+::: pydantic_ai_harness.SupportsSandboxSleep
+
+::: pydantic_ai_harness.SandboxState
 
 ## Hand the workspace to another agent
 
