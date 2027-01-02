@@ -158,7 +158,7 @@ class Failure:
     # First lines of failures tied to no test, such as the node a crashed worker was running, and why a report
     # was read only in part. Untrusted too.
     details: list[str] = field(default_factory=list[str])
-    # Legs that showed the failure without naming a test, such as `3.15-harness-temporal`. Safe for comments.
+    # Legs that showed the failure without naming a test, such as `3.15-harness-temporal`.
     legs: set[str] = field(default_factory=set[str])
     # What the legs showed when none reported a failure, though the canary job did not succeed.
     note: str = ''
@@ -284,7 +284,7 @@ def collect(reports: Path, root: Path, resolve_result: str = 'success') -> Obser
         key=lambda signature: (bool(failures[signature].tests), -len(failures[signature].tests), signature),
     )
     # A run counts as complete only when its dependency resolution succeeded and every expected Python version and
-    # suite has reported.
+    # suite has reported. An empty resolve result counts as unknown.
     expected_reported = {(python, suite) for python, suite, _ in legs} == EXPECTED_LEGS
     return Observation(
         failures={signature: failures[signature] for signature in ranked},

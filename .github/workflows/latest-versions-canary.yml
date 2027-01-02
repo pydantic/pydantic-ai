@@ -444,3 +444,4 @@ jobs:
           name: ${{ env.REPORT_NAME }}
           path: ${{ runner.temp }}/canary-report/
           retention-days: 7
+          overwrite: true

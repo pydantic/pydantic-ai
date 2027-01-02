@@ -608,6 +608,8 @@ def test_one_uploaded_leg_or_two_land_where_the_report_job_reads_them(tmp_path: 
     assert upload.settings['path'] == '${{ runner.temp }}/canary-report/'
     outside = re.compile(r'canary-report/(?!\$\{REPORT_NAME\}|\$\{\{ env\.REPORT_NAME \}\}|$)', re.MULTILINE)
     assert outside.findall(CANARY.read_text(encoding='utf-8')) == []
+    # A leg that runs again uploads its report under the same name.
+    assert upload.settings['overwrite'] == 'true'
 
     all_entries = _canary_matrix_entries(leg)
     all_names = [
@@ -743,7 +745,7 @@ def test_a_recurring_stage_failure_comment_names_the_leg(tmp_path: Path, root: P
 
 
 @pytest.mark.parametrize('result', ['failure', 'cancelled'])
-def test_earlier_reports_prove_nothing_when_the_resolve_job_did_not_succeed(tmp_path: Path, root: Path, result: str):
+def test_a_failed_resolve_does_not_complete_a_run(tmp_path: Path, root: Path, result: str):
     reports = tmp_path / 'reports'
     write_python_legs(reports, '3.11', test='success')
     write_python_legs(reports, '3.15', test='success')
