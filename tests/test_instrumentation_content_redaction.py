@@ -887,6 +887,40 @@ def test_request_telemetry_emits_no_serializer_warning(native_tools: list[Abstra
     assert caught == []
 
 
+def test_tool_span_result_emits_no_serializer_warning() -> None:
+    """Instrumenting a run adds no serializer warning for a tool result that doesn't match its schema.
+
+    Building the request to the model warns about such a value either way, so the uninstrumented run is the baseline.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    def get_credentials():
+        return Credentials.model_construct(token=b'b')
+
+    def run_warnings(capabilities: list[AbstractCapability[object]]) -> list[str]:
+        agent = Agent(TestModel(), tools=[get_credentials], capabilities=capabilities)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            agent.run_sync('go')
+        return [str(warning.message) for warning in caught]
+
+    settings, exporter = redacted_setup(include_content=True)
+    baseline = run_warnings([])
+    assert run_warnings([Instrumentation(settings)]) == baseline
+
+    (result,) = [
+        span.attributes['gen_ai.tool.call.result']
+        for span in exporter.get_finished_spans()
+        if span.attributes and 'gen_ai.tool.call.result' in span.attributes
+    ]
+    assert isinstance(result, str)
+    assert json.loads(result) == {'token': 'b'}
+
+
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:
     parameters = ModelRequestParameters(
         function_tools=[ToolDefinition(name='lookup', metadata={'opaque': object()})],
