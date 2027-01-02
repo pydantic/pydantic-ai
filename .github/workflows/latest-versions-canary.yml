@@ -48,7 +48,7 @@ name: Latest Versions Canary
 # and identical dependency versions across every shard.
 #
 # Each leg uploads a report: its step outcomes, its JUnit results and the dependencies that
-# moved. The result of `resolve` is an output of the workflow.
+# moved. What `resolve` did is an output of the workflow.
 # The daily run comes from `latest-versions-canary-nightly.yml`, whose report job files new
 # failures as issues. That job lives there because its callers grant this workflow only
 # `contents: read`, and a called workflow cannot request more than its caller grants.
@@ -65,7 +65,15 @@ on:
     outputs:
       resolve-result:
         description: The result of the `resolve` job, which the report needs to tell a complete run.
-        value: ${{ jobs.resolve.result }}
+        # Not `jobs.resolve.result`, which can reach the caller empty, even for a job that succeeded:
+        # https://github.com/actions/runner/issues/2495. A job output is the documented way out.
+        value: ${{ jobs.resolve-result.outputs.result }}
+      resolve-step:
+        description: The outcome of the step that resolves the dependencies.
+        value: ${{ jobs.resolve-result.outputs.step }}
+      resolve-attempt:
+        description: The run attempt that last ran `resolve`, which each leg's report names for the lock it installed.
+        value: ${{ jobs.resolve-result.outputs.attempt }}
 
 permissions:
   contents: read
@@ -95,6 +103,9 @@ jobs:
     name: resolve latest allowed versions
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
+    outputs:
+      step: ${{ steps.resolve.outcome }}
+      attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -425,15 +436,15 @@ jobs:
       - name: Record each stage's outcome
         if: always()
         env:
-          RESOLVE: success
+          RESOLVE_ATTEMPT: ${{ needs.resolve.outputs.attempt }}
           INSTALL: ${{ steps.install.outcome }}
           TEST: ${{ steps.test.outcome }}
           LEGS: ${{ strategy.job-total }}
           PYTEST_EXIT: ${{ steps.test.outputs.exit }}
         run: |
           mkdir -p "${RUNNER_TEMP}/canary-report/${REPORT_NAME}"
-          printf '{"resolve": "%s", "install": "%s", "test": "%s", "legs": %s, "pytest_exit": %s}\n' \
-            "$RESOLVE" "$INSTALL" "$TEST" "$LEGS" "${PYTEST_EXIT:-null}" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
+          printf '{"resolve_attempt": %s, "install": "%s", "test": "%s", "legs": %s, "pytest_exit": %s}\n' \
+            "${RESOLVE_ATTEMPT:-null}" "$INSTALL" "$TEST" "$LEGS" "${PYTEST_EXIT:-null}" > "${RUNNER_TEMP}/canary-report/${REPORT_NAME}/outcome.json"
 
       # The report sits under a directory named like the artifact, so the report job in
       # `latest-versions-canary-nightly.yml` reads a lone artifact the way it reads several.
@@ -445,3 +456,24 @@ jobs:
           path: ${{ runner.temp }}/canary-report/
           retention-days: 7
           overwrite: true
+
+  # Hands what `resolve` did to the workflow's outputs, also when `resolve` failed. Re-running only failed
+  # test legs leaves this job out, so its outputs stay the ones from the attempt that ran it.
+  resolve-result:
+    name: record the resolution result
+    needs: resolve
+    if: always()
+    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      result: ${{ steps.record.outputs.result }}
+      step: ${{ steps.record.outputs.step }}
+      attempt: ${{ steps.record.outputs.attempt }}
+    steps:
+      - id: record
+        env:
+          RESULT: ${{ needs.resolve.result }}
+          STEP: ${{ needs.resolve.outputs.step }}
+          ATTEMPT: ${{ needs.resolve.outputs.attempt }}
+        run: printf 'result=%s\nstep=%s\nattempt=%s\n' "$RESULT" "$STEP" "$ATTEMPT" >> "$GITHUB_OUTPUT"

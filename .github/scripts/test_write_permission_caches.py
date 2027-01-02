@@ -24,6 +24,7 @@ EXEMPT = {('stale.yml', 'stale')}
 CACHE_MODES = {
     ('latest-versions-canary.yml', 'resolve'): 'none',
     ('latest-versions-canary.yml', 'latest-versions'): 'none',
+    ('latest-versions-canary.yml', 'resolve-result'): 'none',
     ('ci.yml', 'quality'): 'read',
     ('ci.yml', 'workflow-checks'): 'read',
     ('ci.yml', 'docs-only'): 'read',

@@ -60,11 +60,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           CANARY_RESULT: ${{ needs.canary.result }}
           RESOLVE_RESULT: ${{ needs.canary.outputs.resolve-result }}
+          RESOLVE_STEP: ${{ needs.canary.outputs.resolve-step }}
+          RESOLVE_ATTEMPT: ${{ needs.canary.outputs.resolve-attempt }}
         run: >-
           python3 .github/scripts/latest_versions_canary_report.py
           --reports "${RUNNER_TEMP}/canary-reports"
           --result "$CANARY_RESULT"
           --resolve-result "$RESOLVE_RESULT"
+          --resolve-step "$RESOLVE_STEP"
+          --resolve-attempt "$RESOLVE_ATTEMPT"
           --tested-at "$(git log -1 --format=%cI)"
 
   alert:
