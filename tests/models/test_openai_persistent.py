@@ -23,7 +23,9 @@ from pydantic_ai import (
     ModelResponse,
     NativeToolCallPart,
     NativeToolReturnPart,
-    OutputRetriesExceeded,
+    OutputTokenLimitExceeded,
+    ReasoningDeadlineExceeded,
+    TextPart,
     ThinkingPart,
     UserError,
     UserPromptPart,
@@ -31,6 +33,7 @@ from pydantic_ai import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models._continuation import merge_responses
+from pydantic_ai.models.function import FunctionModel
 
 from ..cassette_utils import request_json
 from ..conftest import RequestCapture, try_import
@@ -70,6 +73,16 @@ def _output() -> list[responses.ResponseOutputItem]:
         cast(responses.ResponseOutputItem, construct_type(type_=responses.ResponseOutputItem, value=data))
         for data in [REASONING, *TIMING]
     ]
+
+
+def _answer(text: str) -> responses.ResponseOutputMessage:
+    return responses.ResponseOutputMessage(
+        id='msg_1',
+        content=[responses.ResponseOutputText(text=text, type='output_text', annotations=[])],
+        role='assistant',
+        status='completed',
+        type='message',
+    )
 
 
 def _expired() -> responses.Response:
@@ -191,14 +204,7 @@ async def test_persistent_reasoning_background(allow_model_requests: None):
 
 async def test_persistent_reasoning_overrides_unified_thinking(allow_model_requests: None):
     """An agent-level deadline beats a run's unified `thinking`, with a warning, and no effort is sent."""
-    answer = responses.ResponseOutputMessage(
-        id='msg_1',
-        content=[responses.ResponseOutputText(text='ok', type='output_text', annotations=[])],
-        role='assistant',
-        status='completed',
-        type='message',
-    )
-    client = MockOpenAIResponses.create_mock(response_message([answer]))
+    client = MockOpenAIResponses.create_mock(response_message([_answer('ok')]))
     agent = Agent(_model(client), model_settings=DEADLINE)
     with pytest.warns(UserWarning, match='`openai_reasoning_deadline` from .* takes precedence over `thinking=.high.`'):
         await agent.run('start', model_settings={'thinking': 'high'})
@@ -207,19 +213,48 @@ async def test_persistent_reasoning_overrides_unified_thinking(allow_model_reque
     assert 'effort' not in reasoning
 
 
-async def test_persistent_reasoning_expiry_in_agent_run(allow_model_requests: None):
-    """`Agent.run` re-prompts an expired turn with no output, and keeps the expired response in the run's messages.
-
-    Stopping the run on expiry instead is #18195.
-    """
-    agent = Agent(_model(MockOpenAIResponses.create_mock(_expired())), model_settings=DEADLINE)
-    with capture_run_messages() as messages, pytest.raises(OutputRetriesExceeded):
+@pytest.mark.parametrize('output_type', [str, str | None])
+async def test_persistent_reasoning_expiry_in_agent_run(allow_model_requests: None, output_type: type[str | None]):
+    """`Agent.run` stops at an expired turn with no output, and keeps the expired response in the run's messages."""
+    client = MockOpenAIResponses.create_mock(_expired())
+    agent = Agent(_model(client), output_type=output_type, model_settings=DEADLINE)
+    with (
+        capture_run_messages() as messages,
+        pytest.raises(ReasoningDeadlineExceeded, match='reasoning deadline passed') as exc_info,
+    ):
         await agent.run('start')
+    assert isinstance(exc_info.value, OutputTokenLimitExceeded)
+    assert 'max_tokens' not in str(exc_info.value)
+    assert len(get_mock_responses_kwargs(client)) == 1
     expired = messages[1]
     assert isinstance(expired, ModelResponse)
     assert expired.finish_reason == 'length'
     assert (expired.provider_details or {})['finish_reason'] == 'reasoning_deadline_exceeded'
     assert _timing_items(messages[:2]) == TIMING
+
+
+async def test_token_limit_after_native_tool_is_retried():
+    """Only an expired deadline stops the run: a response `max_tokens` cut off after a native tool can still succeed."""
+    cut_off = ModelResponse(
+        parts=[
+            NativeToolCallPart('web_search', {}, tool_call_id='call'),
+            NativeToolReturnPart('web_search', 'found', tool_call_id='call'),
+        ],
+        finish_reason='length',
+        provider_details={'finish_reason': 'max_output_tokens'},
+    )
+    replies = iter([cut_off, ModelResponse(parts=[TextPart('done')])])
+    result = await Agent(FunctionModel(lambda messages, info: next(replies))).run('start')
+    assert result.output == 'done'
+
+
+async def test_persistent_reasoning_expiry_after_text(allow_model_requests: None):
+    """Text from before the deadline is the run's output, as with any `'length'` response."""
+    response = _expired()
+    response.output.extend(response_message([_answer('partial')]).output)
+    agent = Agent(_model(MockOpenAIResponses.create_mock(response)), model_settings=DEADLINE)
+    result = await agent.run('start')
+    assert (result.output, result.response.finish_reason) == ('partial', 'length')
 
 
 @pytest.mark.parametrize(

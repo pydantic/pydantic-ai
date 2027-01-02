@@ -48,6 +48,7 @@ from .exceptions import (
     ModelServerError,
     ModelUnavailableError,
     OutputTokenLimitExceeded,
+    ReasoningDeadlineExceeded,
     UnsupportedSettingWarning,
     UserError,
 )
@@ -358,14 +359,14 @@ class FallbackPredicates:
     def _add_exception_type(self, exception_type: type[Exception], *, param: str, judges_settings: bool) -> None:
         self.exception_handlers.append(_exception_types_to_handler((exception_type,)))
         # Only the class itself and its subclasses: `UnexpectedModelBehavior`, `ModelAPIError` or `Exception` doesn't
-        # name refusals, cut-off or empty responses. `IncompleteToolCall` names only a cut-off tool call, not every
-        # cut-off response.
+        # name refusals, cut-off or empty responses. `IncompleteToolCall` names only a cut-off tool call, and
+        # `ReasoningDeadlineExceeded` only an expired turn, not every cut-off response.
         if issubclass(exception_type, ContentFilterError):
             self.content_filter = True
         elif issubclass(exception_type, ModelEmptyResponseError):
             self.empty_error_response = True
         elif issubclass(exception_type, OutputTokenLimitExceeded) and not issubclass(
-            exception_type, IncompleteToolCall
+            exception_type, (IncompleteToolCall, ReasoningDeadlineExceeded)
         ):
             self.output_token_limit = True
         if not judges_settings:

@@ -87,6 +87,7 @@ from pydantic_ai.exceptions import (
     ModelServerError,
     ModelUnavailableError,
     OutputTokenLimitExceeded,
+    ReasoningDeadlineExceeded,
     RetryModelRequest,
     RunCancelled,
     RunTimedOut,
@@ -3524,9 +3525,9 @@ async def test_an_empty_cut_off_response_raises_when_opted_out():
     assert calls == ['primary']
 
 
-@pytest.mark.parametrize('fallback_on', [UnexpectedModelBehavior, IncompleteToolCall])
+@pytest.mark.parametrize('fallback_on', [UnexpectedModelBehavior, IncompleteToolCall, ReasoningDeadlineExceeded])
 async def test_only_output_token_limit_exceeded_names_cut_off_responses(fallback_on: type[Exception]):
-    """A supertype doesn't name cut-off responses, and nor does `IncompleteToolCall`, which names a cut-off tool call."""
+    """A supertype doesn't name cut-off responses, and nor do the subclasses, which name one kind of them."""
     calls: list[str] = []
     agent = Agent(
         _cut_off('primary', calls),
