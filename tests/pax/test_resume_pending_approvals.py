@@ -2183,8 +2183,7 @@ def _command_tool(
     async def run_command(command: str) -> str:
         started.append(command)
         if command not in returns:
-            if running is not None:
-                running.set()
+            (running or anyio.Event()).set()
             await anyio.sleep_forever()
         return f'ran {command}'
 
@@ -2472,6 +2471,33 @@ async def test_malformed_saved_pause_keeps_unknown_outcome(tmp_path: Path, caplo
     assert "Could not read the stopped turn's pending pause: ValidationError" in caplog.text
     assert 'Could not save cancelled turn' not in caplog.text
     assert 'record-content' not in caplog.text
+
+
+async def test_call_running_after_a_denial_keeps_unknown_outcome(tmp_path: Path) -> None:
+    """A later call reusing a denied call's ID is running, with that call's pause still saved.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    async def read_notes() -> str:
+        stop.set()
+        await anyio.sleep_forever()
+        return ''  # pragma: no cover
+
+    async def deny(held: PermissionRequest) -> PermissionDecision:
+        asked.append(held.subject)
+        return PermissionDecision(approved=False)
+
+    responses = [[_call('rm a', 'x')], [ToolCallPart('read_notes', {}, tool_call_id='x')]]
+    agent = _scripted_agent([Tool(read_notes), _command_tool([])], responses, read)
+    row = await _stop_then_follow_up(tmp_path, agent, stop, [approval_handler(deny), _KeepsPauseSaved()])
+
+    assert row is not None
+    assert asked == ['rm a']
+    assert read[1:] == [UNKNOWN_OUTCOME_TOOL_RETURN]
 
 
 async def test_only_the_open_pause_of_a_second_round_did_not_run(tmp_path: Path) -> None:
