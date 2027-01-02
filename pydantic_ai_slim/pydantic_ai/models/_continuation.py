@@ -619,21 +619,26 @@ class _ContinuationStreamedResponse(StreamedResponse):
         # has it.
         self._merged_response = seed
         self._current_sub = sub
-        self._time_segment(sub)
-        first_events = sub._event_iterator
-        if (
-            isinstance(first_events, _utils.PeekableAsyncStream)
-            and isinstance(await first_events.peek(), _utils.Unset)
-            and sub.get().state == 'suspended'
-        ):
-            # The segment was suspended without producing any output, like a job the provider hasn't started on:
-            # nothing has reached the consumer, so keep going until the stitched stream's first event, and a
-            # continuation that fails before then can still be retried or fallen back from.
-            aiter(self)
-            assert self._segment_stream is not None
-            self._primed_stitched = True
-            with enforce_request_deadline(self._request_deadline):
-                await self._segment_stream.peek()
+        try:
+            self._time_segment(sub)
+            first_events = sub._event_iterator
+            if (
+                isinstance(first_events, _utils.PeekableAsyncStream)
+                and isinstance(await first_events.peek(), _utils.Unset)
+                and sub.get().state == 'suspended'
+            ):
+                # The segment was suspended without producing any output, like a job the provider hasn't started on:
+                # nothing has reached the consumer, so keep going until the stitched stream's first event, and a
+                # continuation that fails before then can still be retried or fallen back from.
+                aiter(self)
+                assert self._segment_stream is not None
+                self._primed_stitched = True
+                with enforce_request_deadline(self._request_deadline):
+                    await self._segment_stream.peek()
+        except BaseException:
+            # Close it here, in the task that opened it, before the error reaches the attempt loop in another task.
+            await self.release_primed_segment()
+            raise
 
     async def release_primed_segment(self) -> None:
         """Close the segment `prime()` opened if iteration never took it over.
@@ -645,7 +650,9 @@ class _ContinuationStreamedResponse(StreamedResponse):
             self._primed_segment = None
             # Keep what the segment produced, as the segment loop does when a segment ends: the provider billed it,
             # and the response the run commits for the stream is built from it.
-            self._merged_response = self._snapshot()
+            # Best-effort: a custom `get()` that raises mustn't keep the segment open or replace the error in flight.
+            with suppress(Exception):
+                self._merged_response = self._snapshot()
             self._current_sub = None
             # Shielded like the stitched close below: teardown can run inside a cancelled graph scope, where the
             # segment's `request_stream(...)` exit would otherwise be cancelled before it closes the connection.

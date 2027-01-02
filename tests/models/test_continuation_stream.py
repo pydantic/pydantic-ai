@@ -22,23 +22,27 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
+from types import NoneType
 from typing import Any, Literal
 
 import anyio
 import httpx
 import pytest
 
-from pydantic_ai import Agent, AgentRunResultEvent, PendingModelResponse
+from pydantic_ai import Agent, AgentRunResultEvent, PendingModelResponse, RunContext
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.concurrency import ConcurrencyLimiter
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     ModelMessage,
+    ModelRequest,
     ModelResponse,
     ModelResponseStreamEvent,
     PartStartEvent,
     TextPart,
+    UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models._continuation import (
     _ContinuationStreamedResponse,
     cancel_suspended_job,
@@ -1682,3 +1686,100 @@ async def test_run_stream_ends_with_pending_output_after_streaming_partial_text(
     async with agent.run_stream(message_history=result.all_messages()) as resumed:
         assert await resumed.get_output() == 'done'
     assert (model.segments, model.cancelled) == ([], [])
+
+
+@dataclass
+class _RaisingGetStream(_FakeStream):
+    """A stream that replays its events, then raises `error` from `get()`."""
+
+    error: Exception
+
+    def get(self) -> ModelResponse:
+        raise self.error
+
+
+@pytest.mark.parametrize('resumed', [False, True])
+async def test_a_primed_segment_is_closed_when_get_raises(resumed: bool) -> None:
+    """A custom `get()` that raises while a stream is primed closes the segment and reaches the error hook.
+
+    It does so for a new response and for one that resumes a suspended response.
+
+    Not a VCR test: built-in providers' `get()` doesn't raise, so no recorded response reaches this.
+    See https://github.com/pydantic/pydantic-ai/issues/16709.
+    """
+    error = ValueError('`get()` failed on an empty stream')
+    opened_in: list[asyncio.Task[object] | None] = []
+    closed_in: list[asyncio.Task[object] | None] = []
+    seen: list[Exception] = []
+
+    class _FailsFirstModel(TestModel):
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: object | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            opened_in.append(asyncio.current_task())
+            try:
+                if len(opened_in) == 1:
+                    yield _RaisingGetStream(model_request_parameters, [], ModelResponse(parts=[]), error)
+                else:
+                    async with super().request_stream(messages, model_settings, model_request_parameters) as stream:
+                        yield stream
+            finally:
+                closed_in.append(asyncio.current_task())
+
+    class _Recover(AbstractCapability[None]):
+        async def on_model_request_error(
+            self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            seen.append(error)
+            return ModelResponse(parts=[TextPart('recovered')])
+
+    limiter = ConcurrencyLimiter(max_running=1)
+    model = ConcurrencyLimitedModel(_FailsFirstModel(custom_output_text='second'), limiter=limiter)
+    agent = Agent(model, deps_type=NoneType, capabilities=[_Recover()])
+
+    suspended: list[ModelMessage] = [
+        ModelRequest(parts=[UserPromptPart('first')]),
+        ModelResponse(parts=[], state='suspended', provider_response_id='job0'),
+    ]
+    async with agent.run_stream(None if resumed else 'first', message_history=suspended if resumed else None) as result:
+        assert await result.get_output() == 'recovered'
+    assert seen == [error]
+    assert len(closed_in) == 1
+    assert closed_in == opened_in
+    assert limiter.running_count == 0
+
+    with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+        async with agent.run_stream('second') as result:
+            assert await result.get_output() == 'second'
+
+
+async def test_closing_an_unread_primed_stream_closes_the_segment_when_get_raises() -> None:
+    """Teardown closes a primed segment nobody iterated, even when its custom `get()` raises.
+
+    Not a VCR test: built-in providers' `get()` doesn't raise, so no recorded response reaches this teardown path.
+    """
+    closed: list[bool] = []
+
+    class _Model(TestModel):
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+            run_context: object | None = None,
+        ) -> AsyncGenerator[StreamedResponse]:
+            yield _RaisingGetStream(
+                model_request_parameters, _starts((0, 'a')), ModelResponse(parts=[]), ValueError('`get()` failed')
+            )
+            closed.append(True)
+
+    stream = _composite(_Model())
+    await stream.prime()
+    await stream.aclose()
+    assert closed == [True]
