@@ -1971,9 +1971,8 @@ async def test_prefect_toolset_legacy_constructors() -> None:
 
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage())
     tool = (await wrapped_function.get_tools(ctx))['fail']
-    with pytest.warns(UserWarning, match='without a flow run id'):
-        with pytest.raises(RuntimeError, match='failed'):
-            await wrapped_function.call_tool('fail', {}, ctx, tool)
+    with pytest.raises(RuntimeError, match='failed'):
+        await wrapped_function.call_tool('fail', {}, ctx, tool)
     assert calls == 2
 
     mcp_toolset = MCPToolset(FastMCPTransport(test_mcp_server))

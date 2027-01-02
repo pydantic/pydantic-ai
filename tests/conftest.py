@@ -1470,6 +1470,7 @@ def prefect_test_server() -> Iterator[None]:
     import prefect.testing.utilities
     from prefect.settings import (
         PREFECT_API_REQUEST_TIMEOUT,
+        PREFECT_LOGGING_TO_API_ENABLED,
         PREFECT_SERVER_SERVICES_TASK_RUN_RECORDER_ENABLED,
         temporary_settings,
     )
@@ -1483,6 +1484,9 @@ def prefect_test_server() -> Iterator[None]:
         temporary_settings(
             {
                 PREFECT_SERVER_SERVICES_TASK_RUN_RECORDER_ENABLED: False,
+                # No test reads API logs, and the harness flushes them on exit with no deadline: against a server
+                # that stopped answering, the retries at the request timeout below can outlast the CI job.
+                PREFECT_LOGGING_TO_API_ENABLED: False,
                 # The client's default request timeout is that same 60s, but a state change the server has read
                 # can wait that long for the write lock, and longer on a stalled runner. It then commits after the
                 # client gave up, and the client resends it: a resent `Failed` replaces the `AwaitingRetry` the
