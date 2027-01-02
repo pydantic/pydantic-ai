@@ -57,8 +57,10 @@ class OllamaModel(OpenAIChatModel):
     [ollama/ollama#12362](https://github.com/ollama/ollama/issues/12362)). When
     this model detects a Cloud path — either a `base_url` on `ollama.com` or a
     model name ending in `-cloud` or `:cloud` — it disables
-    `supports_json_schema_output` on the resolved profile, unless you pass your
-    own `profile`. With that flag off,
+    `supports_json_schema_output` on the resolved profile. Passing any `profile=`
+    turns this guard off, even one that sets only `context_window` or a callable
+    that changes nothing; to keep the guard, set
+    `supports_json_schema_output=False` in your profile. With that flag off,
     [`NativeOutput`][pydantic_ai.output.NativeOutput] raises a clear
     [`UserError`][pydantic_ai.exceptions.UserError] so users pick a mode that
     actually works on Cloud ([`ToolOutput`][pydantic_ai.output.ToolOutput] —
@@ -88,6 +90,8 @@ class OllamaModel(OpenAIChatModel):
         if isinstance(provider, str):
             provider = infer_provider(provider)
 
+        # TODO(v3): move this guard into `_instance_profile_defaults`, so that only the user's own profile
+        # overrides it. https://github.com/pydantic/pydantic-ai/issues/21089
         if profile is None and _routes_to_ollama_cloud(provider, model_name):
             profile = ModelProfile(supports_json_schema_output=False)
 
