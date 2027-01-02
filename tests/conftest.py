@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
@@ -573,6 +574,35 @@ class TestEnv:
                 os.environ[name] = value  # pragma: lax no cover
 
 
+def clear_platform_headers() -> None:
+    """Forget the OpenAI platform headers this process has built, as in a new process."""
+    # Imported here: the benchmarks load this conftest and must not load the OpenAI model modules.
+    from pydantic_ai.models.openai import _platform_headers as openai_headers_loader
+
+    openai_platform_headers.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]
+    openai_headers_loader._built = False  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.fixture
+def platform_probe_threads(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
+    """The threads the OpenAI SDK reads the platform on, starting from a cold `platform_headers` cache.
+
+    The real read runs `uname -p` in a subprocess, so it's stubbed, and it must stay off the event loop's thread.
+    """
+    threads: list[int] = []
+
+    def get_platform() -> str:
+        threads.append(threading.get_ident())
+        return 'Unknown'
+
+    monkeypatch.setattr('openai._base_client.get_platform', get_platform)
+    # A test module may have replaced the cached function with a wrapper around it.
+    monkeypatch.setattr('openai._base_client.platform_headers', openai_platform_headers)
+    clear_platform_headers()
+    yield threads
+    clear_platform_headers()
+
+
 @pytest.fixture
 def transport_limits(monkeypatch: pytest.MonkeyPatch) -> list[httpx.Limits | httpx2.Limits]:
     """Record the `limits` every HTTPX transport (either family, sync or async) is constructed with.
@@ -1112,6 +1142,9 @@ with try_import():
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+with try_import():
+    from openai._base_client import platform_headers as openai_platform_headers
 
 Instrumented: TypeAlias = 'Callable[[bool], tuple[Instrumentation, InMemorySpanExporter]]'
 """The `instrumented` fixture: builds an `Instrumentation` and the exporter its spans go to, by `include_content`."""

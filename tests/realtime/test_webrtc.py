@@ -11,6 +11,7 @@ from __future__ import annotations as _annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from typing import Any
 import anyio
 import httpx2
 import pytest
+import sniffio
 from cassetter import RawRequest, RawResponse
 
 from pydantic_ai import Agent
@@ -541,6 +543,21 @@ def test_client_secret_value_absent_from_repr() -> None:
     rendered = repr(secret)
     assert 'ek_live_secret' not in rendered
     assert 'secret system prompt' not in rendered
+
+
+async def test_webrtc_headers_read_the_platform_off_the_event_loop(platform_probe_threads: list[int]) -> None:
+    """A unit test, as which thread reads the platform isn't visible in a recording."""
+    sent: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers['x-stainless-async'])
+        return httpx2.Response(200, json={'value': 'ek_test', 'expires_at': 1_700_000_060})
+
+    await OpenAIRealtimeModel('gpt-realtime', provider=_mock_provider(handler)).create_client_secret()
+
+    assert platform_probe_threads
+    assert threading.get_ident() not in platform_probe_threads
+    assert sent == [f'async:{sniffio.current_async_library()}']
 
 
 # --- WebRTC offer relay -----------------------------------------------------------------------------

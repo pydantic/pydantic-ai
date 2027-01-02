@@ -619,6 +619,7 @@ class BatchPool:
         self, model: Model, ticket: _Ticket, requester: _Requester | None
     ) -> tuple[Batch, dict[str, BatchResult] | None]:
         """The batch's current state, and its results once it has ended, shared by concurrent checks of the batch."""
+        await model._prepare_batch_credential()  # pyright: ignore[reportPrivateUsage]
         batch = ticket['batch']
         check_key = _check_key(model, batch)
         with self._lock:

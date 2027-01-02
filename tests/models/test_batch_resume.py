@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -21,7 +22,7 @@ from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, SuspendedRespo
 from pydantic_ai.messages import ModelResponse
 
 from ..batch_utils import FAST_BATCH_SETTINGS, FAST_POLLING, UNRUN_MESSAGES
-from ..conftest import try_import
+from ..conftest import clear_platform_headers, try_import
 
 with try_import() as imports_successful:
     import httpx2
@@ -223,6 +224,23 @@ async def test_a_stored_history_resumes_in_a_new_process_with_a_rotated_api_key(
     assert isinstance(response, ModelResponse)
     assert response.provider_details is not None
     assert response.provider_details['batch'] == {'id': 'batch_0', 'custom_id': api.custom_ids('batch_0')[0]}
+
+
+async def test_resuming_reads_the_platform_off_the_event_loop(platform_probe_threads: list[int]) -> None:
+    """Resuming identifies the client's credential before any request, which may be the first to need the platform.
+
+    A unit test, as which thread reads the platform isn't visible in a recording.
+    """
+    api = _BatchAPI()
+    stored = (await _agent(api).run('Hello')).all_messages_json()
+    # Submitting filled the SDK's cache, which a new process wouldn't have.
+    platform_probe_threads.clear()
+    clear_platform_headers()
+
+    await _resume(api, stored)
+
+    assert platform_probe_threads
+    assert threading.get_ident() not in platform_probe_threads
 
 
 async def test_a_resumed_history_whose_batch_expired_submits_the_request_again() -> None:

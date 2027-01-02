@@ -16,7 +16,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from ssl import SSLCertVerificationError
 from typing import Literal, get_type_hints
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
 import httpx2
@@ -42,6 +42,7 @@ from pydantic_ai import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai._utils import disable_threads, run_in_executor
 from pydantic_ai.capabilities import Hooks, ModelFallback, ResolveModelId, SelectModel
 from pydantic_ai.durable_exec._operation_backend import durable_unit_scope
 from pydantic_ai.exceptions import (
@@ -75,7 +76,7 @@ from pydantic_ai.providers import Provider
 from pydantic_ai.providers.gateway import gateway_provider
 from tests._timeouts import READINESS_WAIT_TIMEOUT
 
-from ..conftest import no_leaked_tasks, try_import
+from ..conftest import clear_platform_headers, no_leaked_tasks, try_import
 from ..durable_exec.responses_websocket import (
     FRAME_ADAPTER,
     Frame,
@@ -112,7 +113,7 @@ with try_import() as imports_successful:
     from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidHandshake, InvalidStatus
     from websockets.http11 import Response as HandshakeResponse
 
-    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+    from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings, _platform_headers
     from pydantic_ai.models.openai_codex import OpenAICodexModel
     from pydantic_ai.providers.azure import AzureProvider
     from pydantic_ai.providers.openai import OpenAIProvider
@@ -134,7 +135,7 @@ def anyio_backend() -> str:
 
 
 @pytest.fixture(autouse=True)
-def stable_platform_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+def stable_platform_headers(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Avoid the SDK's macOS platform probe spawning a subprocess inside async tests.
 
     The SDK caches platform headers process-wide by the client's resolved platform, which is unset
@@ -147,6 +148,9 @@ def stable_platform_headers(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr('openai._base_client.get_platform', lambda: 'Unknown')
     monkeypatch.setattr('openai._base_client.platform_headers', unknown_platform_headers)
+    yield
+    # A test may have left `load_platform_headers` thinking the headers are built, when only the stubbed ones were.
+    clear_platform_headers()
 
 
 @dataclass
@@ -990,6 +994,24 @@ async def test_entering_keeps_the_socket_open_across_runs(
     ]
 
 
+async def test_reserving_a_lane_reads_the_platform_off_the_event_loop(
+    allow_model_requests: None, sockets: SocketHarness, platform_probe_threads: list[int]
+):
+    """A unit test, as which thread reads the platform isn't visible in a recording."""
+    sockets.pending[0].responses = deque([text_events('first', 'resp_first'), text_events('second', 'resp_second')])
+    agent = Agent(websocket_model())
+
+    with patch.object(_platform_headers, 'run_in_executor', wraps=run_in_executor) as hop:
+        async with agent:
+            await agent.run('first')
+            await agent.run('second')
+
+    # Only the first request needs the hop to a thread.
+    hop.assert_awaited_once()
+    assert platform_probe_threads
+    assert threading.get_ident() not in platform_probe_threads
+
+
 async def test_request_outliving_its_lease_keeps_the_socket_until_it_finishes(
     allow_model_requests: None, sockets: SocketHarness
 ):
@@ -1076,7 +1098,9 @@ async def test_run_on_another_event_loop_doesnt_wait_for_the_socket_this_loop_op
     # The handshake outlasts the time the other run gets to finish.
     settings: OpenAIResponsesModelSettings = {'timeout': 6 * READINESS_WAIT_TIMEOUT}
     async with model:
-        opening = asyncio.create_task(model.request(user_prompt('first'), settings, ModelRequestParameters()))
+        # Without the thread hop before the handshake, all tasks being blocked means the request has reached it.
+        with disable_threads():
+            opening = asyncio.create_task(model.request(user_prompt('first'), settings, ModelRequestParameters()))
         await anyio.wait_all_tasks_blocked()
         assert sockets.connect_count == 1
         other_loop.start()
@@ -1106,8 +1130,10 @@ async def test_request_waiting_for_another_to_open_the_socket(
     gate = sockets.connect_gate = anyio.Event()
     model = websocket_model(http.provider())
     async with model:
-        opening = asyncio.create_task(model.request(user_prompt('first'), None, ModelRequestParameters()))
-        waiting = asyncio.create_task(model.request(user_prompt('second'), None, ModelRequestParameters()))
+        # Without the thread hop before the handshake, the requests reach it in the order they were created.
+        with disable_threads():
+            opening = asyncio.create_task(model.request(user_prompt('first'), None, ModelRequestParameters()))
+            waiting = asyncio.create_task(model.request(user_prompt('second'), None, ModelRequestParameters()))
         await anyio.wait_all_tasks_blocked()
         assert sockets.connect_count == 1
         if connect_fails:

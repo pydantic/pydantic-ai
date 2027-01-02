@@ -40,6 +40,7 @@ from .._batch_codec import (
 )
 from ..batch import Batch, BatchRequest, BatchResult, BatchResultStatus, BatchStatus, EncodedBatchRequest
 from ._errors import TRANSPORT_STATUS_ERRORS, status_error
+from ._platform_headers import load_platform_headers
 from ._responses_model import OpenAIResponsesModel
 from ._settings import OpenAIResponsesModelSettings
 
@@ -125,6 +126,7 @@ class _InputLine(BaseModel):
 
 
 async def batch_encode(model: OpenAIResponsesModel, request: BatchRequest) -> EncodedBatchRequest:
+    await load_platform_headers(batch_client(model))
     group = batch_group(model)
     prepared_settings, model_request_parameters = model.prepare_request(
         request.model_settings, request.model_request_parameters
@@ -180,6 +182,7 @@ def input_line(request: EncodedBatchRequest) -> bytes:
 async def batch_create(model: OpenAIResponsesModel, requests: Sequence[EncodedBatchRequest]) -> Batch:
     check_allow_model_requests()
     group = shared_group(requests, 'OpenAI', 'client configurations or models')
+    await load_platform_headers(batch_client(model))
     validate_batch_group(model, group)
     check_batch_bytes(requests, request_size, MAX_BATCH_BYTES, 'OpenAI')
     client = batch_client(model).with_options(max_retries=0)
@@ -206,6 +209,7 @@ async def batch_create(model: OpenAIResponsesModel, requests: Sequence[EncodedBa
 
 async def batch_status(model: OpenAIResponsesModel, batch: Batch) -> Batch:
     check_allow_model_requests()
+    await load_platform_headers(batch_client(model))
     validate_batch_group(model, batch.group, collecting=True)
     openai_batch = await batch_client(model).batches.retrieve(batch.id)
     if (
@@ -219,6 +223,7 @@ async def batch_status(model: OpenAIResponsesModel, batch: Batch) -> Batch:
 async def batch_results(model: OpenAIResponsesModel, batch: Batch) -> list[BatchResult]:
     check_allow_model_requests()
     require_ended(batch)
+    await load_platform_headers(batch_client(model))
     validate_batch_group(model, batch.group, collecting=True)
     client = batch_client(model)
     # The handle of an ended batch already names its final files, so they aren't looked up again.
@@ -248,6 +253,7 @@ async def batch_results(model: OpenAIResponsesModel, batch: Batch) -> list[Batch
 
 async def batch_cancel(model: OpenAIResponsesModel, batch: Batch) -> Batch:
     check_allow_model_requests()
+    await load_platform_headers(batch_client(model))
     validate_batch_group(model, batch.group, collecting=True)
     openai_batch = await batch_client(model).batches.cancel(batch.id)
     return to_batch(model, openai_batch, batch.group, batch.request_count)
