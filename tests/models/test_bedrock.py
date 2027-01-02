@@ -9209,7 +9209,7 @@ def single_attempt_bedrock_provider(env: TestEnv) -> Iterator[BedrockProvider]:
         pytest.param(
             _save_tree,
             "Call the tool to save a tree: root n is 1, its next node has n 2, and that node's next node has n 3.",
-            snapshot({'n': 1, 'next': '{"n": 2, "next": {"n": 3}}'}),
+            snapshot({'n': 1, 'next': {'n': 2, 'next': {'n': 3}}}),
             id='root-referred-to',
         ),
         pytest.param(
@@ -9230,10 +9230,7 @@ async def test_bedrock_minimax_recursive_tool_call(
 ):
     """Records Bedrock's answer to a strict recursive tool and the arguments MiniMax fills the nested nodes with.
 
-    In the `root-referred-to` case MiniMax returns the nested `next` as a JSON string, tracked in
-    https://github.com/pydantic/pydantic-ai/issues/21070.
-
-    See https://github.com/pydantic/pydantic-ai/issues/21043.
+    See https://github.com/pydantic/pydantic-ai/issues/21043 and https://github.com/pydantic/pydantic-ai/issues/21070.
     """
     model = BedrockConverseModel('minimax.minimax-m2', provider=single_attempt_bedrock_provider)
 
@@ -9245,6 +9242,27 @@ async def test_bedrock_minimax_recursive_tool_call(
 
     [tool_call] = [part for part in response.parts if isinstance(part, ToolCallPart)]
     assert tool_call.args_as_dict() == expected_args
+
+
+@pytest.mark.vcr()
+async def test_bedrock_minimax_recursive_tool_call_non_strict(
+    allow_model_requests: None, single_attempt_bedrock_provider: BedrockProvider
+):
+    """Without `strict` too, MiniMax fills a node written out at a top-level property with an object.
+
+    See https://github.com/pydantic/pydantic-ai/issues/21070.
+    """
+    model = BedrockConverseModel('minimax.minimax-m2', provider=single_attempt_bedrock_provider)
+    prompt = "Call the tool to save a tree: root n is 1, its next node has n 2, and that node's next node has n 3."
+
+    response = await model_request(
+        model,
+        [ModelRequest.user_text_prompt(prompt)],
+        model_request_parameters=ModelRequestParameters(function_tools=[Tool(_save_tree).tool_def]),
+    )
+
+    [tool_call] = [part for part in response.parts if isinstance(part, ToolCallPart)]
+    assert tool_call.args_as_dict() == snapshot({'n': 1, 'next': {'n': 2, 'next': {'n': 3}}})
 
 
 @pytest.mark.vcr()
