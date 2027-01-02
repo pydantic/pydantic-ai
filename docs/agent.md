@@ -611,6 +611,7 @@ _(To run this example, ensure `asyncio` is imported and add `asyncio.run(main())
 
 - The `AgentRun` is an async iterator that yields each node (`BaseNode` or `End`) in the flow.
 - The run ends when an `End` node is returned.
+- A `StopAsyncIteration` that fails the run from a node hook doesn't end the loop quietly: it is raised as an [`AgentRunError`][pydantic_ai.exceptions.AgentRunError], as [Error hooks](hooks.md#error-hooks) explains.
 
 #### Using `.next(...)` manually
 
