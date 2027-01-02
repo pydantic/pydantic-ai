@@ -1101,11 +1101,8 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
         model_request_parameters: ModelRequestParameters,
     ) -> bool:
         """Whether compaction leaves the conversation's tools out for how they're declared."""
-        # Tool search, and MCP tools, which `MCPToolset` marks with these metadata keys.
-        if any(
-            tool.tool_kind == 'tool-search' or {'meta', 'annotations', 'task'} <= (tool.metadata or {}).keys()
-            for tool in model_request_parameters.tool_defs.values()
-        ):
+        # Tool search run by the library, which reaches the wire as a function tool.
+        if any(tool.tool_kind == 'tool-search' for tool in model_request_parameters.tool_defs.values()):
             return True
         # A tool whose reveal the trimmed history doesn't hold would be declared in `tools`, next to the declaration
         # the input may still carry, and unlike in the conversation's requests.

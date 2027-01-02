@@ -406,8 +406,8 @@ async def test_compaction_is_unchanged_with_a_tool_that_is_not_a_function(
 
 
 @pytest.mark.skipif(not mcp_imports_successful(), reason='mcp not installed')
-async def test_compaction_is_unchanged_with_an_mcp_toolset(allow_model_requests: None):
-    """Not a VCR test: it checks the omitted fields for the definitions `MCPToolset` really produces."""
+async def test_compaction_repeats_the_tools_of_an_mcp_toolset(allow_model_requests: None):
+    """Not a VCR test: it checks the fields sent for the definitions `MCPToolset` really produces."""
     server = FastMCP()
 
     @server.tool()
@@ -421,7 +421,22 @@ async def test_compaction_is_unchanged_with_an_mcp_toolset(allow_model_requests:
 
     body = await _compaction_body(settings=_settings(), params=params)
 
-    assert body == {'model': 'gpt-6-sol', 'input': _HISTORY_INPUT}
+    assert body == {
+        'model': 'gpt-6-sol',
+        'input': _HISTORY_INPUT,
+        'tools': [
+            {
+                'type': 'function',
+                'name': 'ping',
+                'description': None,
+                'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+                'strict': False,
+            }
+        ],
+        'reasoning': {'effort': 'low', 'context': 'all_turns'},
+        'text': {'verbosity': 'low'},
+        'parallel_tool_calls': False,
+    }
 
 
 @pytest.mark.parametrize(
