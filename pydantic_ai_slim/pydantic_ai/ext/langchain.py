@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable
+from traceback import walk_tb
 from typing import Any, Protocol
 
 from pydantic.json_schema import JsonSchemaValue
+from typing_extensions import TypeIs
 
 from pydantic_ai import FunctionToolset
 from pydantic_ai.tools import Tool
@@ -24,6 +27,22 @@ class LangChainTool(Protocol):
     def description(self) -> str: ...
 
     def run(self, *args: Any, **kwargs: Any) -> str: ...
+
+
+class _CoroutineOnlyLangChainTool(LangChainTool, Protocol):
+    def arun(self, tool_input: dict[str, object]) -> Awaitable[object]: ...
+
+
+def _raised_inside_langchain(
+    langchain_tool: LangChainTool, error: NotImplementedError
+) -> TypeIs[_CoroutineOnlyLangChainTool]:
+    """Whether `error` is LangChain's own refusal to call the tool synchronously.
+
+    Any other frame under `run()`, such as a validator, a patched method or an override calling `super()`,
+    means code that must not be skipped or repeated raised or did work first.
+    """
+    frames = [frame for frame, _ in walk_tb(error.__traceback__)][1:]  # the first is the caller's
+    return bool(frames) and all(frame.f_globals.get('__name__', '').startswith('langchain_core.') for frame in frames)
 
 
 __all__ = ('tool_from_langchain', 'LangChainToolset')
@@ -51,10 +70,21 @@ def tool_from_langchain(langchain_tool: LangChainTool) -> Tool:
     defaults = {name: detail['default'] for name, detail in inputs.items() if 'default' in detail}
 
     # restructures the arguments to match langchain tool run
-    def proxy(*args: Any, **kwargs: Any) -> str:
+    def proxy(*args: Any, **kwargs: Any) -> object:
         assert not args, 'This should always be called with kwargs'
-        kwargs = defaults | kwargs
-        return langchain_tool.run(kwargs)
+        # `run()` can modify the dict it receives, so each call gets its own.
+        try:
+            return langchain_tool.run(defaults | kwargs)
+        except NotImplementedError as e:
+            # Only a coroutine-only tool has something else to run. Nothing is read from the tool unless
+            # LangChain itself refused the sync call.
+            if (
+                not _raised_inside_langchain(langchain_tool, e)
+                or getattr(langchain_tool, 'coroutine', None) is None
+                or getattr(langchain_tool, 'func', None) is not None
+            ):
+                raise
+            return langchain_tool.arun(defaults | kwargs)  # awaited by the tool's caller
 
     return Tool.from_schema(
         function=proxy,
