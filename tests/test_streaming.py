@@ -1492,6 +1492,9 @@ async def test_run_stream_early_break_during_debounce_closes_cleanly():
         stream = result.stream_text(delta=True)
         assert await anext(stream)
 
+    # Closed only after the teardown under test, so that loop shutdown never finds it unfinished.
+    await _utils.aclose_if_supported(stream)
+
 
 @pytest.mark.parametrize(
     'anyio_backend', [pytest.param(('asyncio', {'loop_factory': SimulatedLoop}), id='virtual-clock')]
@@ -1599,6 +1602,8 @@ async def test_run_stream_cancel_during_debounce_from_another_task():
         assert finalization_started.is_set()
 
     assert result.response.state == 'interrupted'
+    # Closed only after the teardown under test, so that loop shutdown never finds it unfinished.
+    await _utils.aclose_if_supported(stream)
 
 
 @pytest.mark.parametrize('stream_method', ['stream_text', 'stream_response'])
@@ -6812,8 +6817,12 @@ async def test_stream_early_exit_in_cancelled_scope_closes_model_stream(entry: L
             if entry == 'run_stream':
                 async with agent.run_stream('hello') as result:
                     stream = result.stream_text(delta=True, debounce_by=None)
-                    assert await anext(stream)
-                    scope.cancel()
+                    try:
+                        assert await anext(stream)
+                        scope.cancel()
+                    finally:
+                        # Closed here, so that loop shutdown never finds it unfinished.
+                        await _utils.aclose_if_supported(stream)
             else:
                 async with agent.iter('hello') as run:
                     user_prompt = run.next_node
