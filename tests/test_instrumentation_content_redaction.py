@@ -737,6 +737,9 @@ async def test_unserializable_value_with_a_custom_serializer_is_recorded_as_its_
 async def test_serializable_value_with_a_custom_serializer_is_recorded_as_its_dump() -> None:
     """Not a VCR test: the value is run metadata, which no provider sees."""
     assert await _recorded_run_metadata(_MasksField(data=1)) == snapshot({'value': {'data': 1, 'token': '***'}})
+    assert await _recorded_run_metadata(_MasksFieldDataclass(data=1)) == snapshot(
+        {'value': {'data': 1, 'token': '***'}}
+    )
 
 
 async def test_unserializable_value_keeps_serializers_the_fallback_does_not_read() -> None:
