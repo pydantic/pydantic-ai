@@ -5954,6 +5954,27 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
         for built_model in self.run_built_models:
             await self.model_resources.enter_model(built_model)
 
+    async def _land_pre_cancellation(self) -> None:
+        """Land the cancel of an already-cancelled token, so a run that must not start runs no run hooks.
+
+        Registering such a token cancels this task, which takes effect at the next checkpoint. A durable container
+        keeps its hooks: landing the cancel earlier would change which operations the engine records.
+        `in_durable_context` only covers the agent's own durability capability, so two more checks are needed here.
+        """
+        if self.cancellation_token is None or not self.cancellation_token.cancelled:
+            return
+        # Imported only here, so a run that isn't cancelled doesn't load the module.
+        from ..durable_exec._patches import default_sleep_records_timer
+
+        if (
+            # A durability capability passed to the run reports its container here.
+            durable_container_spec([self.run_capability]) is None
+            # True in any Temporal workflow, including under a plain `Agent` or a `TemporalAgent`, which have no
+            # durability capability: the name is about timers, but what it asks is whether this is workflow code.
+            and not default_sleep_records_timer()
+        ):
+            await anyio.lowlevel.checkpoint()
+
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[AgentRun[_PreparedDepsT, _PreparedOutputT]]:  # noqa: C901
         graph_deps = self.graph_deps
@@ -6072,6 +6093,7 @@ class _PreparedAgentRun(Generic[_PreparedDepsT, _PreparedOutputT]):
             # Build RunContext for run lifecycle hooks
             run_ctx = _agent_graph.build_run_context(agent_run.ctx)
             if not run_ctx.in_durable_context:
+                await self._land_pre_cancellation()
                 # A model the run uses without entering it keeps its HTTP client between runs, which needs replacing
                 # when this run is on another event loop. A durable run sends its requests from the engine's
                 # activities, steps or tasks instead, and a Temporal workflow's event loop isn't theirs.

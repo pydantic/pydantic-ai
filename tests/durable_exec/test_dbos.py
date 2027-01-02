@@ -89,6 +89,7 @@ from pydantic_ai.capabilities import (
     SetToolMetadata,
     ValidatedToolArgs,
     WrapperCapability,
+    WrapRunHandler,
     WrapToolExecuteHandler,
     durable_operation,
     on_event,
@@ -11976,3 +11977,41 @@ async def test_dbos_replay_patch_hook_is_applied_outside_a_workflow(dbos: DBOS) 
     _asks_replay_patch.answers.clear()
     assert (await _replay_patch_agent.run('Ask.')).output == 'done'
     assert _asks_replay_patch.answers == [('run', True), ('unit', True)]
+
+
+@dataclass
+class _RunStartRecorder(AbstractCapability[object]):
+    events: list[str] = field(default_factory=list[str])
+
+    async def wrap_run(self, ctx: RunContext[object], *, handler: WrapRunHandler) -> AgentRunResult[Any]:
+        self.events.append('wrap_run:enter')
+        try:
+            return await handler()
+        finally:
+            self.events.append('wrap_run:exit')
+
+    async def before_run(self, ctx: RunContext[object]) -> None:
+        self.events.append('before_run:enter')
+        await anyio.lowlevel.checkpoint()
+
+
+async def test_pre_cancelled_token_in_dbos_workflow(dbos: DBOS) -> None:
+    """Inside a durable container a pre-cancelled run still ends in `RunCancelled`, with its run hooks started.
+
+    https://github.com/pydantic/pydantic-ai/issues/7234 tracks the hooks there.
+
+    Not a VCR test: the run is cancelled before any model request.
+    """
+    recorder = _RunStartRecorder()
+    agent = Agent(TestModel(), name='pre_cancelled_durability', capabilities=[recorder, DBOSDurability()])
+    token = CancellationToken()
+    token.cancel()
+
+    @DBOS.workflow()
+    async def run_pre_cancelled_agent() -> None:
+        await agent.run('hello', cancellation_token=token)
+
+    with pytest.raises(RunCancelled) as exc_info:
+        await run_pre_cancelled_agent()
+    assert exc_info.value.all_messages() == []
+    assert recorder.events == ['wrap_run:enter', 'before_run:enter', 'wrap_run:exit']
