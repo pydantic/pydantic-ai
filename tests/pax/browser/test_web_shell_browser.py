@@ -14,11 +14,12 @@ from pydantic_ai.messages import ModelMessage, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness.shell import Shell
 from pydantic_ai_pax.config import PERMISSIONS_SETTING
+from tests.harness.shell._context import bounded_until
 from tests.pax.browser.conftest import Serve
 from tests.pax.test_web import TOKEN
 from tests.pax.test_web_sessions import Fleet
 
-COMMAND = 'for i in $(seq 10); do echo tick $i; done; while [ ! -e released ]; do sleep 0.05; done'
+COMMAND = f'for i in $(seq 10); do echo tick $i; done; {bounded_until("[ -e released ]", sleep="0.05")}'
 """Prints ten lines, then runs until the test creates `released`."""
 
 
