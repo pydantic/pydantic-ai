@@ -1,6 +1,7 @@
 """One live Pax session: its conversation, plugins, commands, input, and the turn it runs."""
 
 import asyncio
+import errno
 import math
 import sys
 import time
@@ -3078,7 +3079,13 @@ class SessionRuntime(Generic[DepsT, OutputT]):
         if self.editor is not None:
             if not self.interrupts.interrupting and self.editor.notice.startswith(STILL_INTERRUPTING):
                 self.editor.notice = ''
-            self.editor.paint()
+            try:
+                self.editor.paint()
+            except OSError as exc:
+                # A closed terminal. Raising here would leave `Interrupts.run` before the cancelled turn is saved.
+                if exc.errno != errno.EIO:
+                    raise
+                self.interrupts.terminal_gone.set()
 
     async def _turn(
         self,

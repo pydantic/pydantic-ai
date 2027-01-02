@@ -5,7 +5,9 @@ from __future__ import annotations as _annotations
 import json
 import re
 import sys
+from collections.abc import Container
 from copy import deepcopy
+from itertools import islice, product
 from typing import Annotated, Any, Literal
 
 import pytest
@@ -19,6 +21,7 @@ from pydantic_ai._json_schema import (
     InlineDefsJsonSchemaTransformer,
     JsonSchema,
     JsonSchemaTransformer,
+    definition_key,
     resolve_json_pointer,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -1816,8 +1819,8 @@ def test_inline_defs_keeps_a_recursive_ref_under_a_keyword_the_walk_does_not_ent
 def test_inline_defs_leaves_a_ref_under_not_that_already_resolves():
     """A `$ref` under `not` to a recursive definition the output keeps under `$defs` already resolves, so it stays.
 
-    Only a schema whose walk leaves a `$ref` into `$defs` pointing at nothing is written out, so every other schema
-    gets the output it got before. Unit test: a cassette matches on method and URI, not on the request body.
+    `transform()` changes nothing in the definition here, so the `$ref` can share the walked copy and the output stays
+    as it was. Unit test: a cassette matches on method and URI, not on the request body.
     """
     node: JsonSchema = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}
     schema: JsonSchema = {
@@ -2066,6 +2069,347 @@ def test_strict_bedrock_inlining_keeps_the_root_definition_a_ref_under_not_leads
     validator = validator_for(walked)(walked)
     assert validator.is_valid({'n': 1, 'child': {'n': -1}})
     assert not validator.is_valid({'n': 1, 'child': {'n': 1}})
+
+
+@pytest.mark.skipif(not provider_imports_successful(), reason='provider packages not installed')
+@pytest.mark.parametrize('model_name', ['us.zai.glm-5.3', 'minimax.minimax-m2'])
+def test_strict_bedrock_inlining_keeps_what_a_ref_under_not_to_a_recursive_definition_rejects(model_name: str):
+    """A recursive definition the walk keeps and transforms stays as written for a `$ref` to it under `not`.
+
+    Unit test: Bedrock validates the arguments the model produces, not the schema, so a recording wouldn't show the
+    constraint changing.
+    """
+    profile = BedrockProvider.model_profile(model_name)
+    assert profile is not None
+    transformer_cls = profile.get('json_schema_transformer')
+    assert transformer_cls is not None
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'root': {'$ref': '#/$defs/Node'}},
+        '$defs': {
+            'Node': {
+                'type': 'object',
+                'properties': {
+                    'n': {'type': 'integer', 'minimum': 0},
+                    'next': {'$ref': '#/$defs/Node'},
+                    'child': {'not': {'$ref': '#/$defs/Node'}},
+                },
+                'required': ['n'],
+            }
+        },
+    }
+
+    walked = transformer_cls(schema, strict=True).walk()
+    validator = validator_for(walked)(walked)
+    assert validator.is_valid({'root': {'n': 1, 'child': {'n': -1}}})
+    assert not validator.is_valid({'root': {'n': 1, 'child': {'n': 1}}})
+
+
+class _DropMinimumTransformer(InlineDefsJsonSchemaTransformer):
+    def transform(self, schema: JsonSchema) -> JsonSchema:
+        schema.pop('minimum', None)
+        return schema
+
+
+def test_inline_defs_keeps_as_written_each_definition_that_leads_to_a_transformed_one():
+    """A definition `transform()` left alone is kept as written too when it `$ref`s one `transform()` changed.
+
+    `Outer` reads the same transformed, but its `$ref` to `Inner` must lead to `Inner` as written under `not`. A name
+    the schema already uses gets a number, and `Plain`, which nothing changes, keeps its one copy. Unit test: a cassette
+    matches on method and URI, not on the schema in the request body.
+    """
+
+    def node(**properties: JsonSchema) -> JsonSchema:
+        return {'type': 'object', 'properties': properties}
+
+    schema = node(
+        inner={'$ref': '#/$defs/Inner'},
+        outer={'$ref': '#/$defs/Outer'},
+        plain={'$ref': '#/$defs/Plain'},
+        taken={'$ref': '#/$defs/Inner_as_written'},
+        guard={'not': {'$ref': '#/$defs/Outer'}},
+        other={'not': {'$ref': '#/$defs/Plain'}},
+    ) | {
+        '$defs': {
+            'Inner': node(n={'type': 'integer', 'minimum': 0}, next={'$ref': '#/$defs/Inner'}),
+            'Outer': node(inner={'$ref': '#/$defs/Inner'}, next={'$ref': '#/$defs/Outer'}),
+            'Plain': node(next={'$ref': '#/$defs/Plain'}),
+            'Inner_as_written': {'type': 'string'},
+        }
+    }
+
+    walked = _DropMinimumTransformer(schema).walk()
+
+    assert set(walked['$defs']) == {
+        'Inner',
+        'Inner_as_written_2',
+        'Outer',
+        'Outer_as_written',
+        'Plain',
+        'root',
+    }
+    validator = validator_for(walked)(walked)
+    assert validator.is_valid({'guard': {'inner': {'n': -1}}})
+    assert not validator.is_valid({'guard': {'inner': {'n': 1}}})
+
+
+@pytest.mark.parametrize('order', [('x', 'y'), ('y', 'x')])
+def test_inline_defs_keeps_as_written_a_definition_that_refs_a_transformed_one_whatever_the_walk_order(
+    order: tuple[str, str],
+):
+    """`X` `$ref`s the changed `Y` instead of inlining it when the walk reaches `Y` first, and is still kept as written.
+
+    Unit test: a cassette matches on method and URI, not on the schema in the request body.
+    """
+    refs: dict[str, JsonSchema] = {'x': {'$ref': '#/$defs/X'}, 'y': {'$ref': '#/$defs/Y'}}
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {**{name: refs[name] for name in order}, 'guard': {'not': {'$ref': '#/$defs/X'}}},
+        '$defs': {
+            'X': {'type': 'object', 'properties': {'self': refs['x'], 'y': refs['y']}},
+            'Y': {'type': 'object', 'properties': {'x': refs['x'], 'n': {'type': 'integer', 'minimum': 0}}},
+        },
+    }
+
+    walked = _DropMinimumTransformer(schema).walk()
+
+    validator = validator_for(walked)(walked)
+    assert validator.is_valid({'guard': {'y': {'n': -1}}})
+    assert not validator.is_valid({'guard': {'y': {'n': 1}}})
+
+
+@pytest.mark.parametrize(
+    'keyword,value',
+    [('title', 'N'), ('$comment', 'N'), ('examples', 'N'), ('discriminator', {'propertyName': 's'})],
+)
+def test_inline_defs_makes_no_as_written_copy_where_only_an_annotation_is_dropped(keyword: str, value: object):
+    """A definition whose only change is a dropped annotation accepts the same values, so one copy serves.
+
+    Not a VCR test: a cassette matches on method and URI, not on the schema in the request body.
+    """
+
+    class _DropAnnotationTransformer(InlineDefsJsonSchemaTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            schema.pop(keyword, None)
+            return schema
+
+    ref: JsonSchema = {'$ref': '#/$defs/N'}
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': ref, 'b': {'not': ref}},
+        '$defs': {'N': {keyword: value, 'type': 'object', 'properties': {'s': ref}}},
+    }
+
+    walked = _DropAnnotationTransformer(schema).walk()
+
+    node: JsonSchema = {'type': 'object', 'properties': {'s': ref}}
+    assert walked == {
+        '$defs': {'N': node, 'root': {'type': 'object', 'properties': {'a': node, 'b': {'not': ref}}}},
+        '$ref': '#/$defs/root',
+    }
+
+
+@pytest.mark.parametrize('name', ['title', '$comment', 'examples', 'discriminator'])
+def test_inline_defs_keeps_as_written_a_definition_that_loses_a_property_named_like_an_annotation(name: str):
+    """A property named `title`, `$comment`, `examples` or `discriminator` isn't the annotation, so
+    losing it makes the copy.
+
+    Not a VCR test: a cassette matches on method and URI, not on the schema in the request body.
+    """
+
+    class _DropPropertyTransformer(InlineDefsJsonSchemaTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            schema.get('properties', {}).pop(name, None)
+            return schema
+
+    ref: JsonSchema = {'$ref': '#/$defs/N'}
+    node: JsonSchema = {'type': 'object', 'properties': {name: {'type': 'string'}, 's': ref}}
+    schema: JsonSchema = {'type': 'object', 'properties': {'a': ref, 'b': {'not': ref}}, '$defs': {'N': node}}
+
+    walked = _DropPropertyTransformer(schema).walk()
+
+    assert walked['$defs']['root']['properties']['b'] == {'not': {'$ref': '#/$defs/N_as_written'}}
+    assert name in walked['$defs']['N_as_written']['properties']
+
+
+def test_inline_defs_keeps_the_other_keywords_of_a_ref_under_not_that_already_resolves():
+    """A `$ref` with keywords beside it means both, so it stays rather than having them replace the definition's.
+
+    Not a VCR test: a cassette matches on method and URI, not on the schema in the request body.
+    """
+    node: JsonSchema = {
+        'type': 'object',
+        'properties': {'a': {'type': 'integer', 'minimum': 0}, 'next': {'$ref': '#/$defs/Node'}},
+        'required': ['a'],
+    }
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'n': {'$ref': '#/$defs/Node'}, 'guard': {'not': {'$ref': '#/$defs/Node', 'required': ['b']}}},
+        '$defs': {'Node': node},
+    }
+
+    walked = _DropMinimumTransformer(schema).walk()
+
+    validator = validator_for(walked)(walked)
+    assert validator.is_valid({'guard': {'a': 1}})
+    assert validator.is_valid({'guard': {'b': 1}})
+    assert not validator.is_valid({'guard': {'a': 1, 'b': 1}})
+
+
+def test_inline_defs_as_written_name_does_not_decode_to_another_definition():
+    """A `%` in the name of the as-written copy would let its `$ref` name a definition that is spelled decoded.
+
+    Not a VCR test: a cassette matches on method and URI, not on the schema in the request body.
+    """
+    node: JsonSchema = {
+        'type': 'object',
+        'properties': {'n': {'type': 'integer', 'minimum': 0}, 'next': {'$ref': '#/$defs/N%20'}},
+    }
+    schema: JsonSchema = {
+        'type': 'object',
+        'properties': {'n': {'$ref': '#/$defs/N%20'}, 'guard': {'not': {'$ref': '#/$defs/N%20'}}},
+        '$defs': {'N%20': node, 'N _as_written': {'type': 'string'}},
+    }
+
+    walked = _DropMinimumTransformer(schema).walk()
+
+    assert walked['$defs']['root']['properties']['guard'] == {'not': {'$ref': '#/$defs/N_20_as_written'}}
+    assert walked['$defs']['N_20_as_written']['properties']['n'] == {'type': 'integer', 'minimum': 0}
+
+
+def test_inline_defs_numbers_clashing_as_written_names_without_restarting_the_count():
+    """Each name that clashes on the same base continues the count, past a numbered name the schema already uses.
+
+    Not a VCR test: how often the walk looks a name up isn't visible in a request.
+    """
+    lookups: list[int] = []
+
+    class Definitions(dict[str, 'JsonSchema | bool']):
+        def __contains__(self, name: object) -> bool:
+            lookups.append(1)
+            return super().__contains__(name)
+
+    def walk(count: int) -> JsonSchema:
+        # Names that differ only in `%` and `_` share the base of their as-written name.
+        names = [''.join(chars) for chars in islice(product('_%', repeat=8), count)]
+        defs: dict[str, JsonSchema] = {
+            name: {'type': 'object', 'properties': {'s': {'$ref': f'#/$defs/{name}'}, 'n': {'minimum': 0}}}
+            for name in names
+        }
+        props: JsonSchema = {f'p{index}': {'$ref': f'#/$defs/{name}'} for index, name in enumerate(names)}
+        props['guard'] = {'not': {'anyOf': [{'$ref': f'#/$defs/{name}'} for name in names]}}
+        defs['_' * 8 + '_as_written_2'] = {'type': 'string'}
+        transformer = _DropMinimumTransformer({'type': 'object', 'properties': props, '$defs': defs})
+        transformer.defs = Definitions(transformer.defs)
+        lookups.clear()
+        return transformer.walk()
+
+    walked = walk(3)
+    base = '#/$defs/' + '_' * 8 + '_as_written'
+    refs = [ref['$ref'] for ref in walked['$defs']['root']['properties']['guard']['not']['anyOf']]
+    assert refs == [base, f'{base}_3', f'{base}_4']
+
+    walk(40)
+    few = len(lookups)
+    walk(160)
+    assert len(lookups) < 6 * few
+
+
+def test_inline_defs_transform_can_read_the_input_definitions_from_self_schema():
+    """While the walk runs, `self.schema` keeps the `$defs` of the schema it was given when no `$ref` dangles.
+
+    Unit test: a transformer's view of `self.schema` while it walks isn't visible in a request.
+    """
+
+    class _IndexingTransformer(_DropMinimumTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            assert 'Node' in self.schema['$defs']
+            return super().transform(schema)
+
+    class _CountingTransformer(_DropMinimumTransformer):
+        def transform(self, schema: JsonSchema) -> JsonSchema:
+            if schema.get('type') == 'object':
+                schema['description'] = f'{len(self.schema.get("$defs", {}))} defs'
+            return super().transform(schema)
+
+    node: JsonSchema = {
+        'type': 'object',
+        'properties': {
+            'n': {'type': 'integer', 'minimum': 0},
+            'next': {'$ref': '#/$defs/Node'},
+            'child': {'not': {'$ref': '#/$defs/Node'}},
+        },
+    }
+    schema: JsonSchema = {'type': 'object', 'properties': {'root': {'$ref': '#/$defs/Node'}}, '$defs': {'Node': node}}
+
+    counted = _CountingTransformer(deepcopy(schema), strict=True).walk()
+    assert counted['$defs']['root']['description'] == counted['$defs']['Node']['description'] == '1 defs'
+
+    indexed = _IndexingTransformer(deepcopy(schema), strict=True).walk()
+    assert indexed['$defs']['Node']['properties']['child'] == {'not': {'$ref': '#/$defs/Node_as_written'}}
+
+
+def test_inline_defs_second_pass_copies_do_not_grow_with_the_nesting_depth():
+    """Telling whether `transform()` changed a node doesn't copy what is nested below it.
+
+    Unit test: how many copies the walk makes isn't visible in a request.
+    """
+    copies: list[int] = []
+
+    class Leaf:
+        def __deepcopy__(self, memo: dict[int, object]) -> Leaf:
+            copies.append(1)
+            return Leaf()
+
+    def count_copies(depth: int) -> int:
+        nested: JsonSchema = {'type': 'string', 'default': Leaf()}
+        for _ in range(depth):
+            nested = {'type': 'object', 'additionalProperties': nested}
+        node: JsonSchema = {'type': 'object', 'properties': {'next': {'$ref': '#/$defs/Node'}}}
+        refs: JsonSchema = {'node': {'$ref': '#/$defs/Node'}, 'guard': {'not': {'$ref': '#/$defs/Node'}}}
+        copies.clear()
+        InlineDefsJsonSchemaTransformer(
+            {'type': 'object', 'properties': {'deep': nested, **refs}, '$defs': {'Node': node}}
+        ).walk()
+        return len(copies)
+
+    assert count_copies(5) == count_copies(50)
+
+
+def test_inline_defs_finding_the_definitions_that_lead_to_a_changed_one_grows_with_their_number(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A chain of definitions is followed once, not once per link.
+
+    Unit test: how often the walk hashes a definition's name isn't visible in a request.
+    """
+    hashes: list[int] = []
+
+    class Name(str):
+        def __hash__(self) -> int:
+            hashes.append(1)
+            return str.__hash__(self)
+
+    def counted_definition_key(ref: str, names: Container[str]) -> str:
+        return Name(definition_key(ref, names))
+
+    monkeypatch.setattr('pydantic_ai._json_schema.definition_key', counted_definition_key)
+
+    def count_hashes(length: int) -> int:
+        defs: dict[str, JsonSchema] = {
+            'D0': {'type': 'object', 'properties': {'self': {'$ref': '#/$defs/D0'}, 'n': {'minimum': 0}}}
+        }
+        for index in range(1, length):
+            refs = {'self': {'$ref': f'#/$defs/D{index}'}, 'previous': {'$ref': f'#/$defs/D{index - 1}'}}
+            defs[f'D{index}'] = {'type': 'object', 'properties': refs}
+        props: JsonSchema = {f'p{index}': {'$ref': f'#/$defs/D{index}'} for index in range(length)}
+        hashes.clear()
+        _DropMinimumTransformer(
+            {'type': 'object', 'properties': {**props, 'guard': {'not': {'$ref': '#/$defs/D0'}}}, '$defs': defs}
+        ).walk()
+        return len(hashes)
+
+    assert count_hashes(160) < 6 * count_hashes(40)
 
 
 @pytest.mark.parametrize(('type_', 'keyword'), [('object', 'propertyNames'), ('array', 'contains')])

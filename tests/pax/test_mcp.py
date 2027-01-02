@@ -728,7 +728,11 @@ async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
     script, pid_file = write_server(tmp_path)
     store = MCPStore(tmp_path / 'config', workspace=tmp_path)
     servers = MCPServers(store)
-    store.put('local', StdioServer(type='stdio', command=sys.executable, args=[str(script)]))
+    # A start that times out while connecting never lists tools, so a slow runner must not reach the 5s default.
+    store.put(
+        'local',
+        StdioServer(type='stdio', command=sys.executable, args=[str(script)], timeout=READINESS_WAIT_TIMEOUT),
+    )
     # Hold tools/list after the stdio toolset has been entered.
     list_tools_started = anyio.Event()
 
@@ -740,7 +744,8 @@ async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
 
     if cancel_with == 'task':
         start = asyncio.create_task(servers.start('local'))
-        await list_tools_started.wait()
+        with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+            await list_tools_started.wait()
         start.cancel()
         with pytest.raises(asyncio.CancelledError):
             await start
@@ -748,7 +753,8 @@ async def test_cancelling_start_during_list_tools_closes_the_entered_toolset(
         # Level-triggered: every await in the scope, the close included unless shielded, is cancelled.
         async with anyio.create_task_group() as group:
             group.start_soon(servers.start, 'local')
-            await list_tools_started.wait()
+            with anyio.fail_after(READINESS_WAIT_TIMEOUT):
+                await list_tools_started.wait()
             group.cancel_scope.cancel()
 
     assert_exited(pid_file)

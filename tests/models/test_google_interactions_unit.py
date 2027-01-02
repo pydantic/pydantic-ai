@@ -413,29 +413,31 @@ def test_sampling_params_by_route(model_name: str, google_cloud: bool, ignores_s
 
 
 @pytest.mark.parametrize(
-    ('model_name', 'sent'),
+    ('model_name', 'google_cloud', 'sent'),
     [
-        ('gemini-3.5-flash', True),
-        ('gemini-3.5-flash-lite', True),
-        ('gemini-3.6-flash', False),
+        ('gemini-3.5-flash', True, True),
+        ('gemini-3.5-flash-lite', True, True),
+        ('gemini-3.6-flash', True, False),
+        ('gemini-helium', True, False),
+        ('gemini-helium', False, False),
     ],
 )
-async def test_sampling_params_cloud_generation_config(
-    model_name: str, sent: bool, mock_google: MockGoogle, allow_model_requests: None
+async def test_sampling_params_generation_config(
+    model_name: str, google_cloud: bool, sent: bool, mock_google: MockGoogle, allow_model_requests: None
 ):
     """On Google Cloud the 3.5 models keep sending the sampling parameters; from 3.6 on they are omitted.
 
-    Driven through `model_request` with the mock transport, so the cells pin the request that
+    `gemini-helium` omits them on Google Cloud and on the Gemini API. Driven through `model_request` with the mock transport, so the cells pin the request that
     leaves the model rather than the builder alone. No recording was made for this test, so a
     mock transport answers instead of a cassette.
     """
-    model = GoogleInteractionsModel(
-        model_name,
-        provider=GoogleCloudProvider(
-            api_key='test-key',
-            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle), timeout=30),
-        ),
+    http_client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_google.handle), timeout=30)
+    provider = (
+        GoogleCloudProvider(api_key='test-key', http_client=http_client)
+        if google_cloud
+        else GoogleProvider(api_key='test-key', http_client=http_client)
     )
+    model = GoogleInteractionsModel(model_name, provider=provider)
     await model_request(
         model,
         [ModelRequest.user_text_prompt('Hello')],
