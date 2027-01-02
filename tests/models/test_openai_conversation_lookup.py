@@ -867,29 +867,6 @@ def _cut_off_turn(
     )
 
 
-def _final_message_stream() -> httpx2.Response:
-    message_item = _FINAL_MESSAGE_JSON['output'][0]
-    events: list[dict[str, Any]] = [
-        {'type': 'response.created', 'response': {**_FINAL_MESSAGE_JSON, 'status': 'in_progress', 'output': []}},
-        {'type': 'response.output_item.added', 'output_index': 0, 'item': {**message_item, 'content': []}},
-        {
-            'type': 'response.output_text.delta',
-            'output_index': 0,
-            'item_id': message_item['id'],
-            'content_index': 0,
-            'delta': 'done',
-            'logprobs': [],
-        },
-        {'type': 'response.output_item.done', 'output_index': 0, 'item': message_item},
-        {'type': 'response.completed', 'response': _FINAL_MESSAGE_JSON},
-    ]
-    return httpx2.Response(
-        200,
-        content=_sse(*({**event, 'sequence_number': i} for i, event in enumerate(events))),
-        headers={'content-type': 'text/event-stream'},
-    )
-
-
 async def _continue_after_cut_off(
     transport: _ConversationTransport,
     *,
@@ -964,8 +941,28 @@ async def test_openai_previous_response_id_auto_resends_a_refused_streamed_reque
 
     A mock transport stands in for a cassette: no real provider drops a stream on demand.
     """
+    message_item = _FINAL_MESSAGE_JSON['output'][0]
+    events: list[dict[str, object]] = [
+        {'type': 'response.created', 'response': {**_FINAL_MESSAGE_JSON, 'status': 'in_progress', 'output': []}},
+        {'type': 'response.output_item.added', 'output_index': 0, 'item': {**message_item, 'content': []}},
+        {
+            'type': 'response.output_text.delta',
+            'output_index': 0,
+            'item_id': message_item['id'],
+            'content_index': 0,
+            'delta': 'done',
+            'logprobs': [],
+        },
+        {'type': 'response.output_item.done', 'output_index': 0, 'item': message_item},
+        {'type': 'response.completed', 'response': _FINAL_MESSAGE_JSON},
+    ]
+    final_message_stream = httpx2.Response(
+        200,
+        content=_sse(*({**event, 'sequence_number': i} for i, event in enumerate(events))),
+        headers={'content-type': 'text/event-stream'},
+    )
     transport = _ConversationTransport(
-        turns=[_cut_off_turn('text'), _refusal('not-stored'), _final_message_stream()], conversation_items=[]
+        turns=[_cut_off_turn('text'), _refusal('not-stored'), final_message_stream], conversation_items=[]
     )
 
     assert await _continue_after_cut_off(transport, stream=True) == 'done'
