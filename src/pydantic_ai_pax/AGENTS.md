@@ -352,7 +352,7 @@ threshold math or an orchestrator in Pax. Register the usage gauge after the
 chain so yellow means the compacted request still exceeds the threshold.
 With `native` on and `summarization`, `NativeFirst` (core `NativeCompaction`) leads the
 automatic chain. `/compact` without a focus first runs it through `host.conversation.compact_history`, not
-`compact_now`, so the provider's request carries the conversation's tools and prompt cache. That agent also holds
+`compact_now`, so the provider's request can read the conversation's prompt cache. That agent also holds
 the automatic chain, so `_NATIVE_ONLY` makes `NativeFirst` raise `_NotNative` when it declines, fails, or saves
 nothing, ending that compaction before the automatic chain runs; `/compact` then runs its explicit chain.
 Otherwise `/compact` drives the chain without the judge, regardless of threshold, keeps the result only

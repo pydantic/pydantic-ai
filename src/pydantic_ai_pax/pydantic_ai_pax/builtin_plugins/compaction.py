@@ -868,7 +868,7 @@ class CompactionPlugin(Plugin[CompactionSettings]):
     async def _compact_natively(self, before: list[ModelMessage], model: Model | str) -> str | None:
         """`/compact` with the provider's compaction, or `None` to leave it to the chain.
 
-        It runs through the conversation's agent, so the request reads the prompt cache its last turn wrote.
+        It runs through the conversation's agent, so the request can read the prompt cache its last turn wrote.
         """
         if not (_native(self.settings) and _compacts_natively(model)):
             return None

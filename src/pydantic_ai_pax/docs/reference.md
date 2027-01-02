@@ -3421,8 +3421,8 @@ to the current model unless `summarization_model` selects another.
 
 On a model that compacts on demand (the OpenAI Responses API on OpenAI and Azure OpenAI, and Anthropic's Claude
 models that do), core's [`NativeCompaction`](../../../docs/capabilities/compaction.md) comes first: the provider
-compacts the history in one request sent with the conversation's own settings, tools and instructions, so it reads
-the prompt cache, and replaces it with an opaque compaction, keeping only the turn being answered rather than
+compacts the history in one request that follows the request about to be sent, so it can read the prompt cache
+([what goes along on OpenAI](../../../docs/models/openai.md#prompt-cache-on-compaction-requests)), and replaces it with an opaque compaction, keeping only the turn being answered rather than
 `protected_tokens`. Anywhere else, on a provider error, with `/compact` and a focus, or
 with `native` set to `false`, the chain above runs instead.
 

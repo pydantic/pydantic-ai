@@ -1895,8 +1895,8 @@ conversation's log whatever the strategy, also with `compaction` off. A saved `r
 build without it keeps the others). `sliding_window` is saved as `truncation`, its earlier name,
 which every build reads. With `summarization` and `native` on (the default, tagged
 `compaction-native`), core `NativeCompaction` leads the chain, and `/compact` without a focus first runs it
-through `host.conversation.compact_history`, so the provider's compaction request reads the conversation's
-prompt cache; it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
+through `host.conversation.compact_history`, so the provider's compaction request can read the conversation's
+prompt cache ([what goes along on OpenAI](../../docs/models/openai.md#prompt-cache-on-compaction-requests)); it declines on a model without `supports_compaction_on_demand`, a `FallbackModel`, or a focus,
 and a provider error falls back to the summary. With `summarization` and `in_context` on (off by default, tagged
 `compaction-in-context`), harness `InContextCompaction` comes just before the summary in the automatic chain, so the
 conversation's model writes the record from its own cached request; `/compact` leaves it out, so a focus still
