@@ -11,11 +11,7 @@ import dataclasses
 from typing import TypeGuard, TypeVar, overload
 
 from pydantic_ai._enqueue import PendingMessage, UnitSideEffects
-from pydantic_ai.durable_exec._capability_operation import (
-    CapabilityOperationResult,
-    ModelRequestContextProjection,
-    _ModelRequestContextResult,  # pyright: ignore[reportPrivateUsage]
-)
+from pydantic_ai.durable_exec._capability_operation import CapabilityOperationResult
 from pydantic_ai.durable_exec._toolset import _CarriesSideEffects  # pyright: ignore[reportPrivateUsage]
 from pydantic_ai.messages import (
     EnqueuedMessagesEvent,
@@ -34,8 +30,6 @@ _T = TypeVar('_T')
 _CARRIERS: tuple[tuple[type, tuple[str, ...]], ...] = (
     (ModelRequest, ('parts',)),
     (EnqueuedMessagesEvent, ('messages', 'parts')),
-    (_ModelRequestContextResult, ('messages', 'appended_messages')),
-    (ModelRequestContextProjection, ('messages',)),
     (CapabilityOperationResult, ('side_effects',)),
     # A tool result with content writes itself through its declared types, so is already flat, and holds the tool's own
     # return value, which is never searched.
@@ -54,27 +48,20 @@ def _is_tuple(value: object) -> TypeGuard[tuple[object, ...]]:
     return isinstance(value, tuple)
 
 
-def _is_operation_result(value: object) -> TypeGuard[CapabilityOperationResult[object]]:
-    return isinstance(value, CapabilityOperationResult)
+@overload
+def flatten_unknown(value: list[_T]) -> list[_T]: ...
 
 
 @overload
-def flatten_unknown(value: list[_T], *, request_context_result: bool = False) -> list[_T]: ...
+def flatten_unknown(value: _T) -> _T: ...
 
 
-@overload
-def flatten_unknown(value: _T, *, request_context_result: bool = False) -> _T: ...
-
-
-def flatten_unknown(value: object, *, request_context_result: bool = False) -> object:
+def flatten_unknown(value: object) -> object:
     """`value` as it goes into a Temporal payload, with each unknown part and event in it replaced by its flat form.
 
     `value` is a framework carrier or a list of them; anything else is returned as is. Only what holds an unknown object
     is copied, so the live objects are left as they are and everything else is written as before. A replaced object is a
     plain dict, so the result is only for the payload converter.
-
-    With `request_context_result`, `value` is the result of an operation declared to return a request context, whose
-    value is searched too.
     """
     if isinstance(value, UnknownCapabilityPart | UnknownCustomEvent | UnknownCapabilityEvent):
         # The field values themselves, so the payload converter writes each one as it would under `data`.
@@ -83,18 +70,16 @@ def flatten_unknown(value: object, *, request_context_result: bool = False) -> o
     if _is_list(value):
         flattened = [flatten_unknown(item) for item in value]
         return flattened if any(new is not old for new, old in zip(flattened, value)) else value
-    return _flatten_carrier(value, request_context_result=request_context_result)
+    return _flatten_carrier(value)
 
 
-def _flatten_carrier(value: object, *, request_context_result: bool) -> object:
+def _flatten_carrier(value: object) -> object:
     """A copy of the framework carrier `value` with what it holds flattened, or `value` itself if that changes nothing."""
     for carrier, names in _CARRIERS:
         if isinstance(value, carrier):
             break
     else:
         return value
-    if request_context_result and _is_operation_result(value):
-        names = ('value', *names)
     changed: dict[str, object] = {}
     for name in names:
         held = getattr(value, name)

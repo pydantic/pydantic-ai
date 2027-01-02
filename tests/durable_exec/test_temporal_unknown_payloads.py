@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import NamedTuple, TypeGuard
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, with_config
 
 from pydantic_ai import Agent, BinaryContent, FunctionToolset, ModelRetry, RunContext, RunUsage, ToolDefinition
 from pydantic_ai._enqueue import PendingMessage
@@ -52,6 +52,7 @@ with try_import() as imports_successful:
         CapabilityOperationParams,
         CapabilityOperationResult,
         ModelRequestContextProjection,
+        _HistoryObjects,  # pyright: ignore[reportPrivateUsage]
         _ModelRequestContextResult,  # pyright: ignore[reportPrivateUsage]
         capability_operation_result_type,
         collect_capability_operations,
@@ -433,38 +434,97 @@ async def test_unknown_part_in_operation_arguments_and_result(data: dict[str, ob
 
 @dataclass
 class Hooked(AbstractCapability[None]):
+    """A durable hook that increments the `attempt` of the first part, only when it's positive."""
+
     id: str | None = 'hooked'
+    received: list[object] = field(default_factory=list[object])
 
     @durable_operation('before_request')
     async def before_model_request(
         self, ctx: RunContext[None], request_context: ModelRequestContext
     ) -> ModelRequestContext:
+        part = request_context.messages[0].parts[0]
+        self.received.append(part)
+        attempt: int = getattr(part, 'attempt', 0)
+        setattr(part, 'attempt', attempt + (attempt > 0))
         return request_context
 
 
-@pytest.mark.parametrize('data', [{'attempt': 2}, None], ids=['payload', 'no-payload'])
-async def test_unknown_part_through_a_model_request_hook(data: dict[str, object] | None) -> None:
-    """Not a VCR test: it runs a hook's activity in-process on a `TestModel`, which talks to no provider."""
-    part = unknown_part(data)
-    projection = ModelRequestContextProjection(
-        messages=[ModelRequest(parts=[part])],
+@contextmanager
+def lenient_receiver_class() -> Generator[None]:
+    """Register a part class that ignores keys it doesn't know."""
+
+    @dataclass(kw_only=True)
+    class Part(DataCapabilityPart, namespace='tests', name='unknown_payload_part', tag='unknown_payload_part'):
+        attempt: int = 0
+
+    try:
+        yield
+    finally:
+        CAPABILITY_PART_TYPES.pop(PART_KIND, None)
+
+
+def hook_projection(messages: list[ModelMessage]) -> ModelRequestContextProjection:
+    return ModelRequestContextProjection(
+        messages=messages,
         model_settings=None,
         model_request_parameters=ModelRequestParameters(),
         model_id=None,
         streaming=False,
     )
+
+
+async def test_a_model_request_hook_changes_a_part_only_its_worker_knows() -> None:
+    """Not a VCR test: it runs a hook's activity in-process on a `TestModel`, which talks to no provider."""
+    part = unknown_part({'attempt': 2})
+    messages: list[ModelMessage] = [ModelRequest(parts=[part])]
+    live = ModelRequestContext(
+        model=TestModel(),
+        messages=messages,
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+    )
+    given = _HistoryObjects.of(messages)
     capability = Hooked()
     durability = temporal_durability(capability)
-    current = projection
-    for _ in range(2):
-        wire, deps = dump_operation(durability, capability, 'before_request', {'request_context': current})
+    projection = ModelRequestContextProjection.from_context(live)
+    wire, deps = dump_operation(durability, capability, 'before_request', {'request_context': projection})
+    result_type = capability_operation_result_type(_ModelRequestContextResult)
+
+    with lenient_receiver_class():
         result = await run_operation(durability, 'before_request', wire, deps)
-        loaded = carry(result, capability_operation_result_type(_ModelRequestContextResult))
-        current = TypeAdapter(CapabilityOperationResult[_ModelRequestContextResult]).validate_python(loaded).value
-        [received] = current.messages[0].parts
-        assert isinstance(received, UnknownCapabilityPart)
-        assert received.data == data
-    assert projection.messages[0].parts[0] is part
+        payloads = PydanticAIPayloadConverter().to_payloads([result])
+    [loaded] = PydanticAIPayloadConverter().from_payloads(payloads, [result_type])
+    value = TypeAdapter(CapabilityOperationResult[_ModelRequestContextResult]).validate_python(loaded).value
+    value.apply_to_history(live, given)
+
+    assert live.messages[0].parts[0] is part
+    assert part.data == {'attempt': 2}
+
+
+async def test_a_model_request_hook_is_sent_and_returns_as_it_is() -> None:
+    """Not a VCR test: it runs a hook's activity in-process on a `TestModel`, which talks to no provider."""
+    projection = hook_projection([ModelRequest(parts=[unknown_part({'attempt': 2})])])
+    capability = Hooked()
+    durability = temporal_durability(capability)
+    wire, deps = dump_operation(durability, capability, 'before_request', {'request_context': projection})
+    assert wire.arguments['request_context'] is projection
+
+    with lenient_receiver_class():
+        result = await run_operation(durability, 'before_request', wire, deps)
+
+    assert is_operation_result(result)
+    value = result.value
+    assert isinstance(value, _ModelRequestContextResult)
+    assert value.messages[0].parts[0] is capability.received[0]
+
+
+def test_a_class_that_rejects_the_payload_fails_to_load() -> None:
+    """Not a VCR test: it exercises Temporal's payload converter, which talks to no provider."""
+    messages: list[ModelMessage] = [ModelRequest(parts=[unknown_part({'attempt': 'many'})])]
+
+    with receiver_classes(), pytest.raises(ValidationError, match='attempt'):
+        carry_request(messages)
 
 
 @pytest.mark.parametrize(
@@ -500,14 +560,7 @@ async def test_operation_values_are_sent_as_they_are(name: str, value: object, a
 async def test_other_annotations_are_sent_as_they_are(name: str) -> None:
     """Not a VCR test: it runs an activity in-process on a `TestModel`, which talks to no provider."""
     messages: list[ModelMessage] = [ModelRequest(parts=[unknown_part({'attempt': 2})])]
-    # Only the declared type of a model request hook's parameter and result gets the flat form, not a projection itself.
-    projection = ModelRequestContextProjection(
-        messages=messages,
-        model_settings=None,
-        model_request_parameters=ModelRequestParameters(),
-        model_id=None,
-        streaming=False,
-    )
+    projection = hook_projection(messages)
     values: dict[str, object] = {'message_sequence': messages, 'message_dict': {'a': messages}}
     value = values.get(name, projection)
     capability = Shapes()

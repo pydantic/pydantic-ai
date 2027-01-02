@@ -260,8 +260,6 @@ class _CapabilityOperationTransport(
     def __init__(self, durability: TemporalDurability[Any], declaration: CapabilityMethodDeclaration) -> None:
         self._durability = durability
         self._message_list_parameters = declaration._message_list_parameters  # pyright: ignore[reportPrivateUsage]
-        self._model_request_parameter = declaration.model_request_parameter
-        self.returns_model_request_context = declaration.returns_model_request_context
         self.result_type = capability_operation_result_type(declaration.result_type)
 
     def dump(self, params: CapabilityOperationParams) -> tuple[_CapabilityOperationParams, Any]:
@@ -269,9 +267,7 @@ class _CapabilityOperationTransport(
             _CapabilityOperationParams(
                 # An argument goes out flat only where its reader is known to take that form.
                 arguments={
-                    name: flatten_unknown(value)
-                    if name in self._message_list_parameters or name == self._model_request_parameter
-                    else value
+                    name: flatten_unknown(value) if name in self._message_list_parameters else value
                     for name, value in params.arguments.items()
                 },
                 serialized_run_context=self._durability.run_context_type.serialize_run_context(params.run_context),
