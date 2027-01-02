@@ -35,6 +35,7 @@ from pydantic_ai import (
     RetryInfo,
     RunContext,
     TextPart,
+    Tool,
     ToolApproved,
     ToolCallPart,
     ToolReturnPart,
@@ -44,7 +45,6 @@ from pydantic_ai import (
 )
 from pydantic_ai._agent_graph import AgentNode, UserPromptNode
 from pydantic_ai._genai_prices import best_effort_price, calculate_price_for_usage
-from pydantic_ai._usage_reservations import reserved_requests
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CompactionRequest,
@@ -1716,6 +1716,30 @@ async def test_tool_calls_limit_is_exact_across_runs_sharing_usage(
     await _assert_no_tool_calls_reserved(usage)
 
 
+@pytest.mark.parametrize(('tool_calls_limit', 'expected'), [(5, 2), (None, 0)])
+async def test_reserved_tool_calls_counts_calls_in_flight(tool_calls_limit: int | None, expected: int) -> None:
+    """`RunUsage.reserved_tool_calls` counts a limited run's calls in flight, and stays out of copies and stored usage.
+
+    Not a VCR test: it pins the framework's own reservation bookkeeping, which is deterministic and
+    provider-independent, and reads the usage in the middle of a tool call.
+    """
+    both_running = asyncio.Barrier(2)
+    seen: list[tuple[int, int]] = []
+
+    async def read(ctx: RunContext[object]) -> None:
+        await both_running.wait()
+        seen.append((ctx.usage.tool_calls, ctx.usage.reserved_tool_calls))
+        assert deepcopy(ctx.usage).reserved_tool_calls == 0
+        assert 'reserved_tool_calls' not in TypeAdapter(RunUsage).dump_python(ctx.usage)
+        await both_running.wait()
+
+    agent = Agent(TestModel(), tools=[Tool(read, name='first'), Tool(read, name='second')])
+    usage = RunUsage()
+    await agent.run('Go', usage=usage, usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit))
+    assert seen == [(0, expected), (0, expected)]
+    assert (usage.tool_calls, usage.reserved_tool_calls) == (2, 0)
+
+
 async def test_tool_call_counted_inside_another_keeps_its_reservation() -> None:
     """A delegate's own counted call releases only its own reservation, not the delegating call's.
 
@@ -2529,7 +2553,7 @@ async def test_failed_request_releases_its_reservation(failure: BaseException) -
     with pytest.raises(type(failure)):
         await Agent(FunctionModel(model)).run('Go', usage=usage, usage_limits=UsageLimits(request_limit=1))
     assert usage.requests == 0
-    assert reserved_requests(usage) == 0
+    assert usage.reserved_requests == 0
     await _assert_no_requests_reserved(usage)
 
 
@@ -2595,7 +2619,7 @@ async def test_in_flight_request_stays_out_of_usage_and_the_serialized_run_conte
                     deepcopy(ctx.usage),
                     deepcopy(serialized['usage']),
                     serialized['usage_limits'],
-                    reserved_requests(ctx.usage),
+                    ctx.usage.reserved_requests,
                 )
             )
             return await handler(request_context)
@@ -2607,4 +2631,4 @@ async def test_in_flight_request_stays_out_of_usage_and_the_serialized_run_conte
     assert reserved == 1
     assert serialized_usage == RunUsage()
     assert serialized_limits == UsageLimits(request_limit=4)
-    assert reserved_requests(usage) == 0
+    assert usage.reserved_requests == 0
