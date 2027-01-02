@@ -666,6 +666,77 @@ class TestBuildSchemaTypes:
             Agent.from_spec(short_form_object, custom_capability_types=[WeightsWithFlag])
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_app_types_named_like_agent_spec_definitions_capability_schema(self):
+        """App types named `ModelSettings` or `CapabilitySpec` leave the agent spec's own definitions intact.
+
+        Not a VCR test: schema generation and `Agent.from_spec` run before any model request.
+        """
+
+        class ModelSettings(TypedDict, total=False):
+            temperature_bias: float
+
+        class CapabilitySpec(TypedDict, total=False):
+            label: str
+
+        @dataclass
+        class UsesSettings(AbstractCapability[None]):
+            settings: ModelSettings | None = None
+            spec: CapabilitySpec | None = None
+
+        schema = AgentSpec.model_json_schema_with_capabilities([UsesSettings])
+        validator = validator_for(schema)(schema)
+        specs: list[dict[str, JsonValue]] = [
+            {'model': 'test', 'model_settings': {'temperature': 0.5, 'anthropic_thinking': {'type': 'enabled'}}},
+            {'model': 'test', 'capabilities': [{'PrefixTools': {'prefix': 'p', 'capability': 'WebSearch'}}]},
+            {'model': 'test', 'capabilities': [{'UsesSettings': {'settings': {'temperature_bias': 1.0}}}]},
+            {'model': 'test', 'capabilities': [{'UsesSettings': {'spec': {'label': 'x'}}}]},
+        ]
+        for spec in specs:
+            Agent.from_spec(spec, custom_capability_types=[UsesSettings])
+            assert list(validator.iter_errors(spec)) == []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_app_type_named_like_model_spec_capability_schema(self):
+        """An app type named `ModelSpec` leaves the agent spec's own definition intact.
+
+        Not a VCR test: schema generation and `AgentSpec` validation run before any model request.
+        """
+
+        class ModelSpec(TypedDict, total=False):
+            label: str
+
+        @dataclass
+        class UsesModelSpec(AbstractCapability[None]):
+            spec: ModelSpec | None = None
+
+        schema = AgentSpec.model_json_schema_with_capabilities([UsesModelSpec])
+        spec: dict[str, JsonValue] = {
+            'model': {'name': 'gpt-5', 'provider': 'openai'},
+            'capabilities': [{'UsesModelSpec': {'spec': {'label': 'x'}}}],
+        }
+        AgentSpec.model_validate(spec)
+        assert list(validator_for(schema)(schema).iter_errors(spec)) == []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
+    def test_app_capability_spec_type_without_nested_capabilities_capability_schema(self):
+        """An app type named `CapabilitySpec` keeps its own schema when no capability nests the agent spec's one.
+
+        Not a VCR test: schema generation and `Agent.from_spec` run before any model request.
+        """
+
+        class CapabilitySpec(TypedDict, total=False):
+            label: str
+
+        @dataclass
+        class PrefixTools(AbstractCapability[None]):
+            spec: CapabilitySpec | None = None
+
+        schema = AgentSpec.model_json_schema_with_capabilities([PrefixTools])
+        spec: dict[str, JsonValue] = {'model': 'test', 'capabilities': [{'PrefixTools': {'spec': {'label': 'x'}}}]}
+        Agent.from_spec(spec, custom_capability_types=[PrefixTools])
+        assert list(validator_for(schema)(schema).iter_errors(spec)) == []
+
+    @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_type_checking_only_optional_hint_capability_schema(self):
         """An optional parameter whose hint resolves only under `TYPE_CHECKING` is left out; the others stay.
 
@@ -1249,9 +1320,9 @@ class TestBuildSchemaTypes:
 
     @pytest.mark.skipif(not jsonschema_imports_successful(), reason='jsonschema not installed')
     def test_type_checking_only_hint_definition_name_collision_capability_schema(self):
-        """A parameter type named like a definition the agent spec schema finds by name keeps the name-only entry.
+        """A parameter type named like one of the agent spec schema's own definitions keeps the name-only entry.
 
-        Its definitions would otherwise be renamed, so `model_settings` and nested capabilities would lose their schema.
+        `model_settings` and nested capabilities keep their schema.
         Not a VCR test: schema generation runs before any model request.
         """
 
