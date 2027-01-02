@@ -2199,10 +2199,6 @@ TEST_MODEL_SCHEMAS: dict[str, JsonSchema] = {
         ],
         'discriminator': {'propertyName': 'kind'},
     },
-    'discriminator-tag-required-by-allOf-member': {
-        'oneOf': [{'allOf': [{'type': 'object', 'required': ['kind'], 'additionalProperties': {'type': 'string'}}]}],
-        'discriminator': {'propertyName': 'kind'},
-    },
     'required-outside-properties-in-overlapping-oneOf': {
         'oneOf': [{'type': 'object', 'required': ['x']}, {'type': 'object'}]
     },
@@ -2583,7 +2579,7 @@ def test_test_model_multi_member_one_of_leaves_out_undeclared_required_key():
     Not a VCR test: `TestModel` talks to no provider.
     """
     member: JsonSchema = {'type': 'object', 'required': ['x'], 'additionalProperties': {'type': 'integer'}}
-    schema = _arguments_schema({'oneOf': [member, {'type': 'string'}]}, {})
+    schema = _arguments_schema({'oneOf': [member, {'type': 'object'}]}, {})
     assert _JsonSchemaTestData(schema).generate() == {'field': {'additionalProperty': 0}}
 
 
@@ -2673,13 +2669,163 @@ def test_test_model_multi_member_union_leaves_out_undeclared_required_key(schema
     assert _JsonSchemaTestData(schema).generate() == {}
 
 
-def test_test_model_nullable_any_of_generates_undeclared_required_key():
-    """A nullable object is a single non-null `anyOf` member, so its undeclared required key is still generated.
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param({'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'null'}]}, id='any-of-null'),
+        pytest.param(
+            {
+                '$defs': {'Model': {'type': 'object', 'required': ['x']}},
+                'anyOf': [{'$ref': '#/$defs/Model'}, {'type': 'null'}],
+            },
+            id='optional-model',
+        ),
+        pytest.param({'oneOf': [{'type': 'object', 'required': ['x']}, {'type': 'null'}]}, id='one-of-null'),
+        pytest.param({'anyOf': [{'type': 'object', 'required': ['x']}, False]}, id='false'),
+        pytest.param({'anyOf': [{'type': 'object', 'required': ['x']}, {'const': 1}]}, id='scalar-const'),
+        pytest.param({'anyOf': [{'type': 'object', 'required': ['x']}, {'enum': ['b']}]}, id='scalar-enum'),
+        pytest.param(
+            {'anyOf': [{'type': 'object', 'required': ['x']}, {'type': ['string', 'null']}]}, id='scalar-type-list'
+        ),
+        pytest.param(
+            {'allOf': [{'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'null'}]}]}, id='all-of-nullable'
+        ),
+    ],
+)
+def test_test_model_scalar_rivals_keep_undeclared_required_key(schema: JsonSchema):
+    """Beside members that can't be an object or array, an object member's undeclared required key is generated.
 
     Not a VCR test: `TestModel` talks to no provider.
     """
-    schema: JsonSchema = {'anyOf': [{'type': 'object', 'required': ['x']}, {'type': 'null'}]}
     assert _JsonSchemaTestData(schema).generate() == {'x': 'a'}
+
+
+@pytest.mark.parametrize(
+    'rival',
+    [
+        pytest.param(True, id='true'),
+        pytest.param({}, id='empty'),
+        pytest.param({'const': {}}, id='object-const'),
+        pytest.param({'enum': [['a']]}, id='array-enum'),
+        pytest.param({'type': ['null', 'array']}, id='array-in-type-list'),
+    ],
+)
+def test_test_model_container_rival_leaves_out_undeclared_required_key(rival: JsonSchema | bool):
+    """Beside a member that could be an object or array, an undeclared required key stays absent.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    schema: JsonSchema = {'anyOf': [{'type': 'object', 'required': ['x']}, rival]}
+    assert _JsonSchemaTestData(schema).generate() == {}
+
+
+def test_test_model_pattern_properties_leave_out_undeclared_required_key():
+    """With `patternProperties`, an undeclared required key stays absent, also in the additional values.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    schema: JsonSchema = {
+        'type': 'object',
+        'required': ['x'],
+        'patternProperties': {'^add': {'maxProperties': 0}},
+        'additionalProperties': {'type': 'object', 'required': ['y']},
+    }
+    assert _JsonSchemaTestData(schema).generate() == {'additionalProperty': {}}
+
+
+_NESTED_NODE: JsonSchema = {'type': 'object', 'required': ['c'], 'additionalProperties': {'$ref': '#/$defs/N'}}
+_ANY_OBJECT: JsonSchema = {'type': 'object'}
+_NEEDS_X: JsonSchema = {'type': 'object', 'required': ['x']}
+_X_UNION: JsonSchema = {'anyOf': [_NEEDS_X, _ANY_OBJECT]}
+
+
+@pytest.mark.parametrize(
+    'schema',
+    [
+        pytest.param(
+            {'$defs': {'N': _NESTED_NODE}, 'anyOf': [{'$ref': '#/$defs/N'}, _ANY_OBJECT]}, id='recursive-any-of'
+        ),
+        pytest.param(
+            {
+                '$defs': {
+                    'N': {
+                        'type': 'object',
+                        'required': ['c'],
+                        'additionalProperties': {'anyOf': [{'$ref': '#/$defs/N'}, {'type': 'null'}]},
+                    }
+                },
+                '$ref': '#/$defs/N',
+            },
+            id='nullable-recursion',
+        ),
+        pytest.param({'oneOf': [_NEEDS_X, _ANY_OBJECT]}, id='overlapping-one-of'),
+        pytest.param(
+            {
+                'type': 'object',
+                'properties': {'id': {'type': 'integer'}},
+                'anyOf': [{'type': 'object', 'required': ['id']}, _ANY_OBJECT],
+            },
+            id='declared-beside-any-of',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'anyOf': [
+                    {'type': 'object', 'required': ['x', 'a'], 'propertyNames': {'const': 'x'}},
+                    {'type': 'object', 'maxProperties': 0},
+                ],
+            },
+            id='member-forbids-its-own-required-key',
+        ),
+        pytest.param({'type': 'object', 'unevaluatedProperties': False, **_X_UNION}, id='unevaluated-properties'),
+        pytest.param({'type': 'object', 'dependentSchemas': {'x': False}, **_X_UNION}, id='dependent-schemas'),
+        pytest.param({'type': 'object', 'dependentRequired': {'x': ['z']}, **_X_UNION}, id='dependent-required'),
+        pytest.param({'type': 'object', 'if': {'required': ['x']}, 'then': False, **_X_UNION}, id='if-then'),
+        pytest.param(
+            {'$defs': {'R': _X_UNION}, '$ref': '#/$defs/R', 'properties': {'x': {'type': 'integer'}}},
+            id='declared-beside-ref',
+        ),
+        pytest.param({'type': 'object', 'unevaluatedProperties': False, 'allOf': [_X_UNION]}, id='all-of'),
+        pytest.param(
+            {
+                '$defs': {'R': _X_UNION},
+                'type': 'object',
+                'unevaluatedProperties': False,
+                'allOf': [{'$ref': '#/$defs/R'}, {'$ref': '#/$defs/R', 'anyOf': [_ANY_OBJECT]}],
+            },
+            id='ref-with-sibling-any-of',
+        ),
+        pytest.param(
+            {
+                'oneOf': [
+                    {'allOf': [{'type': 'object', 'properties': {'kind': {'const': 'a'}}}, {'required': ['kind']}]},
+                    {'allOf': [{'type': 'object', 'properties': {'kind': {'const': 'b'}}}, {'required': ['kind']}]},
+                ],
+                'discriminator': {'propertyName': 'kind'},
+            },
+            id='discriminated-all-of',
+        ),
+        pytest.param(
+            {'type': 'object', 'properties': {'p': {'anyOf': [_NEEDS_X, {'type': 'null'}]}}, 'required': ['p']},
+            id='nullable-property',
+        ),
+        pytest.param(
+            {
+                'type': 'object',
+                'patternProperties': {'^add': {'maxProperties': 0}},
+                'additionalProperties': _NEEDS_X,
+            },
+            id='pattern-properties',
+        ),
+    ],
+)
+def test_test_model_required_keys_keep_arguments_valid(schema: JsonSchema):
+    """Where `required` binds only some instances, generating for it must not make the arguments invalid.
+
+    Not a VCR test: `TestModel` talks to no provider.
+    """
+    for seed in range(3):
+        validator_for(schema)(schema).validate(_JsonSchemaTestData(schema, seed).generate())
 
 
 @pytest.mark.parametrize('node_type', ['object', ['object', 'null']])
