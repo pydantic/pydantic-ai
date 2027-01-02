@@ -754,8 +754,8 @@ async def test_openai_conversation_id_resends_interrupted_stream_behind_full_pag
     )
 
 
-_REASONING_ITEM: dict[str, Any] = {'type': 'reasoning', 'id': 'rs_cut', 'summary': []}
-_CUT_OFF_ITEMS: dict[str, list[dict[str, Any]]] = {
+_REASONING_ITEM: dict[str, object] = {'type': 'reasoning', 'id': 'rs_cut', 'summary': []}
+_CUT_OFF_ITEMS: dict[str, list[dict[str, object]]] = {
     'reasoning-summary': [
         {'type': 'response.output_item.added', 'output_index': 0, 'item': _REASONING_ITEM},
         {
@@ -803,7 +803,7 @@ _CUT_OFF_ITEMS: dict[str, list[dict[str, Any]]] = {
         }
     ],
 }
-_RESENT_AFTER_CUT_OFF: dict[str, list[dict[str, Any]]] = {
+_RESENT_AFTER_CUT_OFF: dict[str, list[dict[str, object]]] = {
     'reasoning-summary': [{'role': 'assistant', 'content': IsStr(regex=r'(?s).*Thinking.*')}],
     'text': [
         {
@@ -825,7 +825,7 @@ _RESENT_AFTER_CUT_OFF: dict[str, list[dict[str, Any]]] = {
 }
 
 
-_REFUSALS: dict[str, tuple[int, dict[str, Any]]] = {
+_REFUSALS: dict[str, tuple[int, dict[str, object]]] = {
     'not-stored': (
         400,
         {
@@ -856,7 +856,7 @@ def _cut_off_turn(
 ) -> httpx2.Response:
     """A streamed turn that drops after the items `cut_off` names, with each `(old, new)` of `item_ids` swapped in."""
     response = {**_failed_response_json(None), 'id': response_id, 'status': 'in_progress'}
-    events: list[dict[str, Any]] = [{'type': 'response.created', 'response': response}, *_CUT_OFF_ITEMS[cut_off]]
+    events: list[dict[str, object]] = [{'type': 'response.created', 'response': response}, *_CUT_OFF_ITEMS[cut_off]]
     content = _sse(*({**event, 'sequence_number': i} for i, event in enumerate(events)))
     for old, new in item_ids:
         content = content.replace(old.encode(), new.encode())
@@ -1518,7 +1518,7 @@ async def test_openai_conversation_id_sends_only_the_history_after_a_cut_off_res
     ids=['background', 'websocket', 'finished'],
 )
 async def test_openai_previous_response_id_auto_does_not_resend_for_other_interrupted_responses(
-    allow_model_requests: None, created_with: dict[str, Any], finish_reason: FinishReason | None, refused: bool
+    allow_model_requests: None, created_with: dict[str, object], finish_reason: FinishReason | None, refused: bool
 ):
     """A cut-off response created over a WebSocket or in the background, or one that reported a finish reason, is
     continued from, and a refusal is raised.
