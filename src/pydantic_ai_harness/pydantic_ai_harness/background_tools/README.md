@@ -207,6 +207,30 @@ for unhandled exceptions -- and its `background_tools execute` span remains pare
 after that span has ended. Use `RunningCalls()` without `on_complete` (drain mode) when backgrounded calls need
 run-scoped resources to stay open.
 
+### Moving a call to the background automatically
+
+Set `auto_background_after=` to move a foreground call that's still running after that many seconds to the
+background, and `background_on_queued_work=True` to move it as soon as content is queued for the run, such as a user
+message sent while it runs or what `ctx.enqueue()` added, which the model can't address until the call returns. The
+call keeps running: the model gets the started message right away and the result when the call finishes, as for a
+call that ran in the background from the start.
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import BackgroundTools
+
+agent = Agent(
+    'openai:gpt-5.6-sol',
+    capabilities=[BackgroundTools(auto_background_after=60, background_on_queued_work=True)],
+)
+```
+
+Both are off by default, and apply to the same calls `calls.background()` can move, once their approval checks and
+`before_tool_execute` hooks have passed. A tool with `metadata={'background': False}` is never moved. Content queued
+with `priority='when_idle'` doesn't move a call, since it waits until the agent would otherwise stop, but content a
+call enqueues itself does. Both work with `calls=...`: with `RunningCalls(on_complete=...)`, a call moved
+automatically is detached like a call you moved.
+
 ## What happens during a run
 
 When a background tool is called, the model immediately receives a started message with a task ID.

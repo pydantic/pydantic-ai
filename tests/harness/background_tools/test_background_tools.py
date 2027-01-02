@@ -5615,3 +5615,357 @@ class TestRunningCalls:
         assert delivered.tool_call_id == 'call_req'
         assert delivered.content == 'approved-value'
         assert calls.live() == ()
+
+
+def _parts(messages: Sequence[ModelMessage]) -> list[str]:
+    """Each part of a history as `<type>:<tool name or content>`, so a test can read its shape."""
+    return [
+        f'{type(part).__name__}:{part.tool_name if isinstance(part, ToolCallPart) else part.content}'
+        for message in messages
+        for part in message.parts
+        if isinstance(part, (ToolCallPart, ToolReturnPart, BackgroundToolResultPart, TextPart, UserPromptPart))
+    ]
+
+
+class TestAutoBackground:
+    """`auto_background_after` and `background_on_queued_work` move a running foreground call to the background."""
+
+    async def test_a_call_still_running_after_the_threshold_moves_to_the_background(self) -> None:
+        release = asyncio.Event()
+        requests = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                return ModelResponse(parts=[ToolCallPart('slow', {}, tool_call_id='call_slow')])
+            # The model is answered while the call still runs.
+            release.set()
+            return ModelResponse(parts=[TextPart(f'answer {requests}')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(auto_background_after=0)])
+
+        @agent.tool_plain
+        async def slow() -> str:
+            await release.wait()
+            return 'slow-value'
+
+        result = await agent.run('go')
+
+        assert _parts(result.all_messages()) == snapshot(
+            [
+                'UserPromptPart:go',
+                'ToolCallPart:slow',
+                "ToolReturnPart:Tool 'slow' is running in background (task call_slow). This call is pending. "
+                "Do not repeat or poll it; its result will arrive automatically. "
+                "Continue independent work, or end your response.",
+                'TextPart:answer 2',
+                'BackgroundToolResultPart:slow-value',
+                'TextPart:answer 3',
+            ]
+        )
+        [delivered] = _results(result.all_messages())
+        assert delivered.content == 'slow-value'
+
+    async def test_a_call_that_finishes_before_the_threshold_stays_in_the_foreground(self) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('quick', {}, tool_call_id='call_quick')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(auto_background_after=60)])
+
+        @agent.tool_plain
+        async def quick() -> str:
+            await asyncio.sleep(0)
+            return 'quick-value'
+
+        result = await agent.run('go')
+
+        assert 'ToolReturnPart:quick-value' in _parts(result.all_messages())
+        assert _results(result.all_messages()) == []
+
+    async def test_a_tool_marked_foreground_is_never_moved(self) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('pinned', {}, tool_call_id='call_pinned')])
+
+        agent = Agent(FunctionModel(model_fn), capabilities=[BackgroundTools(auto_background_after=0)])
+
+        @agent.tool_plain(metadata={'background': False})
+        async def pinned() -> str:
+            await asyncio.sleep(0)
+            return 'pinned-value'
+
+        result = await agent.run('go')
+
+        assert _parts(result.all_messages()) == snapshot(
+            ['UserPromptPart:go', 'ToolCallPart:pinned', 'ToolReturnPart:pinned-value', 'TextPart:done']
+        )
+        assert _results(result.all_messages()) == []
+
+    async def test_queued_content_moves_a_running_call_to_the_background(self) -> None:
+        release = asyncio.Event()
+        requests = 0
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart('wait_for_build', {}, tool_call_id='call_wait'),
+                        ToolCallPart('notify', {}, tool_call_id='call_notify'),
+                    ]
+                )
+            release.set()
+            return ModelResponse(parts=[TextPart(f'answer {requests}')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[BackgroundTools(background_on_queued_work=True)],
+        )
+
+        @agent.tool_plain
+        async def wait_for_build() -> str:
+            await release.wait()
+            return 'build-value'
+
+        @agent.tool
+        async def notify(ctx: RunContext[None]) -> str:
+            ctx.enqueue('The user asked a question.')
+            # A second message in the same step is checked with the first.
+            ctx.enqueue('And another one.')
+            await asyncio.sleep(0)
+            # By now the build has moved, so a later message isn't checked again.
+            ctx.enqueue('And a third.')
+            return 'notified'
+
+        result = await agent.run('go')
+
+        # The queued content reaches the model while the build still runs, and the build's result arrives after.
+        assert _parts(result.all_messages()) == snapshot(
+            [
+                'UserPromptPart:go',
+                'ToolCallPart:wait_for_build',
+                'ToolCallPart:notify',
+                "ToolReturnPart:Tool 'wait_for_build' is running in background (task call_wait). This call is pending. "
+                "Do not repeat or poll it; its result will arrive automatically. "
+                "Continue independent work, or end your response.",
+                'ToolReturnPart:notified',
+                'UserPromptPart:The user asked a question.',
+                'UserPromptPart:And another one.',
+                'UserPromptPart:And a third.',
+                'TextPart:answer 2',
+                'BackgroundToolResultPart:build-value',
+                'TextPart:answer 3',
+            ]
+        )
+
+    async def test_content_queued_before_a_call_starts_moves_it_once_it_runs(self) -> None:
+        release = asyncio.Event()
+        requests = 0
+
+        @dataclass
+        class QueuesANote(AbstractCapability[None]):
+            async def after_tool_validate(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                ctx.enqueue('A note queued before the call ran.')
+                return args
+
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                return ModelResponse(parts=[ToolCallPart('wait_for_build', {}, tool_call_id='call_wait')])
+            release.set()
+            return ModelResponse(parts=[TextPart(f'answer {requests}')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[BackgroundTools(background_on_queued_work=True, auto_background_after=3600), QueuesANote()],
+        )
+
+        @agent.tool_plain
+        async def wait_for_build() -> str:
+            await release.wait()
+            return 'build-value'
+
+        result = await agent.run('go')
+
+        [delivered] = _results(result.all_messages())
+        assert delivered.content == 'build-value'
+        assert 'UserPromptPart:A note queued before the call ran.' in _parts(result.all_messages())
+
+    async def test_content_for_when_the_agent_is_idle_does_not_move_a_call(self) -> None:
+        def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+                return ModelResponse(parts=[TextPart('done')])
+            return ModelResponse(parts=[ToolCallPart('build', {}, tool_call_id='call_build')])
+
+        agent = Agent(
+            FunctionModel(model_fn),
+            deps_type=type(None),
+            capabilities=[BackgroundTools(background_on_queued_work=True)],
+        )
+
+        @agent.tool
+        async def build(ctx: RunContext[None]) -> str:
+            ctx.enqueue('Read this when you are done.', priority='when_idle')
+            await asyncio.sleep(0)
+            return 'build-value'
+
+        result = await agent.run('go')
+
+        assert _results(result.all_messages()) == []
+        assert 'ToolReturnPart:build-value' in _parts(result.all_messages())
+
+    async def test_a_call_awaiting_approval_is_not_moved(self) -> None:
+        tool_ran = False
+
+        class ApprovalGate(AbstractCapability[None]):
+            async def before_tool_execute(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                # The threshold passes while the hook runs, before the tool body starts.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                raise ApprovalRequired()
+
+        agent = Agent(
+            _model_calling('guarded', tool_call_id='call_guarded'),
+            output_type=[str, DeferredToolRequests],
+            deps_type=type(None),
+            capabilities=[ApprovalGate(), BackgroundTools(auto_background_after=0)],
+        )
+
+        @agent.tool_plain
+        async def guarded() -> str:
+            nonlocal tool_ran  # pragma: no cover
+            tool_ran = True  # pragma: no cover
+            return 'should-not-run'  # pragma: no cover
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['call_guarded']
+        assert tool_ran is False
+
+    async def test_a_call_a_toolset_defers_for_approval_is_not_moved(self) -> None:
+        @dataclass
+        class QueuesANote(AbstractCapability[None]):
+            async def after_tool_validate(
+                self, ctx: RunContext[None], *, call: ToolCallPart, tool_def: ToolDefinition, args: ValidatedToolArgs
+            ) -> ValidatedToolArgs:
+                ctx.enqueue('A note queued before the call ran.')
+                return args
+
+        async def deploy() -> str:
+            return 'deployed'  # pragma: no cover
+
+        agent = Agent(
+            _model_calling('deploy', tool_call_id='call_deploy'),
+            output_type=[str, DeferredToolRequests],
+            deps_type=type(None),
+            toolsets=[FunctionToolset([deploy]).approval_required()],
+            capabilities=[BackgroundTools(background_on_queued_work=True), QueuesANote()],
+        )
+
+        result = await agent.run('go')
+
+        assert isinstance(result.output, DeferredToolRequests)
+        assert [call.tool_call_id for call in result.output.approvals] == ['call_deploy']
+        assert _results(result.all_messages()) == []
+
+    async def test_a_call_moved_by_hand_stays_moved_when_it_finishes_right_away(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        calls = RunningCalls(on_complete=completions.append)
+        started = asyncio.Event()
+        proceed = asyncio.Event()
+
+        agent = Agent(
+            _model_calling('slow', tool_call_id='call_slow'),
+            capabilities=[BackgroundTools(calls=calls, auto_background_after=3600)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            started.set()
+            await proceed.wait()
+            return 'slow-value'
+
+        with no_leaked_tasks():
+            run = asyncio.create_task(agent.run('go'))
+            await asyncio.wait_for(started.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            [live] = calls.live()
+            assert calls.background(live) is True
+            # The call finishes before the handover resumes: it still moved, as the host was told.
+            proceed.set()
+            result = await asyncio.wait_for(run, timeout=READINESS_WAIT_TIMEOUT)
+            await calls.aclose()
+
+        assert _ack_seen(result.all_messages())
+        [completion] = completions
+        assert (completion.call_id, completion.outcome) == ('call_slow', 'ok')
+
+    async def test_a_call_moved_automatically_is_detached_with_on_complete(self) -> None:
+        completions: list[BackgroundCallCompletion] = []
+        settled = asyncio.Event()
+
+        def on_complete(completion: BackgroundCallCompletion) -> None:
+            completions.append(completion)
+            settled.set()
+
+        calls = RunningCalls(on_complete=on_complete)
+        release = asyncio.Event()
+
+        agent = Agent(
+            _model_calling('slow', tool_call_id='call_slow'),
+            capabilities=[BackgroundTools(calls=calls, auto_background_after=0)],
+        )
+
+        @agent.tool_plain
+        async def slow() -> str:
+            await release.wait()
+            return 'slow-value'
+
+        with no_leaked_tasks():
+            result = await agent.run('go')
+            # The run ended while the call kept running.
+            assert completions == []
+            release.set()
+            await asyncio.wait_for(settled.wait(), timeout=READINESS_WAIT_TIMEOUT)
+            await calls.aclose()
+
+        assert _ack_seen(result.all_messages())
+        [completion] = completions
+        assert (completion.call_id, completion.outcome, completion.part.content) == ('call_slow', 'ok', 'slow-value')
+
+    def test_combined_instances_take_the_earliest_threshold(self) -> None:
+        """Not a VCR test: combining is capability configuration, settled before any model request."""
+        combined = BackgroundTools.combine(
+            [BackgroundTools(auto_background_after=30), BackgroundTools(auto_background_after=5, tools=[])]
+        )
+
+        assert isinstance(combined, BackgroundTools)
+        assert combined.auto_background_after == 5
+        assert combined.background_on_queued_work is False
+
+        combined = BackgroundTools.combine(
+            [BackgroundTools(), BackgroundTools(background_on_queued_work=True, tools=[])]
+        )
+
+        assert isinstance(combined, BackgroundTools)
+        assert combined.auto_background_after is None
+        assert combined.background_on_queued_work is True
+
+    def test_from_spec_takes_both_options(self) -> None:
+        """Not a VCR test: building from a spec makes no model request."""
+        capability = BackgroundTools.from_spec(auto_background_after=5, background_on_queued_work=True)
+
+        assert capability.auto_background_after == 5
+        assert capability.background_on_queued_work is True
