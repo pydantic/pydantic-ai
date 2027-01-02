@@ -649,18 +649,30 @@ def _rewrite_run_deltas(conn: sqlite3.Connection, run_id: str) -> int:
     keeping references only for the messages the successor doesn't share. The newest `complete` one keeps
     them all, marked as a delta so the next `complete` save trims it, as `_share_prefix` would. A
     snapshot already stored as a delta, or one sharing no prefix with its successor (after a mid-run
-    compaction, say), is left as it is. The full histories are read once, before any row changes, so the
-    shared prefixes don't depend on the rewrite order.
+    compaction, say), is left as it is. One marked as a delta but still whole, which is no longer the newest
+    `complete` one, is trimmed: the `complete` save after it had no incremental hint, so `_share_prefix`
+    never trimmed it. The full histories are read once, before any row changes, so the shared prefixes
+    don't depend on the rewrite order.
     """
-    snapshots = conn.execute('SELECT seq, state, base_seq FROM snapshots WHERE run_id = ? ORDER BY seq', (run_id,))
+    snapshots = conn.execute(
+        'SELECT seq, state, base_seq, prefix_len, EXISTS ('
+        'SELECT 1 FROM snapshot_message_refs r WHERE r.snapshot_seq = s.seq AND r.position = 0'
+        ') FROM snapshots s WHERE run_id = ? ORDER BY seq',
+        (run_id,),
+    )
     rows = snapshots.fetchall()
-    seqs = [seq for seq, _, _ in rows]
+    seqs = [row[0] for row in rows]
     # Empty when the run was pruned since it was found.
-    keep = {*seqs[-1:], *[seq for seq, state, _ in rows if state == 'complete'][-1:]}
+    keep = {*seqs[-1:], *[row[0] for row in rows if row[1] == 'complete'][-1:]}
     histories = snapshot_references(conn, seqs)
     rewritten = 0
-    for index, (seq, _state, base_seq) in enumerate(rows[:-1]):
+    for index, (seq, _state, base_seq, prefix_len, whole) in enumerate(rows[:-1]):
         if base_seq is not None:
+            if whole and seq not in keep:
+                conn.execute(
+                    'DELETE FROM snapshot_message_refs WHERE snapshot_seq = ? AND position < ?', (seq, prefix_len)
+                )
+                rewritten += 1
             continue
         successor = seqs[index + 1]
         shared = _shared_prefix(histories.get(seq, []), histories.get(successor, []))
@@ -2061,7 +2073,9 @@ class SqliteStepStore:
         deltas keep their full references until the run is pruned; this rewrites them into the same deltas.
 
         Each run is rewritten in its own short transaction, so other writers keep going, and a run already
-        stored as deltas is left as it is. The newest snapshot and the newest `complete` one keep every
+        stored as deltas is left as it is. A snapshot that was the newest `complete` one when the next was saved
+        without an incremental hint (in a new process, say, or by an older build) is still whole; this trims it
+        too. The newest snapshot and the newest `complete` one keep every
         reference, so a build that predates deltas still resumes from them through `latest_snapshot`, and
         deleting a snapshot others are deltas of hands them its references by trigger. SQLite keeps the freed
         space until `VACUUM`.
@@ -2073,7 +2087,9 @@ class SqliteStepStore:
         # `None` until the first run is found, so a run whose ID is empty isn't skipped.
         run_id: str | None = None
         next_sql = (
-            'SELECT run_id FROM snapshots s WHERE (?1 IS NULL OR run_id > ?1) AND base_seq IS NULL '
+            'SELECT run_id FROM snapshots s WHERE (?1 IS NULL OR run_id > ?1) '
+            'AND (base_seq IS NULL OR EXISTS ('
+            'SELECT 1 FROM snapshot_message_refs r WHERE r.snapshot_seq = s.seq AND r.position = 0)) '
             'AND seq <> (SELECT MAX(seq) FROM snapshots WHERE run_id = s.run_id) '
             'ORDER BY run_id LIMIT 1'
         )
