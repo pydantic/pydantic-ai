@@ -857,6 +857,36 @@ def test_serialize_any_emits_no_serializer_warning(siblings: list[bytes], record
     assert caught == []
 
 
+@pytest.mark.parametrize(
+    'native_tools',
+    [
+        pytest.param([], id='no-mcp'),
+        pytest.param([MCPServerTool(id='docs', url='https://mcp.example.test/mcp')], id='mcp'),
+    ],
+)
+def test_request_telemetry_emits_no_serializer_warning(native_tools: list[AbstractNativeTool]) -> None:
+    """Request parameters are recorded without a warning that prints a mismatched value to the process log.
+
+    Not a VCR test: it checks local serialization, which no provider response can reach.
+    """
+
+    class Credentials(BaseModel):
+        token: str
+
+    parameters = ModelRequestParameters(
+        function_tools=[ToolDefinition(name='t', metadata={'c': Credentials.model_construct(token=b'b')})],
+        native_tools=native_tools,
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        serialized = model_request_parameters_attributes(parameters)['model_request_parameters']
+
+    assert isinstance(serialized, str)
+    assert json.loads(serialized)['function_tools'][0]['metadata'] == {'c': {'token': 'b'}}
+    assert caught == []
+
+
 def test_native_mcp_redaction_survives_serializer_fallback() -> None:
     parameters = ModelRequestParameters(
         function_tools=[ToolDefinition(name='lookup', metadata={'opaque': object()})],
