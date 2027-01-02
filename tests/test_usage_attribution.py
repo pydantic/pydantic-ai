@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from pydantic_ai import _usage_attribution
+from pydantic_ai._usage_attribution import UnreportedUsage, UsageReport
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 PACKAGE_ROOT = Path(_usage_attribution.__file__).parent
@@ -130,3 +131,16 @@ def test_accumulators_do_not_leak_to_siblings() -> None:
 
     assert first == RunUsage(requests=1)
     assert second == RunUsage(input_tokens=7)
+
+
+def test_usage_only_one_of_two_nested_runs_reported_is_unreported() -> None:
+    """Usage counts as reported only where both runs reported it, so none is lost.
+
+    Not a VCR test: the claim is how two reports combine, which no request is part of.
+    """
+    report = UsageReport(chat_spans=True, metrics=True) & UsageReport(run_span=True, metrics=True)
+
+    assert report == UsageReport(metrics=True)
+    assert UnreportedUsage.of(RequestUsage(input_tokens=3), report) == UnreportedUsage(
+        chat_spans=RequestUsage(input_tokens=3), run_span=RequestUsage(input_tokens=3), metrics=RequestUsage()
+    )

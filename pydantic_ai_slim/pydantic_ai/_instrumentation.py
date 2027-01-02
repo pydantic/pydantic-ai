@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
 from opentelemetry.baggage import get_baggage, remove_baggage
+from opentelemetry.metrics import Histogram
 from opentelemetry.trace import (
     INVALID_SPAN,
     NoOpTracer,
@@ -42,6 +43,7 @@ from typing_extensions import TypedDict, TypeIs
 
 from pydantic_graph._utils import get_traceparent
 
+from . import _usage_attribution
 from ._durable_replay import ReplaySnapshot, snapshot as replay_snapshot_now, start_as_current_span
 from ._genai_prices import best_effort_price
 from ._unsupported_settings import suppress_warnings as suppress_unsupported_setting_warnings
@@ -1705,6 +1707,7 @@ class _FinishModelRequestSpan(Protocol):
         time_to_first_chunk: float | None = None,
         *,
         usage_response: ModelResponse | None = None,
+        metrics_response: ModelResponse | None = None,
     ) -> ModelRequestContext: ...
 
 
@@ -1844,6 +1847,44 @@ def set_provider_request_id(span: Span, error: BaseException) -> None:
         span.set_attribute(_PROVIDER_REQUEST_ID_ATTRIBUTE, request_id)
 
 
+def _is_exported(histogram: Histogram) -> bool:
+    """Whether a measurement on `histogram` reaches the OpenTelemetry SDK, rather than a no-op or a proxy without one.
+
+    `False` for an instrument it doesn't recognize: the run then reports the usage too, and usage counted twice is
+    easier to notice than usage that goes missing.
+    """
+    try:
+        from opentelemetry.sdk.metrics import Histogram as SDKHistogram
+    except ImportError:  # pragma: no cover
+        return False
+    instrument: object = histogram
+    # OpenTelemetry's and Logfire's proxies hold the instrument of the provider that was set, once there is one, and
+    # one can hold the other.
+    while attribute := next((name for name in ('_real_instrument', '_instrument') if hasattr(instrument, name)), None):
+        instrument = getattr(instrument, attribute)
+    return isinstance(instrument, SDKHistogram)
+
+
+def _note_metered(settings: InstrumentationSettings) -> None:
+    """Note that a request's usage was recorded as metrics, if they reach a meter provider."""
+    if _usage_attribution.observing_report() and _is_exported(settings.tokens_histogram):
+        _usage_attribution.note_reported(metrics=True)
+
+
+def _span_and_metrics_prices(
+    response: ModelResponse, usage_response: ModelResponse | None, metrics_response: ModelResponse | None
+) -> tuple[PriceCalculation | None, PriceCalculation | None]:
+    """The price of `response` for a request's span and for its metrics, `None` for one that was passed its usage.
+
+    Usage passed in was priced when it was committed, so a cost it lacks is unknown: pricing it again could charge a
+    nested run's tokens at this model's rate.
+    """
+    if usage_response is not None and metrics_response is not None:
+        return None, None
+    price = response_price_calculation(response)
+    return price if usage_response is None else None, price if metrics_response is None else None
+
+
 @contextmanager
 def open_model_request_span(
     settings: InstrumentationSettings,
@@ -1930,6 +1971,7 @@ def open_model_request_span(
                 time_to_first_chunk: float | None = None,
                 *,
                 usage_response: ModelResponse | None = None,
+                metrics_response: ModelResponse | None = None,
             ) -> ModelRequestContext:
                 nonlocal prepared_request_context, record_metrics
 
@@ -1946,19 +1988,24 @@ def open_model_request_span(
 
                 accounted_response = usage_response or response
                 response_model = accounted_response.model_name or response.model_name or request_model
+                metered_response = metrics_response or response
                 price_calculation: PriceCalculation | None = None
+                metered_price_calculation: PriceCalculation | None = None
 
                 def _record_metrics() -> None:
                     metric_attributes = model_metric_attributes(system, request_model, response_model)
                     settings.record_metrics(
-                        accounted_response, price_calculation, metric_attributes, time_to_first_chunk
+                        metered_response, metered_price_calculation, metric_attributes, time_to_first_chunk
                     )
+                    _note_metered(settings)
 
                 record_metrics = _record_metrics
 
                 # Compute cost before the `is_recording()` gate so `_record_metrics`
                 # always emits cost data, even when the span is dropped by sampling.
-                price_calculation = response_price_calculation(accounted_response)
+                price_calculation, metered_price_calculation = _span_and_metrics_prices(
+                    response, usage_response, metrics_response
+                )
 
                 if not span.is_recording():
                     return prepared_request_context
@@ -1992,6 +2039,7 @@ def open_model_request_span(
                     # Deprecated: the metric's name, recorded on the span before the conventions named the attribute.
                     attributes_to_set['gen_ai.client.operation.time_to_first_chunk'] = time_to_first_chunk
                 span.set_attributes(attributes_to_set)
+                _usage_attribution.note_reported(chat_spans=True)
                 span.update_name(f'{operation} {request_model}')
                 return prepared_request_context
 

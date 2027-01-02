@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
+from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
+
+from pydantic_ai._usage_attribution import UnreportedUsage
 from pydantic_ai.messages import CompactionPart, CompactionReason, ModelMessage
 from pydantic_ai.usage import RequestUsage
 
@@ -142,4 +146,13 @@ class CompactionResult:
 
     For example what a later request needs to know about the compaction, like the provider-side state it relies on.
     It's serialized with the run result, so keep it to JSON-compatible values.
+    """
+
+    _unreported_usage: Annotated[
+        SkipJsonSchema[UnreportedUsage | None], Field(exclude_if=lambda unreported: unreported is None)
+    ] = field(default=None, repr=False, compare=False)
+    """The part of `usage` that the telemetry of the run being compacted reports, or `None` for all of it.
+
+    The telemetry of a nested agent run, like a summarizer's, may already report the rest, which still counts in the
+    run's usage. Private for now: set by the Pydantic AI Harness, which pins this package's exact version.
     """

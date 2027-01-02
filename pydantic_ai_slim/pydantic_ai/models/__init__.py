@@ -156,6 +156,7 @@ from .._unsupported_settings import (
     SUPPRESSED_WARNINGS,
     warn_unsupported_settings,
 )
+from .._usage_attribution import UnreportedUsage
 from .._warnings import PydanticAIDeprecationWarning as PydanticAIDeprecationWarning
 from ..computer_use import COMPUTER_KIND
 from ..exceptions import DeprecatedModelWarning, ModelAPIError, ModelFeatureUnsupportedError, UserError
@@ -704,6 +705,10 @@ class _ModelRequestUsageLedger:
     attempts: list[ModelRequestAttempt] = field(default_factory=list[ModelRequestAttempt])
     rejected: list[ModelResponse] = field(default_factory=list[ModelResponse])
     """The responses in `responses` that a hook rejected to make another attempt."""
+    unreported: list[tuple[ModelResponse, UnreportedUsage]] = field(
+        default_factory=list[tuple[ModelResponse, UnreportedUsage]]
+    )
+    """What this run's telemetry reports of a response in `responses` that a nested agent run's partly reports."""
 
 
 @dataclass(kw_only=True)
@@ -883,6 +888,13 @@ class ModelRequestContext:
         return tuple(
             response for response in ledger.responses if not any(response is rejected for rejected in ledger.rejected)
         )
+
+    def _unreported_usage(self, response: ModelResponse) -> UnreportedUsage | None:
+        """The part of `response`'s usage that this run's telemetry reports, or `None` for all of it.
+
+        Private for now: read by the `Instrumentation` capability.
+        """
+        return next((usage for billed, usage in self._usage_response_ledger.unreported if billed is response), None)
 
     @property
     def _usage_attempts(self) -> tuple[ModelRequestAttempt, ...]:

@@ -12,6 +12,7 @@ import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from unittest.mock import AsyncMock, patch
@@ -21,8 +22,11 @@ import httpx2
 import pytest
 from dirty_equals import IsStr
 from inline_snapshot import snapshot
-from opentelemetry.trace import NoOpTracer, Tracer, get_tracer
-from pydantic import Field, JsonValue
+from opentelemetry import metrics as otel_metrics, trace as otel_trace
+from opentelemetry.metrics import NoOpMeter, NoOpMeterProvider
+from opentelemetry.metrics._internal import _ProxyMeterProvider  # pyright: ignore[reportPrivateUsage]
+from opentelemetry.trace import NoOpTracer, NoOpTracerProvider, ProxyTracerProvider, Tracer, get_tracer
+from pydantic import Field, JsonValue, TypeAdapter
 from typing_extensions import TypedDict
 
 import pydantic_ai
@@ -30,6 +34,7 @@ import pydantic_ai_harness
 import pydantic_ai_harness.compaction as compaction
 from pydantic_ai import Agent, Tool, ToolReturn
 from pydantic_ai._context_size import mark_context_input_tokens, mark_context_window
+from pydantic_ai._usage_attribution import UnreportedUsage, UsageReport
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -42,8 +47,10 @@ from pydantic_ai.capabilities import (
     Egress,
     EgressProxy,
     FileUnderstanding,
+    Hooks,
     Instrumentation,
     ModelFallback,
+    NativeCompaction,
     ReinjectSystemPrompt,
     ToolSearch,
     WrapperCapability,
@@ -52,6 +59,7 @@ from pydantic_ai.conversation_store import InMemoryConversationStore
 from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelRetry,
+    UsageLimitExceeded,
 )
 from pydantic_ai.messages import (
     AgentInstructionSource,
@@ -168,12 +176,14 @@ from pydantic_ai_harness.compaction._summarizing_compaction import (
 from pydantic_ai_harness.compaction._summary import (
     SUMMARY_METADATA_KEY,
     SUMMARY_TIME_METADATA_KEY,
+    WrittenSummary,
     is_summary_part,
     summary_request,
 )
 from pydantic_ai_harness.memory import InMemoryMemoryStore, MemorySnapshotPart
 from pydantic_ai_harness.step_persistence import InMemoryStepStore, StepPersistence
 from pydantic_ai_harness.sub_agents import DelegationTask, is_task_report
+from pydantic_ai_harness.tool_output_limits import Band, Summarize, ToolOutputLimits
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 from tests._egress_proxy import current_run_proxy
 from tests.conftest import IsDatetime, legacy_retry_prompt_part, try_import
@@ -211,10 +221,19 @@ with try_import() as google_imports:
     from pydantic_ai.models.google_interactions import GoogleInteractionsModelSettings
     from pydantic_ai.providers.google import GoogleProvider
 
+with try_import() as otel_sdk_imports:
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+
 with try_import() as bedrock_imports:
     from pydantic_ai.models.bedrock import BedrockModelSettings
 
 try:
+    from logfire._internal.metrics import ProxyMeterProvider as LogfireProxyMeterProvider
     from logfire.testing import CaptureLogfire
 
     logfire_installed = True
@@ -4853,6 +4872,127 @@ def _make_ctx_with_tracer(messages: list[ModelMessage] | None = None) -> Any:
     return ctx
 
 
+def _metric_totals(reader: InMemoryMetricReader) -> dict[str, float]:
+    data = reader.get_metrics_data()
+    assert data is not None
+    return {
+        metric.name: sum(point.sum for point in metric.data.data_points if isinstance(point, HistogramDataPoint))
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+
+
+def _chat_costs(capfire: CaptureLogfire) -> dict[str, float | None]:
+    """The cost on each agent's `chat` span."""
+    spans = [span['attributes'] for span in capfire.exporter.exported_spans_as_dict()]
+    return {
+        span['gen_ai.agent.name']: span.get('operation.cost')
+        for span in spans
+        if span.get('gen_ai.operation.name') == 'chat'
+    }
+
+
+class TestSummaryUsage:
+    """What is kept, counted and metered of a summary's usage, without Logfire."""
+
+    @pytest.mark.skipif(not otel_sdk_imports(), reason='opentelemetry-sdk not installed')
+    async def test_a_recovered_request_does_not_count_a_metered_summary_again(self) -> None:
+        """Metrics leave out a summary whose run metered it, when an error hook supplies the request's response."""
+        reader = InMemoryMetricReader()
+        meter_provider = MeterProvider(metric_readers=[reader])
+        summary = ModelResponse(
+            parts=[TextPart('the summary')], usage=RequestUsage(input_tokens=100, cost=Decimal('0.5'))
+        )
+        metrics_only = InstrumentationSettings(tracer_provider=NoOpTracerProvider(), meter_provider=meter_provider)
+
+        def fail(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            raise ModelAPIError('outer', 'down')
+
+        async def recover(
+            _ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            return ModelResponse(
+                parts=[TextPart('recovered')], usage=RequestUsage(input_tokens=50, cost=Decimal('0.25'))
+            )
+
+        agent = Agent(
+            FunctionModel(fail),
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction[None](
+                    FunctionModel(lambda _messages, _info: summary),
+                    keep_messages=1,
+                    summarization_capabilities=[Instrumentation(settings=metrics_only)],
+                ),
+                Hooks[None](model_request_error=recover),
+                Instrumentation(
+                    settings=InstrumentationSettings(tracer_provider=TracerProvider(), meter_provider=meter_provider)
+                ),
+            ],
+        )
+
+        result = await agent.run('next', message_history=[_user('q'), _assistant(_LONG_REPLY)])
+
+        assert result.output == 'recovered'
+        assert (result.usage.input_tokens, result.usage.cost) == (150, Decimal('0.75'))
+        assert _metric_totals(reader) == {'gen_ai.client.token.usage': 150, 'operation.cost': 0.75}
+
+    def test_unreported_usage_is_private_in_json(self) -> None:
+        """A result that leaves nothing out doesn't mention it, no schema does, and a durable result keeps it.
+
+        Not a VCR test: the claim is about a result's JSON and its schema, which no request is part of.
+        """
+        adapter = TypeAdapter(CompactionResult)
+        part = CompactionPart(content='the summary')
+        result = CompactionResult(messages=[ModelRequest(parts=[part])], part=part, handler='custom')
+
+        assert '_unreported_usage' not in adapter.dump_python(result, mode='json')
+        for mode in ('validation', 'serialization'):
+            assert '_unreported_usage' not in adapter.json_schema(mode=mode)['properties']
+
+        unreported = UnreportedUsage.of(RequestUsage(input_tokens=3), UsageReport(chat_spans=True))
+        loaded = adapter.validate_json(adapter.dump_json(dataclasses.replace(result, _unreported_usage=unreported)))
+        assert loaded._unreported_usage == unreported  # pyright: ignore[reportPrivateUsage]
+
+    def test_a_summary_recorded_before_its_report_was_kept_loads(self) -> None:
+        """All of its usage is left to the run it's for, as when it was recorded.
+
+        Not a VCR test: the claim is about loading a summary an earlier version recorded, which makes no request.
+        """
+        recorded = {'text': 'the summary', 'created_at': '2026-01-01T00:00:00Z', 'usage': {'input_tokens': 3}}
+
+        written = TypeAdapter(WrittenSummary).validate_python(recorded)
+
+        assert written.usage == RequestUsage(input_tokens=3)
+        assert written.unreported_usage is None
+
+    async def test_usage_limits_count_a_traced_summary(self) -> None:
+        """A summary its own spans report still counts against the run's limits, next to the run's own response."""
+
+        def respond(tokens: int) -> FunctionModel:
+            usage = RequestUsage(input_tokens=tokens)
+            return FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('text')], usage=usage))
+
+        agent = Agent(
+            respond(50),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(respond(100), keep_messages=1),
+                Instrumentation(),
+            ],
+        )
+
+        # Neither the summary nor the response is over the limit on its own.
+        with pytest.raises(UsageLimitExceeded, match='total_tokens=150'):
+            await agent.run(
+                'next',
+                message_history=[_user('q'), _assistant(_LONG_REPLY)],
+                usage_limits=UsageLimits(total_tokens_limit=120),
+            )
+
+
 @pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
 class TestCompactionSpan:
     @pytest.fixture
@@ -4903,6 +5043,314 @@ class TestCompactionSpan:
         spans = capfire.exporter.exported_spans_as_dict()
         assert 'summarizing_compaction' in agent_run_names(capfire)
         assert not [span['name'] for span in spans if 'the secret plan' in repr(span['attributes'])]
+
+    async def test_a_summary_s_usage_is_counted_once_across_chat_spans(self, capfire: CaptureLogfire) -> None:
+        """The `chat` spans add up to the run's usage, a summary's included, so a cost dashboard counts it once (#20069)."""
+        history: list[ModelMessage] = []
+        for i in range(5):
+            history += [_user(f'q{i}'), _assistant(f'a{i}')]
+        summarizer = FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart(content='the summary')]))
+        agent = Agent(
+            TestModel(),
+            name='outer',
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(summarizer, keep_messages=1),
+                Instrumentation(),
+            ],
+        )
+
+        result = await agent.run('next', message_history=history)
+
+        chat_spans = [s for s in capfire.exporter.exported_spans_as_dict() if s['name'].startswith('chat ')]
+        assert sum(s['attributes'].get('gen_ai.usage.input_tokens', 0) for s in chat_spans) == result.usage.input_tokens
+        assert (
+            sum(s['attributes'].get('gen_ai.usage.output_tokens', 0) for s in chat_spans) == result.usage.output_tokens
+        )
+
+    @pytest.mark.parametrize('stream', [False, True])
+    @pytest.mark.parametrize('compaction', ['summarizing', 'relevance', 'tiered', 'untraced', 'native', 'tool_output'])
+    async def test_usage_is_reported_once(self, capfire: CaptureLogfire, compaction: str, stream: bool) -> None:
+        """Spans and metrics each add up to the run's usage, whether or not the compaction's requests are traced."""
+
+        def summary() -> ModelResponse:
+            usage = RequestUsage(input_tokens=100, output_tokens=20, cost=Decimal('0.5'))
+            return ModelResponse(parts=[TextPart('the summary')], usage=usage)
+
+        def summarize(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return summary()
+
+        def judge(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            usage = RequestUsage(input_tokens=1000, output_tokens=200, cost=Decimal('5'))
+            scores = {'needed_verbatim': 0.0, 'still_matters': 0.0}
+            return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, scores)], usage=usage)
+
+        class Billed(TestModel):
+            async def compact_messages(
+                self, request_context: ModelRequestContext, *, instructions: str | None = None
+            ) -> ModelResponse:
+                return dataclasses.replace(summary(), parts=[CompactionPart(content='the summary')])
+
+        noop = InstrumentationSettings(tracer_provider=NoOpTracerProvider(), meter_provider=NoOpMeterProvider())
+        summarizing = SummarizingCompaction[None](FunctionModel(summarize), keep_messages=1)
+        untraced = dataclasses.replace(summarizing, summarization_capabilities=[Instrumentation(settings=noop)])
+        relevance = RelevanceCompaction[None](
+            FunctionModel(judge), summarizer=summarizing, target_tokens=300, keep_tokens=10
+        )
+        limits = ToolOutputLimits[None](bands=[Band(over=5, action=Summarize(model=FunctionModel(summarize)))])
+        capability, traced_input, runs_input = {
+            'summarizing': (summarizing, 100, 100),
+            'relevance': (relevance, 100, 4100),
+            'tiered': (TieredCompaction[None](tiers=[summarizing], target_tokens=1), 100, 100),
+            'untraced': (untraced, 0, 100),
+            'native': (NativeCompaction(), 0, 100),
+            'tool_output': (limits, 100, 100),
+        }[compaction]
+        model = Billed(
+            profile=ModelProfile(supports_compaction_on_demand=True, compaction_instructions='replaces_prompt')
+        )
+        agent = Agent(model, deps_type=type(None), capabilities=[capability, Instrumentation()])
+        history: list[ModelMessage] = []
+        if compaction == 'tool_output':
+
+            def large_output() -> str:
+                return 'x' * 100
+
+            agent.tool_plain(large_output)
+        else:
+            for i in range(5):
+                history += [_user(f'q{i}'), _assistant(f'a{i} ' * 400)]
+            agent = Agent(
+                model, deps_type=type(None), capabilities=[CompactionThreshold(tokens=1), capability, Instrumentation()]
+            )
+
+        if stream:
+            async with agent.run_stream('next', message_history=history) as streamed:
+                await streamed.get_output()
+            usage = streamed.usage
+        else:
+            usage = (await agent.run('next', message_history=history)).usage
+
+        spans = [span['attributes'] for span in capfire.exporter.exported_spans_as_dict()]
+        chats = [span for span in spans if span.get('gen_ai.operation.name') == 'chat']
+        runs = [span for span in spans if span.get('gen_ai.operation.name') == 'invoke_agent']
+        for kind, expected in (('input', usage.input_tokens), ('output', usage.output_tokens)):
+            assert sum(span.get(f'gen_ai.usage.{kind}_tokens', 0) for span in chats) == expected
+            assert sum(span.get(f'gen_ai.aggregated_usage.{kind}_tokens', 0) for span in runs) == expected
+        assert usage.cost is not None
+        assert sum(span.get('operation.cost', 0) for span in chats) == pytest.approx(float(usage.cost))
+        metrics = {metric['name']: metric['data']['data_points'] for metric in capfire.get_collected_metrics()}
+        assert sum(point['sum'] for point in metrics['gen_ai.client.token.usage']) == usage.total_tokens
+        assert sum(point['sum'] for point in metrics['operation.cost']) == pytest.approx(float(usage.cost))
+        # The summarizer's own spans keep reporting what it used, and the run's usage counts all of it.
+        nested = [span for span in chats if span.get('gen_ai.agent.name') not in (None, 'agent')]
+        assert sum(span.get('gen_ai.usage.input_tokens', 0) for span in nested) == traced_input
+        assert usage.cost == Decimal(runs_input) / 200
+
+    @pytest.mark.parametrize(
+        'summarizer_telemetry',
+        [
+            'unset_providers',
+            'metrics_only',
+            'logfire_metrics_only',
+            'logfire_without_metrics',
+            'unrecognized_instrument',
+            'spans_only',
+            'unsampled',
+            'second_instrumentation',
+        ],
+    )
+    async def test_usage_the_summarizer_did_not_report_stays_on_the_run(
+        self, summarizer_telemetry: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Usage is counted once on spans and once as metrics, whichever of them the summarizer's own run records."""
+        # Another test may have set the process's provider, which a proxy tracer would then use.
+        monkeypatch.setattr('opentelemetry.trace._TRACER_PROVIDER', None)
+        exporter = InMemorySpanExporter()
+        tracer_provider = TracerProvider()
+        tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        reader = InMemoryMetricReader()
+        meter_provider = MeterProvider(metric_readers=[reader])
+        no_spans, no_metrics = NoOpTracerProvider(), NoOpMeterProvider()
+
+        def instrumentation(
+            tracers: otel_trace.TracerProvider, meters: otel_metrics.MeterProvider, id: str = 'instrumentation'
+        ) -> Instrumentation:
+            return Instrumentation(
+                settings=InstrumentationSettings(tracer_provider=tracers, meter_provider=meters), id=id
+            )
+
+        logfire_meters = LogfireProxyMeterProvider  # pyright: ignore[reportPossiblyUnboundVariable]
+
+        class UnrecognizedMeter(NoOpMeter):
+            def create_histogram(self, *args: object, **kwargs: object) -> otel_metrics.Histogram:
+                return UnrecognizedHistogram('unrecognized')
+
+        class UnrecognizedHistogram(otel_metrics.Histogram):
+            def __init__(self, name: str) -> None:
+                pass
+
+            def record(self, *args: object, **kwargs: object) -> None:
+                pass
+
+        class UnrecognizedMeterProvider(NoOpMeterProvider):
+            def get_meter(self, *args: object, **kwargs: object) -> otel_metrics.Meter:
+                return UnrecognizedMeter('unrecognized')
+
+        # Its spans go to the same exporter, from a provider of its own: settings with an equal tracer are merged.
+        own_tracer_provider = TracerProvider()
+        own_tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+        nested = {
+            # What OpenTelemetry hands out until a provider is set.
+            'unset_providers': instrumentation(ProxyTracerProvider(), _ProxyMeterProvider()),
+            'metrics_only': instrumentation(no_spans, meter_provider),
+            # Logfire wraps every instrument in a proxy, whether or not it exports metrics.
+            'logfire_metrics_only': instrumentation(no_spans, logfire_meters(meter_provider)),
+            'logfire_without_metrics': instrumentation(no_spans, logfire_meters(no_metrics)),
+            # Such as a proxy whose private attribute was renamed: the run reports the usage rather than losing it.
+            'unrecognized_instrument': instrumentation(no_spans, UnrecognizedMeterProvider()),
+            'spans_only': instrumentation(own_tracer_provider, no_metrics),
+            'unsampled': instrumentation(TracerProvider(sampler=ALWAYS_OFF), meter_provider),
+            # Runs next to the one inherited from the run, which does record.
+            'second_instrumentation': instrumentation(no_spans, no_metrics, id='custom'),
+        }[summarizer_telemetry]
+
+        def respond(tokens: int, cost: str) -> FunctionModel:
+            usage = RequestUsage(input_tokens=tokens, cost=Decimal(cost))
+            return FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('text')], usage=usage))
+
+        agent = Agent(
+            respond(50, '0.25'),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(respond(100, '0.5'), keep_messages=1, summarization_capabilities=[nested]),
+                instrumentation(tracer_provider, meter_provider),
+            ],
+        )
+
+        result = await agent.run('next', message_history=[_user('q'), _assistant(_LONG_REPLY)])
+
+        assert (result.usage.input_tokens, result.usage.cost) == (150, Decimal('0.75'))
+        spans = [span.attributes or {} for span in exporter.get_finished_spans()]
+        totals = {
+            name: sum(value for span in spans if isinstance(value := span.get(name), int | float))
+            for name in ('gen_ai.usage.input_tokens', 'gen_ai.aggregated_usage.input_tokens', 'operation.cost')
+        }
+        assert totals == {
+            'gen_ai.usage.input_tokens': 150,
+            'gen_ai.aggregated_usage.input_tokens': 150,
+            'operation.cost': 0.75,
+        }
+        assert _metric_totals(reader) == {'gen_ai.client.token.usage': 150, 'operation.cost': 0.75}
+
+    @pytest.mark.parametrize('omitted_usage', [False, True])
+    async def test_an_unknown_judge_cost_is_not_reported_as_known(
+        self, capfire: CaptureLogfire, omitted_usage: bool
+    ) -> None:
+        """The run's `chat` span has no cost when what is left to it can't be priced, next to a priced summary.
+
+        That holds when the run's own model has a price, which its response without usage can't lend to the judge's.
+        """
+
+        class PricedModel(FunctionModel):
+            @property
+            def system(self) -> str:
+                return 'openai'
+
+        def judge(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            scores = {'needed_verbatim': 0.0, 'still_matters': 0.0}
+            return ModelResponse(
+                parts=[ToolCallPart(info.output_tools[0].name, scores)], usage=RequestUsage(input_tokens=1000)
+            )
+
+        def respond(usage: RequestUsage) -> FunctionModel:
+            return FunctionModel(lambda _messages, _info: ModelResponse(parts=[TextPart('text')], usage=usage))
+
+        summarizing = SummarizingCompaction[None](
+            respond(RequestUsage(input_tokens=100, cost=Decimal('0.5'))), keep_messages=1
+        )
+        own = ModelResponse(parts=[TextPart('text')], usage=RequestUsage(unmeasured_requests=1))
+        agent = Agent(
+            PricedModel(lambda _messages, _info: own, model_name='gpt-4o')
+            if omitted_usage
+            else respond(RequestUsage(input_tokens=50)),
+            name='outer',
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                RelevanceCompaction[None](
+                    FunctionModel(judge), summarizer=summarizing, target_tokens=300, keep_tokens=10
+                ),
+                Instrumentation(),
+            ],
+        )
+        history = [message for i in range(5) for message in (_user(f'q{i}'), _assistant(f'a{i} ' * 400))]
+
+        result = await agent.run('next', message_history=history)
+
+        assert result.usage.cost == Decimal('0.5')
+        assert _chat_costs(capfire) == {'summarizing_compaction': 0.5, 'outer': None}
+
+    @pytest.mark.parametrize('tiered', [False, True])
+    async def test_an_unpriced_summary_is_not_reported_at_the_run_s_price(
+        self, capfire: CaptureLogfire, tiered: bool
+    ) -> None:
+        """A summary whose spans have no known cost doesn't add one, at the run's model's price, to the run's span."""
+
+        class PricedModel(FunctionModel):
+            @property
+            def system(self) -> str:
+                return 'openai'
+
+        def respond(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart('text')], usage=RequestUsage(input_tokens=1000))
+
+        summarizing = SummarizingCompaction[None](FunctionModel(respond), keep_messages=1)
+        agent = Agent(
+            PricedModel(respond, model_name='gpt-4o'),
+            name='outer',
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                TieredCompaction[None](tiers=[summarizing], target_tokens=1) if tiered else summarizing,
+                Instrumentation(),
+            ],
+        )
+
+        result = await agent.run('next', message_history=[_user('q'), _assistant(_LONG_REPLY)])
+
+        # 1,000 input tokens at $2.50 per million, for the run's own request only.
+        assert _chat_costs(capfire) == {'summarizing_compaction': None, 'outer': 0.0025}
+        # The run's usage does price the summary at its own model's rate, so its cost is more than the spans add up to.
+        assert result.usage.cost == Decimal('0.005')
+
+    @pytest.mark.parametrize('worker_instrumented', [True, False])
+    async def test_a_durable_summary_s_usage_is_reported_once(
+        self, capfire: CaptureLogfire, worker_instrumented: bool
+    ) -> None:
+        """The run's spans report a durable summary's usage only when the worker that wrote it didn't."""
+        summary = ModelResponse(parts=[TextPart('the summary')], usage=RequestUsage(input_tokens=100, output_tokens=20))
+        agent = Agent(
+            TestModel(),
+            name='durable_summary_usage',
+            deps_type=type(None),
+            capabilities=[
+                CompactionThreshold(tokens=1),
+                SummarizingCompaction(FunctionModel(lambda _messages, _info: summary), keep_messages=1),
+                SerializedContextDurability(),
+            ],
+        )
+        # A worker follows the agent's own instrumentation, not a capability of the run.
+        agent.instrument = worker_instrumented
+
+        history: list[ModelMessage] = [_user('q'), _assistant(_LONG_REPLY)]
+        result = await agent.run('next', message_history=history, capabilities=[Instrumentation()])
+
+        spans = [span['attributes'] for span in capfire.exporter.exported_spans_as_dict()]
+        assert ('summarizing_compaction' in {span.get('gen_ai.agent.name') for span in spans}) is worker_instrumented
+        assert result.usage.input_tokens > 100
+        for prefix in ('gen_ai.usage', 'gen_ai.aggregated_usage'):
+            assert sum(span.get(f'{prefix}.input_tokens', 0) for span in spans) == result.usage.input_tokens
 
     async def test_span_emitted_when_a_threshold_compacts(self, capfire: CaptureLogfire) -> None:
 
