@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
+from copy import deepcopy
+from traceback import walk_tb
 from typing import Any, Protocol
 
 from pydantic.json_schema import JsonSchemaValue
@@ -32,23 +34,24 @@ class _CoroutineOnlyLangChainTool(LangChainTool, Protocol):
     def arun(self, tool_input: dict[str, object]) -> Awaitable[object]: ...
 
 
-def _is_coroutine_only_tool(langchain_tool: LangChainTool) -> TypeIs[_CoroutineOnlyLangChainTool]:
-    """Whether the `NotImplementedError` from this tool's `run()` is LangChain saying the tool has no sync path."""
+def _has_only_coroutine(langchain_tool: LangChainTool) -> bool:
     try:
-        for name in ('run', '_run'):
-            # Check the defining class's module, not the method's (`functools.wraps` copies that onto an
-            # override), and by name so that LangChain is never imported. Nothing is read from the instance
-            # unless the class's method is LangChain's.
-            owner = next((cls for cls in type(langchain_tool).__mro__ if name in vars(cls)), None)
-            if owner is None or not owner.__module__.startswith('langchain_core.'):
-                return False
-            # A replacement set on the instance may have done work before raising.
-            if getattr(langchain_tool, name) != vars(owner)[name].__get__(langchain_tool):
-                return False
         return getattr(langchain_tool, 'coroutine', None) is not None and getattr(langchain_tool, 'func', None) is None
     except Exception:
         # A tool that can't be inspected keeps its original error.
         return False
+
+
+def _raised_inside_langchain(
+    langchain_tool: LangChainTool, error: NotImplementedError
+) -> TypeIs[_CoroutineOnlyLangChainTool]:
+    """Whether `error` is LangChain's own refusal to call the tool synchronously.
+
+    Any other frame under `run()`, such as a validator, a patched method or an override calling `super()`,
+    means code that must not be skipped or repeated raised or did work first.
+    """
+    frames = [frame for frame, _ in walk_tb(error.__traceback__)][1:]  # the first is the caller's
+    return bool(frames) and all(frame.f_globals['__name__'].startswith('langchain_core.') for frame in frames)
 
 
 __all__ = ('tool_from_langchain', 'LangChainToolset')
@@ -78,13 +81,16 @@ def tool_from_langchain(langchain_tool: LangChainTool) -> Tool:
     # restructures the arguments to match langchain tool run
     def proxy(*args: Any, **kwargs: Any) -> object:
         assert not args, 'This should always be called with kwargs'
-        # `run()` can modify the dict it receives, so each call gets its own.
+        tool_input = defaults | kwargs
+        # Validators can change nested values in place, so `arun()` needs a copy taken before `run()`.
+        # A sync tool gets the original objects.
+        async_input = deepcopy(tool_input) if _has_only_coroutine(langchain_tool) else None
         try:
-            return langchain_tool.run(defaults | kwargs)
-        except NotImplementedError:
-            if not _is_coroutine_only_tool(langchain_tool):
+            return langchain_tool.run(tool_input)
+        except NotImplementedError as e:
+            if async_input is None or not _raised_inside_langchain(langchain_tool, e):
                 raise
-            return langchain_tool.arun(defaults | kwargs)  # awaited by the tool's caller
+            return langchain_tool.arun(async_input)  # awaited by the tool's caller
 
     return Tool.from_schema(
         function=proxy,

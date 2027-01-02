@@ -18,7 +18,8 @@ from .._inline_snapshot import snapshot
 from ..conftest import try_import
 
 with try_import() as imports_successful:
-    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.callbacks import BaseCallbackHandler, CallbackManagerForToolRun
+    from langchain_core.runnables import RunnableConfig
     from langchain_core.tools import (
         BaseTool,
         StructuredTool,
@@ -315,3 +316,138 @@ def test_async_tool_validator_that_modifies_its_input():
         name='lookup', description='Look up a city.', args_schema=MutatingArgs, coroutine=echo
     )
     assert run_output(langchain_tool) == snapshot('{"lookup":"a!"}')
+
+
+def test_run_patched_on_the_class_to_raise():
+    """A `_run` patched on LangChain's class keeps the error it raises.
+
+    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
+    """
+
+    def disabled(*args: object, **kwargs: object) -> str:
+        raise NotImplementedError('disabled')
+
+    langchain_tool = StructuredTool(
+        name='lookup', description='Look up a city.', args_schema=CityArgs, coroutine=from_coroutine
+    )
+    with patch.object(StructuredTool, '_run', disabled), pytest.raises(NotImplementedError, match='disabled'):
+        run_output(langchain_tool)
+
+
+def test_validator_that_raises_not_implemented_error():
+    """A validator's `NotImplementedError` is re-raised after one validation.
+
+    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
+    """
+    calls: list[str] = []
+
+    class Unimplemented(BaseModel):
+        city: str
+
+        @field_validator('city')
+        @classmethod
+        def reject(cls, value: str) -> str:
+            calls.append('validate')
+            raise NotImplementedError('from validator')
+
+    langchain_tool = StructuredTool(
+        name='lookup', description='Look up a city.', args_schema=Unimplemented, coroutine=from_coroutine
+    )
+    with pytest.raises(NotImplementedError, match='from validator'):
+        run_output(langchain_tool)
+    assert calls == ['validate']
+
+
+def test_validator_that_modifies_a_nested_value():
+    """A validator that changes a nested list in place is applied once to what the coroutine gets.
+
+    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
+    """
+
+    class Tags(BaseModel):
+        tags: list[str]
+
+        @model_validator(mode='before')
+        @classmethod
+        def mark(cls, data: dict[str, list[str]]) -> dict[str, list[str]]:
+            data['tags'].append('checked')
+            return data
+
+    async def coroutine(tags: list[str]) -> str:
+        return ','.join(tags)
+
+    langchain_tool = StructuredTool(name='lookup', description='Look up tags.', args_schema=Tags, coroutine=coroutine)
+    assert run_output(langchain_tool) == snapshot('{"lookup":"a,checked"}')
+
+
+def test_coroutine_that_raises_not_implemented_error():
+    """The coroutine's own `NotImplementedError` reaches the caller after one call.
+
+    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
+    """
+    calls: list[str] = []
+
+    async def coroutine(city: str) -> str:
+        calls.append('coroutine')
+        raise NotImplementedError('from coroutine')
+
+    langchain_tool = StructuredTool(
+        name='lookup', description='Look up a city.', args_schema=CityArgs, coroutine=coroutine
+    )
+    with pytest.raises(NotImplementedError, match='from coroutine'):
+        run_output(langchain_tool)
+    assert calls == ['coroutine']
+
+
+@pytest.mark.parametrize('method', ['run', '_run'])
+def test_override_that_calls_langchains_method(method: str):
+    """A subclass whose `run` or `_run` does work and then calls LangChain's keeps the error.
+
+    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
+    """
+    calls: list[str] = []
+
+    class Run(StructuredTool):
+        def run(  # pyright: ignore[reportIncompatibleMethodOverride]
+            self, tool_input: dict[str, object]
+        ) -> object:
+            calls.append('override')
+            return super().run(tool_input)
+
+    class PrivateRun(StructuredTool):
+        def _run(
+            self,
+            *args: object,
+            config: RunnableConfig,
+            run_manager: CallbackManagerForToolRun | None = None,
+            **kwargs: object,
+        ) -> object:
+            calls.append('override')
+            return super()._run(*args, config=config, run_manager=run_manager, **kwargs)
+
+    tool_class = Run if method == 'run' else PrivateRun
+    langchain_tool = tool_class(
+        name='lookup', description='Look up a city.', args_schema=CityArgs, coroutine=from_coroutine
+    )
+    with pytest.raises(NotImplementedError, match='does not support sync invocation'):
+        run_output(langchain_tool)
+    assert calls == ['override']
+
+
+def test_func_that_calls_a_coroutine_only_tool():
+    """A `func` that hits another tool's `NotImplementedError` is not followed by its own coroutine.
+
+    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
+    """
+    calls: list[str] = []
+
+    def func(city: str) -> str:
+        calls.append('func')
+        return async_decorated.run({'city': city})
+
+    langchain_tool = StructuredTool(
+        name='lookup', description='Look up a city.', args_schema=CityArgs, func=func, coroutine=from_coroutine
+    )
+    with pytest.raises(NotImplementedError, match='does not support sync invocation'):
+        run_output(langchain_tool)
+    assert calls == ['func']

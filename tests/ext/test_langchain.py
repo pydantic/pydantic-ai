@@ -1,5 +1,5 @@
 import functools
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -257,39 +257,25 @@ def test_simulated_tool_string_input():
     assert result == snapshot('I was called with this string argument')
 
 
-async def from_coroutine(tool_input: dict[str, object]) -> str:
-    return 'from coroutine'
-
-
 def from_func(tool_input: dict[str, object]) -> str:
     return 'from func'
 
 
 @dataclass
 class SimulatedStructuredTool(SimulatedLangChainTool):
-    """Stands in for LangChain's `StructuredTool`, whose `run()` raises when there is no `func`."""
+    """A tool with the attributes of a coroutine-only `StructuredTool`, and no `arun()` to fall back to."""
 
     func: Callable[[dict[str, object]], str] | None = None
-    coroutine: Callable[[dict[str, object]], Awaitable[str]] | None = from_coroutine
+    coroutine: object = 'a coroutine'
 
     def run(self, *args: object, **kwargs: object) -> str:
         return self._run(*args)
 
     def _run(self, *args: object) -> str:
-        if self.func is None:
-            raise NotImplementedError('StructuredTool does not support sync invocation.')
+        assert self.func is not None
         tool_input = args[0]
         assert is_str_dict(tool_input)
         return self.func(tool_input)
-
-    async def arun(self, tool_input: dict[str, object]) -> str:
-        assert self.coroutine is not None
-        return await self.coroutine(tool_input)
-
-
-# The adapter tells LangChain's own methods apart by the module of the class that defines them.
-SimulatedStructuredTool.__module__ = 'langchain_core.tools.simulated'
-SimulatedStructuredTool.run.__module__ = 'langchain_core.tools.simulated'
 
 
 class OverridesRun(SimulatedStructuredTool):
@@ -322,7 +308,7 @@ class OutsideLangChain(SimulatedLangChainTool):
 
 
 class UnreadableCoroutine(SimulatedStructuredTool):
-    """Keeps LangChain's `run()` and `_run()`, with a `coroutine` that can't be read."""
+    """A `coroutine` that can't be read."""
 
     def __getattribute__(self, name: str) -> object:
         if name == 'coroutine':
@@ -336,18 +322,6 @@ def simulated_output(tool: SimulatedLangChainTool) -> str:
 
 
 CITY_ARGS = {'city': {'title': 'City', 'type': 'string'}}
-
-
-def test_coroutine_only_tool_is_awaited():
-    """A tool with only a coroutine is awaited, directly and through `LangChainToolset`.
-
-    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
-    """
-    tool = SimulatedStructuredTool(name='lookup', description='Look up a city.', args=CITY_ARGS)
-    assert simulated_output(tool) == '{"lookup":"from coroutine"}'
-
-    agent = Agent('test', toolsets=[LangChainToolset([tool])])
-    assert agent.run_sync('foobar').output == '{"lookup":"from coroutine"}'
 
 
 @pytest.mark.parametrize('tool_class', [OverridesRun, OverridesPrivateRun, WrapsRun, OutsideLangChain])
@@ -404,51 +378,29 @@ def test_unreadable_coroutine_keeps_the_sync_path():
     assert simulated_output(tool) == '{"lookup":"from func"}'
 
 
-class RaisingRun(SimulatedStructuredTool):
+class RaisingRun(SimulatedLangChainTool):
     def run(self, *args: object, **kwargs: object) -> str:
         raise NotImplementedError('from the tool')
 
 
-class RaisingPrivateRun(SimulatedStructuredTool):
-    def _run(self, *args: object) -> str:
-        raise NotImplementedError('from the tool')
-
-
-class RaisingOutsideLangChain(SimulatedLangChainTool):
+class RaisingCoroutineOnly(SimulatedStructuredTool):
     def run(self, *args: object, **kwargs: object) -> str:
         raise NotImplementedError('from the tool')
 
 
-@pytest.mark.parametrize('tool_class', [RaisingRun, RaisingPrivateRun, RaisingOutsideLangChain, UnreadableCoroutine])
-def test_not_implemented_error_is_kept(tool_class: type[SimulatedLangChainTool]):
-    """A `NotImplementedError` that LangChain's own sync path did not raise, or from a tool that can't be inspected, is re-raised.
+@pytest.mark.parametrize('tool_class', [RaisingRun, RaisingCoroutineOnly])
+def test_not_implemented_error_from_the_tool_is_kept(tool_class: type[SimulatedLangChainTool]):
+    """A `NotImplementedError` from the tool's own code is re-raised.
 
     Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
     """
     tool = tool_class(name='lookup', description='Look up a city.', args=CITY_ARGS)
-    message = 'from the tool' if tool_class is not UnreadableCoroutine else 'does not support sync invocation'
-    with pytest.raises(NotImplementedError, match=message):
-        simulated_output(tool)
-
-
-@pytest.mark.parametrize('method', ['run', '_run'])
-def test_not_implemented_error_from_a_replaced_method_is_kept(method: str):
-    """A `run` or `_run` set on one instance keeps the error it raises.
-
-    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
-    """
-    tool = SimulatedStructuredTool(name='lookup', description='Look up a city.', args=CITY_ARGS)
-
-    def replacement(*args: object, **kwargs: object) -> str:
-        raise NotImplementedError('from replacement')
-
-    object.__setattr__(tool, method, replacement)
-    with pytest.raises(NotImplementedError, match='from replacement'):
+    with pytest.raises(NotImplementedError, match='from the tool'):
         simulated_output(tool)
 
 
 def test_func_that_raises_not_implemented_error_is_called_once():
-    """A tool with a `func` that raises is not run a second time through its coroutine.
+    """A `func` that raises is called once.
 
     Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
     """
@@ -464,45 +416,19 @@ def test_func_that_raises_not_implemented_error_is_called_once():
     assert calls == ['func']
 
 
-def test_coroutine_that_raises_not_implemented_error_is_called_once():
-    """The coroutine's own `NotImplementedError` reaches the caller after one call.
+def test_sync_tool_receives_the_default_objects():
+    """A tool with a `func` gets the schema's default objects themselves, not copies.
 
     Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
     """
-    calls: list[str] = []
+    default: list[str] = []
+    received: list[object] = []
 
-    async def coroutine(tool_input: dict[str, object]) -> str:
-        calls.append('coroutine')
-        raise NotImplementedError('from coroutine')
+    def func(tool_input: dict[str, object]) -> str:
+        received.append(tool_input['tags'])
+        return 'from func'
 
-    tool = SimulatedStructuredTool(name='lookup', description='Look up a city.', args=CITY_ARGS, coroutine=coroutine)
-    with pytest.raises(NotImplementedError, match='from coroutine'):
-        simulated_output(tool)
-    assert calls == ['coroutine']
-
-
-class MutatesInput(SimulatedStructuredTool):
-    def _parse_input(self, tool_input: dict[str, object]) -> None:
-        tool_input['city'] = f'{tool_input["city"]}!'
-
-    def run(self, *args: object, **kwargs: object) -> str:
-        tool_input = args[0]
-        assert is_str_dict(tool_input)
-        self._parse_input(tool_input)
-        return super().run(*args, **kwargs)
-
-
-MutatesInput.run.__module__ = MutatesInput.__module__ = 'langchain_core.tools.simulated'
-
-
-async def echo(tool_input: dict[str, object]) -> str:
-    return repr(tool_input)
-
-
-def test_arun_receives_input_that_run_did_not_modify():
-    """Changes that `run()` makes to its input do not reach `arun()`.
-
-    Not a VCR test: the behavior is local tool dispatch, and `TestModel` reaches it without a provider.
-    """
-    tool = MutatesInput(name='lookup', description='Look up a city.', args=CITY_ARGS, coroutine=echo)
-    assert simulated_output(tool) == snapshot('{"lookup":"{\'city\': \'a\'}"}')
+    args: dict[str, JsonSchemaValue] = {'tags': {'title': 'Tags', 'type': 'array', 'default': default}}
+    tool = SimulatedStructuredTool(name='lookup', description='Look up a city.', args=args, func=func)
+    tool_from_langchain(tool).function()  # pyright: ignore[reportCallIssue]
+    assert received[0] is default

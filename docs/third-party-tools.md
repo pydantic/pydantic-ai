@@ -14,7 +14,7 @@ See the [MCP Client](./mcp/client.md) documentation for how to use MCP servers w
 
 If you'd like to use a tool from LangChain's [community tool library](https://python.langchain.com/docs/integrations/tools/) with Pydantic AI, you can use the [`tool_from_langchain`][pydantic_ai.ext.langchain.tool_from_langchain] convenience method. Note that Pydantic AI will not validate the arguments in this case -- it's up to the model to provide arguments matching the schema specified by the LangChain tool, and up to the LangChain tool to raise an error if the arguments are invalid.
 
-A LangChain tool that has only a coroutine, such as `@tool` on an `async def`, is awaited.
+A LangChain tool created from only a coroutine, such as `@tool` on an `async def`, is awaited.
 
 You will need to install the `langchain-community` package and any others required by the tool in question.
 
