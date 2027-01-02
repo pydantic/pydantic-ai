@@ -7,9 +7,10 @@ and connects only to the addresses the policy checked.
 
 A listener applying `PRIVATE_ADDRESS_BLOCK` carries the traffic the request guards also see. A connection names
 only its host and port, and Chromium shares one across requests of different kinds to the same host, so the domain
-rules, which depend on the kind, stay with the guards. With the address block off, `CDPBrowser` still runs that
-listener for an enforced policy, allowing every address, since Chrome opens no WebTransport through a proxy. It also
-sends its WebSockets, which CDP `Fetch` never pauses, through a listener applying the run's whole policy.
+rules, which depend on the kind, stay with the guards. With the address block off, both browser capabilities still
+run a listener for an enforced policy, applying `ALLOW_EVERYTHING`, since Chromium opens no WebTransport through a
+proxy; `PlaywrightBrowser` does so only for a browser it launches with no proxy already set. `CDPBrowser` also sends
+its WebSockets, which CDP `Fetch` never pauses, through a listener applying the run's whole policy.
 """
 
 from __future__ import annotations
@@ -43,6 +44,9 @@ REPLY_NOT_ALLOWED = b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00'
 
 PRIVATE_ADDRESS_BLOCK = EgressPolicy()
 """The policy a listener for traffic the request guards see applies: the private-address block alone, on every name."""
+ALLOW_EVERYTHING = EgressPolicy(block_private_addresses=False)
+"""The policy of a listener that relays every address: it runs only so Chromium has a proxy for `https` and opens no
+WebTransport."""
 
 
 @asynccontextmanager
@@ -149,8 +153,10 @@ async def open_destination(
     policy a listener applies; `PRIVATE_ADDRESS_BLOCK` reads the kind only to resolve every one and ignores the
     scheme. A name the policy does not already refuse by name is looked up whenever `block_private_addresses` holds,
     whatever `resolved_kinds` leaves out. The lookup is made here rather than in `refusal_reason` so the connection
-    goes to the addresses the policy checked. A host that holds a NUL or does not parse back to itself cannot be
-    classified, so it is refused.
+    goes to the addresses the policy checked. A name the policy needs no lookup for is looked up all the same, so
+    that `dial_first` can try its addresses staggered; when that lookup does not answer, the name is dialed as it is.
+    A `localhost` name is not looked up there: it gets both loopback addresses.
+    A host that holds a NUL or does not parse back to itself cannot be classified, so it is refused.
     """
     if '\0' in host:
         return None
@@ -166,17 +172,31 @@ async def open_destination(
     checked = replace(request, resolved_addresses=addresses or (), resolution_failed=needs_lookup and addresses is None)
     if policy.refuse(checked) is not None or (needs_lookup and not addresses):
         return None
+    if addresses is None and not is_ip_literal(parsed):
+        # Reached only without the block, which looks up every name it has not refused: these addresses go unchecked.
+        if is_localhost(parsed):
+            # Chromium gives these names both loopback addresses itself, whatever the resolver says.
+            addresses = ('127.0.0.1', '::1')
+        else:
+            addresses = await resolve_host(parsed)
     return await dial_first(addresses or (parsed,), port)
+
+
+def is_localhost(host: str) -> bool:
+    """Whether `host` is `localhost` or a name under it, with or without a trailing dot."""
+    name = host.removesuffix('.')
+    return name == 'localhost' or name.endswith('.localhost')
 
 
 async def dial_first(addresses: Sequence[str], port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Connect to the first of `addresses` that answers, and raise the last error when none does.
 
-    The addresses are the IP literals the policy checked, so no attempt looks the name up again. They are tried in
+    The addresses are IP literals, so no attempt looks the name up again, except that without the block a name whose
+    lookup did not answer arrives as it is. With the block on they are the ones the policy checked. They are tried in
     the resolver's order, alternating between IPv6 and IPv4 as RFC 8305 does. Each attempt runs alone for
-    `STAGGER_SECONDS`, or until it fails, and the next starts alongside it, with at most `_MAX_OPEN_ATTEMPTS` open at once
-    and `_MAX_ADDRESSES` tried in all. The first to connect wins and the rest are
-    cancelled, so an address that drops packets does not hold up the ones behind it.
+    `STAGGER_SECONDS`, or until it fails, and the next starts alongside it, with at most `_MAX_OPEN_ATTEMPTS` open at
+    once and `_MAX_ADDRESSES` tried in all. The first to connect wins and the rest are cancelled, so an address that
+    drops packets does not hold up the ones behind it.
     """
     remaining = interleave_families(addresses)[:_MAX_ADDRESSES]
     attempts: list[asyncio.Task[Connection]] = []
