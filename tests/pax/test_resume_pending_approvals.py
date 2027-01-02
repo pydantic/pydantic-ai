@@ -93,6 +93,8 @@ def _shell(
     agent: Agent[None, str],
     plugins: Sequence[AgentCapability[None]] = (),
     permissions: PermissionMode = 'auto',
+    *,
+    code_mode: bool = False,
 ) -> tuple[SessionRuntime[None, str], io.StringIO]:
     output = io.StringIO()
     process = PaxProcess.open(SettingsStore(db_dir / 'config.db'))
@@ -103,7 +105,7 @@ def _shell(
         plugins=plugins,
         usage_limits=None,
         console=console,
-        settings=Settings(model=None, code_mode=False, session_namer=False, permissions=permissions),
+        settings=Settings(model=None, code_mode=code_mode, session_namer=False, permissions=permissions),
         store=None,
         builtin_plugins=(),
         project=ProjectSettings(),
@@ -2167,7 +2169,9 @@ def _call(command: str, call_id: str | None = None) -> ToolCallPart:
     return ToolCallPart('run_command', {'command': command}, tool_call_id=call_id or command)
 
 
-def _command_tool(started: list[str], running: anyio.Event | None = None, *, returns: Sequence[str] = ()) -> Tool[None]:
+def _command_tool(
+    started: list[str], running: anyio.Event | None = None, *, returns: Sequence[str] = (), name: str = 'run_command'
+) -> Tool[None]:
     """A shell tool `Permissions` holds, whose body never returns except for the commands in `returns`."""
 
     async def run_command(command: str) -> str:
@@ -2179,7 +2183,7 @@ def _command_tool(started: list[str], running: anyio.Event | None = None, *, ret
         return f'ran {command}'
 
     metadata = {'code_arg_name': 'command', 'code_arg_language': 'shell'}
-    return Tool(run_command, metadata=metadata, sequential=True)
+    return Tool(run_command, name=name, metadata=metadata, sequential=True)
 
 
 def _scripted_agent(
@@ -2225,12 +2229,13 @@ async def _stop_then_follow_up(
     permissions: PermissionMode = 'auto',
     cancel: bool = True,
     restart: bool = False,
+    code_mode: bool = False,
 ) -> PendingDeferred | None:
     """Stop a turn once `stop` is set, by cancelling it unless it fails itself, then ask what happened.
 
     Returns the saved pause as it was at the stop.
     """
-    shell, _ = _shell(tmp_path, tmp_path / 'db', agent, plugins=plugins, permissions=permissions)
+    shell, _ = _shell(tmp_path, tmp_path / 'db', agent, plugins=plugins, permissions=permissions, code_mode=code_mode)
     conversation_id = shell.session.summary.id
     store = shell.session.pending_deferred_store
     assert store is not None
@@ -2347,7 +2352,7 @@ async def test_failed_delete_of_the_pause_starts_no_approved_call(
 
 
 @dataclass
-class _DropsAnswers(AbstractCapability[None]):
+class _KeepsPauseSaved(AbstractCapability[None]):
     async def wrap_run_event_stream(
         self, ctx: RunContext[None], *, stream: AsyncIterable[AgentStreamEvent]
     ) -> AsyncIterable[AgentStreamEvent]:
@@ -2356,8 +2361,8 @@ class _DropsAnswers(AbstractCapability[None]):
                 yield event
 
 
-async def test_pause_left_behind_by_a_started_call_vouches_for_nothing(tmp_path: Path) -> None:
-    """A stream wrapper can keep Pax from seeing the answer, so the saved pause outlives the start of the call.
+async def test_call_started_with_its_pause_still_saved_keeps_unknown_outcome(tmp_path: Path) -> None:
+    """When the saved pause is still there after the call started, its outcome stays unknown.
 
     Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
     """
@@ -2367,7 +2372,7 @@ async def test_pause_left_behind_by_a_started_call_vouches_for_nothing(tmp_path:
     stop = anyio.Event()
 
     agent = _scripted_agent([_command_tool(started, stop)], [[_call('rm a')]], read)
-    plugins = [_approver(asked, anyio.Event(), yes=1), _DropsAnswers()]
+    plugins = [_approver(asked, anyio.Event(), yes=1), _KeepsPauseSaved()]
     row = await _stop_then_follow_up(tmp_path, agent, stop, plugins)
 
     assert row is not None
@@ -2411,6 +2416,34 @@ async def test_mixed_response_vouches_for_no_call_that_ran(tmp_path: Path) -> No
     await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop)])
 
     assert read == ['the notes', UNKNOWN_OUTCOME_TOOL_RETURN]
+
+
+async def test_code_cell_stopped_at_a_held_command_keeps_unknown_outcome(tmp_path: Path) -> None:
+    """A `run_code` cell that acted before reaching a held command has started, and no pause is saved for it.
+
+    Not a VCR test: it exercises Pax's own history repair around a cancelled terminal turn.
+    """
+    effects: list[str] = []
+    started: list[str] = []
+    asked: list[str] = []
+    read: list[str] = []
+    stop = anyio.Event()
+
+    def note() -> str:
+        effects.append('noted')
+        return 'noted'
+
+    code = "await note()\nawait shell(command='rm a')"
+    agent = _scripted_agent(
+        [Tool(note), _command_tool(started, name='shell')],
+        [[ToolCallPart('run_code', {'code': code}, tool_call_id='cell-1')]],
+        read,
+    )
+    row = await _stop_then_follow_up(tmp_path, agent, stop, [_approver(asked, stop)], code_mode=True)
+
+    assert (effects, started, asked) == (['noted'], [], ['rm a'])
+    assert row is None
+    assert read == [UNKNOWN_OUTCOME_TOOL_RETURN]
 
 
 async def test_call_that_asked_from_inside_its_body_keeps_unknown_outcome(tmp_path: Path) -> None:

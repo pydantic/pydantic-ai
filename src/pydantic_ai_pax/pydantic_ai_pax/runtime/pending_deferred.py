@@ -252,11 +252,7 @@ class PendingCheckpoint:
         self._watched = True
 
     def moved_on(self) -> None:
-        """Stop vouching for the saved pause: its row can outlive the start of a call.
-
-        Only the consumer of the run's events deletes the row, so a stream wrapper that drops the answer leaves it
-        behind while the calls run.
-        """
+        """Stop vouching for the saved pause, whose row can still be there once its calls start."""
         self._answered = self._requests
 
     async def calls_not_run(self, run_id: str | None) -> frozenset[str]:
