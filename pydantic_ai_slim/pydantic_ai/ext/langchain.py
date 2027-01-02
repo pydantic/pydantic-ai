@@ -51,7 +51,7 @@ def _raised_inside_langchain(
     means code that must not be skipped or repeated raised or did work first.
     """
     frames = [frame for frame, _ in walk_tb(error.__traceback__)][1:]  # the first is the caller's
-    return bool(frames) and all(frame.f_globals['__name__'].startswith('langchain_core.') for frame in frames)
+    return bool(frames) and all(frame.f_globals.get('__name__', '').startswith('langchain_core.') for frame in frames)
 
 
 __all__ = ('tool_from_langchain', 'LangChainToolset')
