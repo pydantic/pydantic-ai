@@ -5628,7 +5628,11 @@ def test_sarvam(model_name: str, expected: dict[str, object]):
 def test_stav_bare_name():
     profile = StavProvider.model_profile('auto')
     assert _normalize(profile) == snapshot(
-        {'json_schema_transformer': OpenAIJsonSchemaTransformer, 'may_tokenize_special_tokens_in_content': True}
+        {
+            'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'openai_usage_provider_details': ('cost', 'cost_currency'),
+            'may_tokenize_special_tokens_in_content': True,
+        }
     )
 
 
@@ -5638,6 +5642,7 @@ def test_stav_deepseek():
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'openai_usage_provider_details': ('cost', 'cost_currency'),
             'supports_thinking': True,
             'may_tokenize_special_tokens_in_content': True,
         }
@@ -5650,6 +5655,7 @@ def test_stav_mistral():
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'openai_usage_provider_details': ('cost', 'cost_currency'),
             'tool_call_id_length': 9,
             'may_tokenize_special_tokens_in_content': True,
         }
@@ -5662,6 +5668,7 @@ def test_stav_gpt_oss():
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': _GptOssJsonSchemaTransformer,
+            'openai_usage_provider_details': ('cost', 'cost_currency'),
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'supported_native_tools': frozenset(
@@ -5682,6 +5689,7 @@ def test_stav_openai():
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'openai_usage_provider_details': ('cost', 'cost_currency'),
             'supports_json_schema_output': True,
             'supports_json_object_output': True,
             'supports_image_output': True,
@@ -5709,6 +5717,7 @@ def test_stav_anthropic():
     assert _normalize(profile) == snapshot(
         {
             'json_schema_transformer': OpenAIJsonSchemaTransformer,
+            'openai_usage_provider_details': ('cost', 'cost_currency'),
             'supported_image_media_types': frozenset({'image/gif', 'image/jpeg', 'image/png', 'image/webp'}),
             'thinking_tags': ('<thinking>', '</thinking>'),
             'mimics_assistant_message_formatting': True,

@@ -39,7 +39,11 @@ from ._citations import (
 )
 from ._errors import map_api_errors
 from ._model_names import OpenAIModelName
-from ._response_fields import add_reasoning_tokens_omitted_from_completion_tokens, map_usage
+from ._response_fields import (
+    add_reasoning_tokens_omitted_from_completion_tokens,
+    map_usage,
+    usage_provider_details,
+)
 from ._settings import OpenAIChatModelSettings
 
 _DEPRECATED_HOOKS = {'_validate_response': 'validate_chunks'}
@@ -171,6 +175,7 @@ class OpenAIStreamedResponse(StreamedResponse):
         )
         if chunk.usage is not None or not cumulative:
             self._add_usage(self._map_usage(chunk), reported=chunk.usage is not None, cumulative=cumulative)
+        self._add_usage_provider_details(chunk)
 
         if chunk.id:  # pragma: no branch
             self.provider_response_id = chunk.id
@@ -189,6 +194,12 @@ class OpenAIStreamedResponse(StreamedResponse):
         if chunk_provider_details := self._map_chunk_provider_details(chunk):
             self.provider_details = {**(self.provider_details or {}), **chunk_provider_details}
         self._record_unmapped_chunk_data(chunk)
+
+    def _add_usage_provider_details(self, chunk: ChatCompletionChunk) -> None:
+        if usage_details := usage_provider_details(
+            chunk.usage, self._model_profile.get('openai_usage_provider_details', ())
+        ):
+            self.provider_details = {**(self.provider_details or {}), **usage_details}
 
     def _flush_pending_chat_annotations(self) -> Iterator[ModelResponseStreamEvent]:
         if not self._pending_raw_annotations:
