@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Literal, cast
+from typing import Literal, TypeVar, TypeVarTuple, cast
 
 import pytest
 from anyio import to_thread
@@ -73,6 +73,8 @@ def real_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, calls: list[
     monkeypatch.setattr(claude_code, 'ensure_sdk', ensure_sdk)
 
 
+ThreadResult = TypeVar('ThreadResult')
+ThreadArgs = TypeVarTuple('ThreadArgs')
 Login = Literal['code', 'browser', 'no-link']
 """How `FakeLogin` ends: once `good-code` is pasted, by itself as the browser finishes, or with no link."""
 
@@ -243,6 +245,58 @@ async def test_a_cancelled_paste_signs_nothing_in(tmp_path: Path, monkeypatch: p
     assert message == claude_code.CANCELLED
     assert isinstance(message, SignInCancelled)
     assert not (await to_thread.run_sync(claude_code.status)).logged_in
+
+
+@pytest.mark.parametrize('path', ['cancel', 'timeout'])
+async def test_login_does_not_wait_for_the_thread_waiting_on_claude(
+    path: Literal['cancel', 'timeout'], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Since `anyio` 4.17.0 a cancelled `run_sync` waits for its thread unless `abandon_on_cancel=True`.
+
+    Not a VCR test: it talks to `claude`, not a provider, and stands in for an `anyio` version newer than the lock's.
+    """
+    fake_claude(tmp_path, monkeypatch)
+    running: list[claude_code.RunningLogin] = []
+    start_login = claude_code.start_login
+    waiting = asyncio.Event()
+    abandoned_on_cancel: list[bool] = []
+
+    def start(profile: str | None) -> claude_code.RunningLogin:
+        running.append(start_login(profile))
+        return running[-1]
+
+    async def run_sync(
+        func: Callable[[*ThreadArgs], ThreadResult],
+        *args: *ThreadArgs,
+        abandon_on_cancel: bool = False,
+    ) -> ThreadResult:
+        if not any(func == login.process.wait for login in running):
+            return await to_thread.run_sync(func, *args, abandon_on_cancel=abandon_on_cancel)
+        waiting.set()
+        try:
+            return await to_thread.run_sync(func, *args, abandon_on_cancel=True)
+        except asyncio.CancelledError:
+            # Without `abandon_on_cancel`, 4.17.0 would wait here for a thread that only `login` can end afterwards.
+            # Record that instead of waiting, so a regression fails at once.
+            abandoned_on_cancel.append(abandon_on_cancel)
+            raise
+
+    async def read_line(prompt: str, *, console: Console, hidden: bool = False) -> str | None:
+        await waiting.wait()
+        if path == 'timeout':
+            await asyncio.Event().wait()
+        return None
+
+    monkeypatch.setattr(claude_code, 'start_login', start)
+    monkeypatch.setattr(claude_code, 'to_thread', SimpleNamespace(run_sync=run_sync))
+    monkeypatch.setattr(claude_code.line_input, 'read_line', read_line)
+    if path == 'timeout':
+        monkeypatch.setattr(claude_code, 'LOGIN_TIMEOUT', 0)
+        with pytest.raises(UserError, match='Claude Code login timed out'):
+            await claude_code.login(console=Console(file=io.StringIO()))
+    else:
+        assert await claude_code.login(console=Console(file=io.StringIO())) == claude_code.CANCELLED
+    assert abandoned_on_cancel == [True]
 
 
 @pytest.mark.subprocess(reason='`claude auth login` reads a pasted code from a real pipe and exits')
