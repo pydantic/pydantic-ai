@@ -251,6 +251,22 @@ class Room(BaseModel):
     floor: int = Field(validation_alias=AliasChoices('floorIn', 'floorOut'), serialization_alias='floorOut')
 ```
 
+A tool that takes `**kwargs` and has a parameter with a `Field(alias=...)` and a default can get the default in the activity in place of the value the model sent. Use `Field(validation_alias=AliasChoices('maxItems', 'limit'))` in place of `Field(alias='maxItems')`:
+
+```python
+from typing import Annotated
+
+from pydantic import AliasChoices, Field
+
+
+def search(
+    limit: Annotated[int, Field(validation_alias=AliasChoices('maxItems', 'limit'))] = 10,
+    **filters: int,
+) -> str: ...
+```
+
+The model still sees `maxItems`, and the activity accepts both names, so a caller can use either one. Don't send both at once: which one wins differs between Pydantic versions.
+
 A `SecretStr`, `SecretBytes` or `Secret[T]` argument crosses with its value, at the top level or nested in a model, so the tool gets the secret rather than the `'**********'` Pydantic writes for it in JSON mode. Temporal stores the value in the workflow history in plaintext, as it already stores the model response that requested the call. A secret that isn't in the model response, because a [hook](../hooks.md) added it to the arguments or a validator built it, say from a reference the model passed, is stored there too. Encrypt history with a [payload codec](https://docs.temporal.io/develop/python/converters-and-encryption#custom-payload-codec), and give the tool secrets your application owns, such as API keys, through [`deps`](../dependencies.md) rather than tool arguments, so the model never sees or chooses them. Temporal stores `deps` in history as well, so the payload codec covers both. A call that an earlier Pydantic AI version scheduled recorded the mask as its input, so its retries still get `'**********'`. Where a secret's place in the argument's JSON form can't be matched to its place in the Python form, as for one inside a `Json` value, a set, or a list that a serializer of your own may reorder, the tool gets the mask; see [Secrets in tool arguments](../durable_execution/overview.md#secrets-in-tool-arguments) for when a warning is issued.
 
 ### Agent Run Context and Dependencies

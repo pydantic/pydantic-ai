@@ -95,6 +95,24 @@ The model request, tool, MCP and capability tasks are registered on the Hatchet 
 
 Hatchet keeps task inputs and outputs, including prompts, model responses, tool arguments and results, and `deps`, in its event log. Read credentials from the worker's environment rather than passing them in `deps`.
 
+### Aliased Tool Arguments
+
+A tool that takes `**kwargs` and has a parameter with a `Field(alias=...)` and a default can get the default in the child task in place of the value the model sent. Use `Field(validation_alias=AliasChoices('maxItems', 'limit'))` in place of `Field(alias='maxItems')`:
+
+```python
+from typing import Annotated
+
+from pydantic import AliasChoices, Field
+
+
+def search(
+    limit: Annotated[int, Field(validation_alias=AliasChoices('maxItems', 'limit'))] = 10,
+    **filters: int,
+) -> str: ...
+```
+
+The model still sees `maxItems`, and the child task accepts both names, so a caller can use either one. Don't send both at once: which one wins differs between Pydantic versions.
+
 ### Secrets in Tool Arguments
 
 A function tool's arguments reach its durable task as JSON. A `SecretStr`, `SecretBytes` or `Secret[T]` argument whose place in the JSON form can be matched is sent with its value, so the tool gets the secret and Hatchet keeps it in the task's input; see [Secrets in tool arguments](overview.md#secrets-in-tool-arguments) for the secrets that stay masked.

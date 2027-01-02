@@ -589,6 +589,12 @@ def alias_kwargs(city: Annotated[str, Field(alias='cityName')], **counts: int) -
     pass
 
 
+def alias_choices_kwargs(
+    limit: Annotated[int, Field(validation_alias=AliasChoices('maxItems', 'limit'))] = 10, **filters: int
+) -> None:
+    pass
+
+
 def typed_dict(venue: Venue, guests: int) -> None:
     pass
 
@@ -656,6 +662,16 @@ REVALIDATION_CASES = [
     RevalidationCase('alias-default', alias_default, {}, 'by_name', {'city': 'Paris'}),
     RevalidationCase(
         'alias-kwargs', alias_kwargs, {'cityName': 'Paris', 'nights': 2}, 'by_name', {'city': 'Paris', 'nights': 2}
+    ),
+    RevalidationCase(
+        'alias-choices-kwargs',
+        alias_choices_kwargs,
+        {'maxItems': 3, 'year': 2024},
+        'by_name',
+        {'limit': 3, 'year': 2024},
+    ),
+    RevalidationCase(
+        'alias-choices-kwargs-default', alias_choices_kwargs, {'year': 2024}, 'by_name', {'limit': 10, 'year': 2024}
     ),
     RevalidationCase(
         'typed-dict',
