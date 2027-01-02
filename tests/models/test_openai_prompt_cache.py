@@ -4186,7 +4186,9 @@ async def test_compaction_profile_flag_overrides_the_host(
     allow_model_requests: None, flag: bool | None, endpoint: str, sends_fields: bool
 ):
     """Not a VCR test: it pins which fields are omitted, and no endpoint but OpenAI's can be recorded."""
-    profile = OpenAIModelProfile(openai_responses_compact_supports_conversation_fields=flag)
+    profile = OpenAIModelProfile()
+    if flag is not None:
+        profile['openai_responses_compact_supports_conversation_fields'] = flag
 
     body = await _compaction_body(settings=_settings(), endpoint=endpoint, profile=profile)
 

@@ -723,7 +723,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     `profile=` or in a provider subclass's `model_profile`.
     """
 
-    openai_responses_compact_supports_conversation_fields: bool | None
+    openai_responses_compact_supports_conversation_fields: bool
     """Whether `/responses/compact` takes the `tools`, `reasoning`, `text` and `parallel_tool_calls` of a request.
 
     Default: unset for `gpt-6.1-sol` and its dated snapshots, where the host decides; `False` for every other OpenAI
@@ -732,7 +732,7 @@ class OpenAIModelProfile(ModelProfile, total=False):
     When `True`, a compaction request carries those of the request about to be sent, so it can read the
     conversation's prompt cache, except in the cases
     [the OpenAI models docs](https://pydantic.dev/docs/ai/models/openai/#prompt-cache-on-compaction-requests) list,
-    which leave them out whatever the endpoint. When `False`, it sends none of them. When unset or `None`, the host
+    which leave them out whatever the endpoint. When `False`, it sends none of them. When unset, the host
     decides: they're sent to `api.openai.com`, by the host of the SDK client's base URL, and not to regional hosts
     such as `eu.api.openai.com`, or to services and proxies reached through `OpenAIProvider`, which need `True`. An explicit
     value wins, set either in the model's `profile=` or in a provider subclass's `model_profile`.
@@ -807,6 +807,10 @@ def validate_openai_profile(profile: ModelProfile) -> None:
             'If `openai_chat_send_back_thinking_parts` is "field", '
             '`openai_chat_thinking_field` must be set to a non-None value.'
         )
+
+
+_GPT_6_1_SOL_MODEL = re.compile(r'gpt-6\.1-sol(-\d{4}-\d{2}-\d{2})?')
+"""`gpt-6.1-sol` and its dated snapshots."""
 
 
 def openai_model_profile(model_name: str) -> ModelProfile:
@@ -884,7 +888,7 @@ def openai_model_profile(model_name: str) -> ModelProfile:
     # Without the conversation's `tools`, `reasoning`, `text` and `parallel_tool_calls`, `/responses/compact` misses
     # the prompt cache. Measured on `gpt-6.1-sol` only: 0 of 5628 input tokens read from the cache without them, and
     # 5662 of 5763 with them (2027-01-02). Left unset there, for the host to decide, and off for every other model.
-    if not re.fullmatch(r'gpt-6\.1-sol(-\d{4}-\d{2}-\d{2})?', model_name):
+    if not _GPT_6_1_SOL_MODEL.fullmatch(model_name):
         profile['openai_responses_compact_supports_conversation_fields'] = False
     if model_name.startswith('gpt-oss'):
         # gpt-oss gives a mid-conversation `system` message little more weight than the user's own words: on hosts
