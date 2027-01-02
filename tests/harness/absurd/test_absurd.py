@@ -67,9 +67,12 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext, ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, DynamicToolset, ExternalToolset, FunctionToolset
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness import BackgroundTools
 from pydantic_ai_harness.absurd import AbsurdDurability, ReplayDivergenceError
 from pydantic_ai_harness.absurd._operation_backend import (
@@ -1833,6 +1836,78 @@ async def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
     stored = await checkpoints(absurd, ctx.task_id)
     assert list(stored)[: len(recorded)] == list(recorded)
     assert stored[marker] is started_with_patch
+
+
+@pytest.mark.parametrize(
+    'started_with_patch', [True, False], ids=['started with the patch', 'recorded before the patch']
+)
+async def test_a_failed_token_count_moves_on_only_with_the_patch(
+    absurd: AsyncAbsurd, monkeypatch: pytest.MonkeyPatch, started_with_patch: bool
+) -> None:
+    """Not a VCR test: the count has to fail, and the subject is what Absurd checkpoints.
+
+    A task with a checkpoint behind the failed count, recorded before the patch, keeps raising the error when it's
+    attempted again. Faking `replay_patched` off stands in for the code before the upgrade, which never asked it.
+    """
+
+    class FailingCountModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            raise ModelHTTPError(529, self.model_name)
+
+    class WorkingCountModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            return RequestUsage(input_tokens=1)
+
+    def ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('ok')])
+
+    agent = Agent(
+        FailingCountModel(ok, model_name='primary'),
+        name='failed_count',
+        capabilities=[
+            ModelFallback('backup'),
+            AbsurdDurability(models={'backup': WorkingCountModel(ok, model_name='backup')}),
+        ],
+    )
+    marker = 'pydantic_ai:patch:pydantic_ai:failed_token_count_is_failed_attempt'
+    expected = 'backup' if started_with_patch else 'failed 529'
+
+    async def before_the_patch(ctx: RunContext[object], patch_id: str) -> bool:
+        return False
+
+    async def run() -> str:
+        try:
+            return (
+                await agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True))
+            ).response.model_name or ''
+        except ModelHTTPError as error:
+            return f'failed {error.status_code}'
+
+    async def later() -> str:
+        return 'later'
+
+    async with running_task_context(absurd, 'failed-count', max_attempts=3) as ctx:
+        with monkeypatch.context() as first_run:
+            if not started_with_patch:
+                first_run.setattr(patches, 'replay_patched', before_the_patch)
+            assert await run() == expected
+        await ctx.step('later', later)
+    recorded = await checkpoints(absurd, ctx.task_id)
+    assert (marker in recorded) == started_with_patch
+
+    async with reenter_running_task(absurd, ctx.task_id):
+        assert await run() == expected
+    assert (await checkpoints(absurd, ctx.task_id))[marker] is started_with_patch
 
 
 async def test_replay_patch_answer_is_shared_by_the_runs_in_an_attempt(absurd: AsyncAbsurd) -> None:

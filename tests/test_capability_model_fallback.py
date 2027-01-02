@@ -82,6 +82,7 @@ from pydantic_ai.exceptions import (
     ModelAPIError,
     ModelEmptyResponseError,
     ModelHTTPError,
+    ModelOverloadedError,
     ModelRateLimitError,
     ModelRetry,
     ModelServerError,
@@ -1315,6 +1316,179 @@ async def test_tokens_are_counted_for_each_candidate():
     result = await agent.run('x', usage_limits=UsageLimits(count_tokens_before_request=True))
     assert result.output == 'hello'
     assert counted == ['first', 'second']
+
+
+class _CountingModel(FunctionModel):
+    def __init__(self, name: str, *, count_fails: bool = False, request_fails: bool = False):
+        def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(parts=[TextPart(f'hello from {name}')])
+
+        async def reply_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            yield f'hello from {name}'
+
+        super().__init__(
+            failure if request_fails else reply,
+            stream_function=failure_stream if request_fails else reply_stream,
+            model_name=name,
+        )
+        self.count_fails = count_fails
+
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        if self.count_fails:
+            raise ModelHTTPError(529, self.model_name)
+        return RequestUsage(input_tokens=1)
+
+
+async def _run_counted(models: list[Model], stream: bool) -> str:
+    agent = Agent(models[0], capabilities=[ModelFallback(*models[1:])])
+    limits = UsageLimits(count_tokens_before_request=True)
+    if stream:
+        async with agent.run_stream('x', usage_limits=limits) as result:
+            return await result.get_output()
+    return (await agent.run('x', usage_limits=limits)).output
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('case', ['request_fails', 'count_fails', 'backup_count_fails'])
+async def test_a_failed_token_count_moves_on_to_the_next_model(
+    case: Literal['request_fails', 'count_fails', 'backup_count_fails'], stream: bool
+):
+    """Offline because which model's count or request fails has to be scripted."""
+    models: list[Model] = [
+        _CountingModel('a', count_fails=case == 'count_fails', request_fails=case != 'count_fails'),
+    ]
+    if case == 'backup_count_fails':
+        models.append(_CountingModel('b', count_fails=True))
+    models.append(_CountingModel('healthy'))
+
+    assert await _run_counted(models, stream) == 'hello from healthy'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_failed_token_count_is_reported_with_the_errors_before_it(stream: bool):
+    """Offline because which model's count or request fails has to be scripted."""
+    models: list[Model] = [_CountingModel('a', request_fails=True), _CountingModel('b', count_fails=True)]
+
+    with pytest.raises(FallbackExceptionGroup) as exc_info:
+        await _run_counted(models, stream)
+    assert [str(e) for e in exc_info.value.exceptions] == ['boom', 'status_code: 529, model_name: b, body: None']
+
+
+class _City(BaseModel):
+    name: str
+
+
+@pytest.mark.parametrize('count', [False, True])
+async def test_a_token_count_the_profile_refuses_moves_on_to_the_next_model(count: bool):
+    """Offline because the refusal comes from the model's profile, before anything is sent."""
+
+    class PreparingModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            # As provider models do, so the count refuses what the request would.
+            self.prepare_request(model_settings, model_request_parameters)
+            return RequestUsage(input_tokens=1)
+
+    def answer_city(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart('{"name": "Paris"}')])
+
+    agent = Agent(
+        PreparingModel(answer_city, profile=ModelProfile(supports_json_schema_output=False)),
+        output_type=NativeOutput(_City),
+        capabilities=[
+            ModelFallback(PreparingModel(answer_city, profile=ModelProfile(supports_json_schema_output=True)))
+        ],
+    )
+
+    result = await agent.run('x', usage_limits=UsageLimits(count_tokens_before_request=count))
+    assert result.output == _City(name='Paris')
+    assert [attempt.kind for attempt in result.response.failed_attempts or []] == ['fallback']
+
+
+async def test_a_failed_token_count_is_retried():
+    """Offline because the count has to fail once and then succeed."""
+    calls: list[str] = []
+
+    class OverloadedOnceModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            calls.append('count')
+            if len(calls) == 1:
+                raise ModelHTTPError.for_category(ModelOverloadedError, status_code=529, model_name=self.model_name)
+            return RequestUsage(input_tokens=1)
+
+    agent = Agent(OverloadedOnceModel(success), capabilities=[RetryOnModelErrors(initial_delay=0)])
+
+    result = await agent.run('x', usage_limits=UsageLimits(count_tokens_before_request=True))
+    assert result.output == 'hello'
+    assert calls == ['count', 'count']
+    assert [attempt.kind for attempt in result.response.failed_attempts or []] == ['retry']
+
+
+@dataclass
+class _RecoverErrors(AbstractCapability[None]):
+    errors: list[Exception]
+
+    async def on_model_request_error(
+        self, ctx: RunContext[None], *, request_context: ModelRequestContext, error: Exception
+    ) -> ModelResponse:
+        self.errors.append(error)
+        return ModelResponse(parts=[TextPart('recovered')])
+
+
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_hook_recovers_from_a_failed_token_count(stream: bool):
+    """Offline because the count has to fail."""
+    errors: list[Exception] = []
+    agent = Agent(_CountingModel('a', count_fails=True), deps_type=type(None), capabilities=[_RecoverErrors(errors)])
+    limits = UsageLimits(count_tokens_before_request=True)
+
+    if stream:
+        async with agent.run_stream('x', usage_limits=limits) as streamed:
+            output = await streamed.get_output()
+    else:
+        output = (await agent.run('x', usage_limits=limits)).output
+
+    assert output == 'recovered'
+    assert [str(error) for error in errors] == ['status_code: 529, model_name: a, body: None']
+
+
+@pytest.mark.parametrize(
+    'error',
+    [UserError('cannot'), NotImplementedError('cannot'), UsageLimitExceeded('cannot')],
+    ids=lambda error: type(error).__name__,
+)
+async def test_other_token_count_errors_end_the_run(error: Exception):
+    """Offline because the count has to fail."""
+
+    class BrokenCountModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            raise error
+
+    errors: list[Exception] = []
+    agent = Agent(BrokenCountModel(success), deps_type=type(None), capabilities=[_RecoverErrors(errors)])
+
+    with pytest.raises(type(error), match='cannot'):
+        await agent.run('x', usage_limits=UsageLimits(count_tokens_before_request=True))
+    assert errors == []
 
 
 async def test_a_model_retry_after_a_rejected_attempt_keeps_only_the_retried_response():

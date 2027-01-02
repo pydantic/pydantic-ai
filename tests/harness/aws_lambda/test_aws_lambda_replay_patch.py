@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, fields
 import pytest
 from aws_durable_execution_sdk_python.config import StepConfig
 from aws_durable_execution_sdk_python.context import DurableContext
+from aws_durable_execution_sdk_python.exceptions import DurableExecutionsError
 from aws_durable_execution_sdk_python.lambda_service import Operation as SDKOperation
 from aws_durable_execution_sdk_python.state import CheckpointedResult
 
@@ -20,8 +21,12 @@ from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ModelFallback
 from pydantic_ai.durable_exec import _patches as patches
 from pydantic_ai.durable_exec._patches import replay_patched
-from pydantic_ai.messages import AgentStreamEvent, ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.messages import AgentStreamEvent, ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai_harness.aws_lambda import AWSLambdaDurability, run_durable
 from tests.rejected_response_utils import ANNOUNCEMENT, ANSWER, always_announce, answer, is_announcement
 
@@ -254,3 +259,35 @@ def test_model_fallback_judging_a_streamed_response_is_gated_by_a_patch(
         assert run_durable(two_runs, context=resumed) == [expected, expected]
     assert resumed.invoked == []
     assert resumed.step_names == first.step_names
+
+
+def test_a_failed_token_count_still_ends_the_execution() -> None:
+    """The count's error arrives as the SDK's step error, so no patch is asked and no other model is attempted.
+
+    Not a VCR test: the count has to fail, and the subject is what Lambda records.
+    """
+
+    class FailingCountModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            raise ModelHTTPError(400, self.model_name)
+
+    def ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise AssertionError('no request should be sent')  # pragma: no cover
+
+    agent = Agent(
+        FailingCountModel(ok, model_name='primary'),
+        name='failed_count',
+        capabilities=[ModelFallback('backup'), AWSLambdaDurability(models={'backup': FunctionModel(ok)})],
+    )
+    context = FakeDurableContext(sdk_failures=True)
+
+    with pytest.raises(DurableExecutionsError, match='status_code: 400'):
+        run_durable(
+            lambda: agent.run('go', usage_limits=UsageLimits(count_tokens_before_request=True)), context=context
+        )
+    assert context.step_names == ['failed_count__model.count_tokens']

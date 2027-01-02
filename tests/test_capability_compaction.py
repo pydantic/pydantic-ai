@@ -69,6 +69,7 @@ from pydantic_ai.exceptions import (
     CallDeferred,
     ModelAPIError,
     ModelContextWindowExceededError,
+    ModelHTTPError,
     ModelRetry,
     RetryModelRequest,
     UnexpectedModelBehavior,
@@ -1876,6 +1877,65 @@ async def test_context_overflow_is_compacted_and_retried_on_the_same_model():
     assert result.all_messages()[0] == ModelRequest(parts=[CompactionPart(content='summarize for primary')])
     # The overflow isn't a failed attempt of its own: the retry is part of the same attempt.
     assert result.response.failed_attempts is None
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('recount_fails', [False, True])
+async def test_context_overflow_raised_by_the_token_count_is_compacted(recount_fails: bool, stream: bool):
+    """Offline because the count has to be scripted to overflow, and the recount to fail or succeed."""
+    calls: list[str] = []
+
+    class OverflowingCountModel(FunctionModel):
+        async def count_tokens(
+            self,
+            messages: list[ModelMessage],
+            model_settings: ModelSettings | None,
+            model_request_parameters: ModelRequestParameters,
+        ) -> RequestUsage:
+            calls.append('count')
+            if len(calls) == 1:
+                raise ModelContextWindowExceededError('m', 'context_length_exceeded')
+            if recount_fails:
+                raise ModelHTTPError(529, 'm')
+            return RequestUsage(input_tokens=1)
+
+    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls.append('request')
+        return ModelResponse(parts=[TextPart('fits now')])
+
+    async def respond_stream(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+        calls.append('request')
+        yield 'fits now'
+
+    errors: list[str] = []
+
+    class RecordErrors(AbstractCapability[object]):
+        async def on_model_request_error(
+            self, ctx: RunContext[object], *, request_context: ModelRequestContext, error: Exception
+        ) -> ModelResponse:
+            errors.append(str(error))
+            raise error
+
+    agent = Agent(
+        OverflowingCountModel(respond, stream_function=respond_stream), capabilities=[Summarize(), RecordErrors()]
+    )
+    limits = UsageLimits(count_tokens_before_request=True)
+
+    async def run() -> str:
+        if stream:
+            async with agent.run_stream('hi', usage_limits=limits) as result:
+                return await result.get_output()
+        return (await agent.run('hi', usage_limits=limits)).output
+
+    if recount_fails:
+        with pytest.raises(ModelHTTPError, match='529'):
+            await run()
+        assert calls == ['count', 'count']
+        assert errors == ['status_code: 529, model_name: m, body: None']
+    else:
+        assert await run() == 'fits now'
+        assert calls == ['count', 'count', 'request']
+        assert errors == []
 
 
 async def test_retry_request_from_the_resent_overflow_attempt_makes_another_attempt():

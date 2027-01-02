@@ -79,12 +79,13 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset, ToolsetTool, WrapperToolset
-from pydantic_ai.usage import RequestUsage
+from pydantic_ai.usage import RequestUsage, UsageLimits
 from pydantic_ai.workspaces import (
     AuthorityWorkspace,
     CommandResult,
@@ -1465,6 +1466,44 @@ class TestFreehandEditableTranscript:
         reverted_spans = _finished_spans(capfire, 'freehand transcript reverted')
         assert len(reverted_spans) == 1
         assert dict(reverted_spans[0].attributes or {})['pydantic_ai.freehand.status_code'] == status_code
+
+    @pytest.mark.moves_cache_prefix(reason='Freehand reverts an edited transcript after a provider 400 or 422 error.')
+    async def test_token_count_error_after_edit_reverts_and_retries(self, tmp_path: Path) -> None:
+        """Offline because the count of the edited transcript has to be rejected."""
+        transcript_rel = 'revert.json'
+        counted: list[str] = []
+        sent: list[str] = []
+
+        class RejectingCountModel(FunctionModel):
+            async def count_tokens(
+                self,
+                messages: list[ModelMessage],
+                model_settings: ModelSettings | None,
+                model_request_parameters: ModelRequestParameters,
+            ) -> RequestUsage:
+                counted.append('\n'.join(_rendered_texts(messages[:1])))
+                if len(counted) == 2:
+                    raise ModelHTTPError(status_code=400, model_name='test', body='rejected edited message')
+                return RequestUsage(input_tokens=1)
+
+        def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            sent.append('\n'.join(_rendered_texts(messages[:1])))
+            if len(sent) == 1:
+                transcript_file = tmp_path / transcript_rel
+                data = json.loads(transcript_file.read_text('utf-8'))
+                data[0]['parts'][0]['content'] = 'BAD_FOR_PROVIDER'
+                transcript_file.write_text(json.dumps(data), encoding='utf-8')
+                return ModelResponse(parts=[ToolCallPart('shell', {'command': 'echo edited'})])
+            return ModelResponse(parts=[TextPart('ok')])
+
+        agent = Agent(
+            RejectingCountModel(respond),
+            capabilities=[_workspace_cap(tmp_path), Freehand(transcript_path=transcript_rel, meter=False)],
+        )
+        result = await agent.run('ORIGINAL_PROMPT', usage_limits=UsageLimits(count_tokens_before_request=True))
+        assert result.output == 'ok'
+        assert 'BAD_FOR_PROVIDER' in counted[1]
+        assert sent == ['ORIGINAL_PROMPT', 'ORIGINAL_PROMPT']
 
     @pytest.mark.parametrize('status_code', [pytest.param(400, id='400'), pytest.param(422, id='422')])
     @pytest.mark.moves_cache_prefix(reason='Freehand reverts an edited transcript after a provider 400 or 422 error.')

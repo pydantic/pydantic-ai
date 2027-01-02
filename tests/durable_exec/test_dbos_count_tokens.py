@@ -12,6 +12,8 @@ from collections.abc import AsyncGenerator
 import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart
+from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
@@ -91,3 +93,66 @@ async def test_dbos_count_tokens_is_a_recorded_step_that_replays(dbos: DBOS) -> 
     fork = await dbos.fork_workflow_async(workflow_id, max(step['function_id'] for step in steps) + 1)
     assert await fork.get_result() == [{'__pydantic_ai__': {'counted': True}}]
     assert calls == []
+
+
+class _FailingCountModel(FunctionModel):
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        raise ModelHTTPError(529, self.model_name)
+
+
+class _WorkingCountModel(FunctionModel):
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        return RequestUsage(input_tokens=5)
+
+
+def _ok(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    return ModelResponse(parts=[TextPart('ok')])
+
+
+_failing_count_agent = Agent(
+    _FailingCountModel(_ok, model_name='primary'),
+    name='dbos_failed_count',
+    capabilities=[
+        ModelFallback('backup'),
+        DBOSDurability(models={'backup': _WorkingCountModel(_ok, model_name='backup')}),
+    ],
+)
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_dbos_a_failed_count_moves_on_only_with_the_patch(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, patched: bool
+) -> None:
+    """Not a VCR test: the count has to fail, and the subject is what DBOS records."""
+
+    async def before_the_patch(patch_name: str) -> bool:
+        return False
+
+    if not patched:
+        monkeypatch.setattr(DBOS, 'patch_async', before_the_patch)
+
+    @DBOS.workflow()
+    async def run_workflow() -> str:
+        limits = UsageLimits(count_tokens_before_request=True)
+        try:
+            return (await _failing_count_agent.run('hi', usage_limits=limits)).response.model_name or ''
+        except ModelHTTPError as error:
+            return f'failed {error.status_code}'
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        output = await run_workflow()
+
+    assert output == ('backup' if patched else 'failed 529')
+    steps = [step['function_name'] for step in await dbos.list_workflow_steps_async(workflow_id)]
+    assert len([step for step in steps if 'model.request' in step]) == (1 if patched else 0)

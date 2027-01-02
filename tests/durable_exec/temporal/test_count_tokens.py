@@ -14,7 +14,8 @@ import httpx2
 import pytest
 
 from pydantic_ai import Agent, ModelMessage, ModelRequest, ModelResponse, TextPart
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.capabilities import ModelFallback
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.settings import ModelSettings
@@ -319,3 +320,78 @@ async def test_count_tokens_errors_fail_the_count_once(
     assert output == expected
     assert _count_attempts == [error]
     assert _sent_requests == []
+
+
+class _FailingCountModel(FunctionModel):
+    async def count_tokens(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> RequestUsage:
+        raise ModelHTTPError(529, self.model_name)
+
+
+_failing_count_agent = Agent(
+    _FailingCountModel(_reply, model_name='primary'),
+    name='failed_count',
+    capabilities=[
+        ModelFallback('backup'),
+        TemporalDurability(
+            activity_config=BASE_ACTIVITY_CONFIG, models={'backup': _CountingModel(_reply, model_name='backup')}
+        ),
+    ],
+)
+
+
+@workflow.defn
+class FailedCountWorkflow:
+    @workflow.run
+    async def run(self) -> str:
+        limits = UsageLimits(count_tokens_before_request=True)
+        try:
+            return (await _failing_count_agent.run('hi', usage_limits=limits)).response.model_name or ''
+        except ModelHTTPError as error:
+            return f'failed {error.status_code}'
+
+
+@pytest.mark.parametrize('patched', [True, False], ids=['patched', 'recorded before the patch'])
+async def test_a_failed_count_moves_on_only_with_the_patch(
+    client: Client, monkeypatch: pytest.MonkeyPatch, patched: bool
+):
+    """Not a VCR test: the count has to fail, and the subject is what Temporal records and replays.
+
+    Faking `workflow.patched` off for this patch stands in for the code before it. The history recorded that way then
+    replays under the current code. Unsandboxed, so the fake reaches the workflow.
+    """
+    real_patched = workflow.patched
+
+    def before_the_patch(patch_id: str) -> bool:
+        return patch_id != 'pydantic_ai:failed_token_count_is_failed_attempt' and real_patched(patch_id)
+
+    if not patched:
+        monkeypatch.setattr(workflow, 'patched', before_the_patch)
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[FailedCountWorkflow],
+        plugins=[AgentPlugin(_failing_count_agent)],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ):
+        handle = await client.start_workflow(
+            FailedCountWorkflow.run,
+            id=f'{FailedCountWorkflow.__name__}-{patched}',
+            task_queue=TASK_QUEUE,
+            execution_timeout=timedelta(seconds=30),
+        )
+        assert await handle.result() == ('backup' if patched else 'failed 529')
+    monkeypatch.undo()
+
+    history = await handle.fetch_history()
+    scheduled = scheduled_activity_types(history)
+    assert scheduled[0] == 'agent__failed_count__model_count_tokens'
+    assert len(scheduled) == (3 if patched else 1)
+    replay = await Replayer(
+        workflows=[FailedCountWorkflow], plugins=[PydanticAIPlugin()], workflow_runner=UnsandboxedWorkflowRunner()
+    ).replay_workflow(history)
+    assert replay.replay_failure is None

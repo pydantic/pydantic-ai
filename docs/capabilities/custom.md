@@ -1573,7 +1573,7 @@ See [Iterating Over an Agent's Graph](../agent.md#iterating-over-an-agents-graph
 | [`prepare_model_request`][pydantic_ai.capabilities.AbstractCapability.prepare_model_request] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, request_context: `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext]`) -> `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext] | Prepare each attempt at the request for the model about to serve it (see [attempts](#model-request-attempts)) |
 | [`after_model_request`][pydantic_ai.capabilities.AbstractCapability.after_model_request] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, request_context: `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext]`, response: `[`ModelResponse`][pydantic_ai.messages.ModelResponse]`) -> `[`ModelResponse`][pydantic_ai.messages.ModelResponse] | Modify the model's response |
 | [`wrap_model_request`][pydantic_ai.capabilities.AbstractCapability.wrap_model_request] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, request_context: `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext]`, handler: `[`WrapModelRequestHandler`][pydantic_ai.capabilities.WrapModelRequestHandler]`) -> `[`ModelResponse`][pydantic_ai.messages.ModelResponse] | Wrap the complete model-request lifecycle |
-| [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, request_context: `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext]`, error: Exception) -> `[`ModelResponse`][pydantic_ai.messages.ModelResponse] | Handle core model-call errors (see [error hooks](#error-hooks)) |
+| [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, *, request_context: `[`ModelRequestContext`][pydantic_ai.models.ModelRequestContext]`, error: Exception) -> `[`ModelResponse`][pydantic_ai.messages.ModelResponse] | Handle core model-call and token-count errors (see [error hooks](#error-hooks)) |
 | [`compact_history`][pydantic_ai.capabilities.AbstractCapability.compact_history] | `(ctx: `[`RunContext`][pydantic_ai.tools.RunContext]`, request: `[`CompactionRequest`][pydantic_ai.capabilities.CompactionRequest]`) -> `[`CompactionResult`][pydantic_ai.capabilities.CompactionResult]` \| None` | Compact the history for the attempt's model, when compaction was requested (see [the compaction hook](compaction.md#the-compaction-hook)) |
 
 [`ModelRequestContext`][pydantic_ai.models.ModelRequestContext] bundles `model`, `messages`, `model_settings`, and `model_request_parameters` into a single object, making the signature future-proof. To swap the model for a given request, set `request_context.model` to a different [`Model`][pydantic_ai.models.Model] instance. Mutate the context you were given, or return a `dataclasses.replace()` copy of it — either way, `model_id` and `streaming` carry over.
@@ -1674,6 +1674,8 @@ A request step can make more than one *attempt* at the model request. A hook ask
 - from `after_model_request`, to reject the response the attempt returned;
 - from `prepare_model_request`, to send the attempt to another model before anything is sent.
 
+With [`count_tokens_before_request`][pydantic_ai.usage.UsageLimits.count_tokens_before_request], a token count that fails with a [`ModelAPIError`][pydantic_ai.exceptions.ModelAPIError] fails the attempt: nothing is sent, and `on_model_request_error` gets the error as it would the request's. It can't tell the two apart, so a hook that calls the model itself after an error sends a request nobody counted. Raising `RetryModelRequest` is safe, as each attempt counts again. Other errors from the count, like a model that can't count tokens, end the run.
+
 Unlike [`ModelRetry`][pydantic_ai.exceptions.ModelRetry], which starts a new step with a retry prompt the model sees, another attempt stays within the step and the model sees nothing of the earlier one. [`ModelRequestContext.attempt`][pydantic_ai.models.ModelRequestContext.attempt] says which attempt is running, starting at `1`. The [`ModelFallback`](model-fallback.md) and [`RetryOnModelErrors`](retry-on-model-errors.md) capabilities are built on this. An attempt a hook moved on from by raising `RetryModelRequest` without a model is listed in the answering response's `failed_attempts` with a [`kind`][pydantic_ai.messages.ModelRequestAttempt.kind] of `'retry'`, and one it moved to another model with `'fallback'`.
 
 ```text
@@ -1683,6 +1685,8 @@ wrap_model_request(handler)              once per step
        └─ for each attempt:
             prepare_model_request        the model about to serve this attempt is known
             compact_history              only when compaction was requested
+            token count                  only with count_tokens_before_request
+              └─ failure → on_model_request_error    and no model call
             model call
               ├─ failure → on_model_request_error ─┐
               └─ success → after_model_request ────┴─ RetryModelRequest → next attempt
@@ -1941,7 +1945,7 @@ Error hooks use **raise-to-propagate, return-to-recover** semantics:
 |---|---|---|
 | [`on_run_error`][pydantic_ai.capabilities.AbstractCapability.on_run_error] | The run body fails | Return [`AgentRunResult`][pydantic_ai.run.AgentRunResult] |
 | [`on_node_run_error`][pydantic_ai.capabilities.AbstractCapability.on_node_run_error] | Core graph-node execution fails | Return next node or [`End`][pydantic_graph.basenode.End] |
-| [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] | Core model call fails | Return [`ModelResponse`][pydantic_ai.messages.ModelResponse]. Returning anything else raises [`UserError`][pydantic_ai.exceptions.UserError]. |
+| [`on_model_request_error`][pydantic_ai.capabilities.AbstractCapability.on_model_request_error] | Core model call, or the [token count before it](../agent.md#usage-limits), fails | Return [`ModelResponse`][pydantic_ai.messages.ModelResponse]. Returning anything else raises [`UserError`][pydantic_ai.exceptions.UserError]. |
 | [`on_tool_validate_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_validate_error] | Core tool validation fails | Return validated args `dict` |
 | [`on_tool_execute_error`][pydantic_ai.capabilities.AbstractCapability.on_tool_execute_error] | Core tool execution fails | Return any tool result |
 | [`on_output_validate_error`][pydantic_ai.capabilities.AbstractCapability.on_output_validate_error] | Core output validation fails | Return validated output |
