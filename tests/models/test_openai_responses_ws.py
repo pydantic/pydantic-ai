@@ -4016,18 +4016,19 @@ def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize(
-    'settings',
-    [None, OpenAIResponsesModelSettings(openai_previous_response_id='auto')],
-    ids=['transport-only', 'auto'],
-)
+@pytest.mark.parametrize('previous_response_id', [None, 'auto'], ids=['transport-only', 'auto'])
 async def test_gone_response_resends_the_history_on_the_socket(
     allow_model_requests: None,
     sockets: SocketHarness,
-    settings: OpenAIResponsesModelSettings | None,
+    previous_response_id: Literal['auto'] | None,
     stream: bool,
 ):
     """Not a VCR test: a scripted error stands in for OpenAI deleting a response."""
+    settings = (
+        None
+        if previous_response_id is None
+        else OpenAIResponsesModelSettings(openai_previous_response_id=previous_response_id)
+    )
     socket = sockets.pending[0]
     socket.responses = deque([[_GONE], text_events(response_id='resp_new'), text_events(response_id='resp_next')])
     agent = Agent(_gone_model(settings=settings))
