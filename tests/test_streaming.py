@@ -6811,18 +6811,16 @@ async def test_stream_early_exit_in_cancelled_scope_closes_model_stream(entry: L
             stream_closed = True
 
     agent = Agent(FunctionModel(stream_function=stream_function))
+    text_streams: list[AsyncIterator[str]] = []
     # Native, unlike `anyio.fail_after`, so it also bounds the teardown's shielded wait.
     async with asyncio.timeout(READINESS_WAIT_TIMEOUT):
         with anyio.CancelScope() as scope:
             if entry == 'run_stream':
                 async with agent.run_stream('hello') as result:
                     stream = result.stream_text(delta=True, debounce_by=None)
-                    try:
-                        assert await anext(stream)
-                        scope.cancel()
-                    finally:
-                        # Closed here, so that loop shutdown never finds it unfinished.
-                        await _utils.aclose_if_supported(stream)
+                    text_streams.append(stream)
+                    assert await anext(stream)
+                    scope.cancel()
             else:
                 async with agent.iter('hello') as run:
                     user_prompt = run.next_node
@@ -6834,6 +6832,8 @@ async def test_stream_early_exit_in_cancelled_scope_closes_model_stream(entry: L
                         scope.cancel()
 
     assert stream_closed
+    # Closed only after the assertion, so that only the teardown can close the model stream.
+    await _utils.aclose_all(text_streams)
 
 
 @dataclass
